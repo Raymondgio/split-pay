@@ -1,6 +1,6 @@
 # 07-Dec v2.0.0
 
-Not pushed yet · Will be live at `https://raymondgio.github.io/split-pay/` · One central database (design: [docs/08-central-db.md](../08-central-db.md))
+Pushed: 7 Dec 2026 · Live at `https://raymondgio.github.io/split-pay/` · One central database (design: [docs/08-central-db.md](../08-central-db.md))
 
 ## Before you push: publish the new rules
 
