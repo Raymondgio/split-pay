@@ -3,7 +3,7 @@ import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, photoReplaceAll, 
 import { sync, initSync, start, refresh, warm, signIn, logIn, createAccount, resetPassword, signOut, schedulePush, fetchPhoto, backupOnline, listBackups, loadBackup, shareGroup, inviteLink, joinGroup, claimName, addMeTo, claimedHere } from './sync.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -826,7 +826,30 @@ function render() {
   refreshSplit();
   if (parts[0] === 'search') { const b = document.getElementById('search-box'); b?.focus(); b?.setSelectionRange(b.value.length, b.value.length); }
 }
-window.addEventListener('hashchange', () => { ui.viewer = null; render(); window.scrollTo(0, 0); });
+/** Which way a screen change should move: deeper = 'fwd', shallower = 'back', forms open 'up' and close 'down', same level = 'fade'. */
+const TAB_ROOTS = ['', 'friends', 'activity', 'account'];
+const SHEETS = ['expense', 'payment', 'new-group', 'search'];
+let navSeq = 0;
+function navKind(oldHash, newHash) {
+  const seg = (h) => h.replace(/^#\/?/, '').split('/').filter(Boolean);
+  const a = seg(oldHash), b = seg(newHash);
+  const sheet = (s) => SHEETS.includes(s[0]);
+  if (sheet(b) && !sheet(a)) return 'up';
+  if (sheet(a) && !sheet(b)) return 'down';
+  const depth = (s) => (s.length <= 1 && TAB_ROOTS.includes(s[0] ?? '') ? 0 : s.length);
+  const da = depth(a), db = depth(b);
+  return db > da ? 'fwd' : db < da ? 'back' : 'fade';
+}
+window.addEventListener('hashchange', (ev) => {
+  const swap = () => { ui.viewer = null; render(); window.scrollTo(0, 0); };
+  if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
+  const root = document.documentElement, mine = ++navSeq;
+  root.dataset.nav = navKind(new URL(ev.oldURL).hash, location.hash);
+  // A quick second tap starts a new transition; only the newest one may clear the direction.
+  const t = document.startViewTransition(swap);
+  t.ready.catch(() => {}); // a skipped transition is fine: the new screen is still shown
+  t.finished.finally(() => { if (mine === navSeq) delete root.dataset.nav; });
+});
 
 // ------------------------------------------------------ sharing / export
 function summaryLines(g) {

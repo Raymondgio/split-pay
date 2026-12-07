@@ -150,3 +150,43 @@ textarea.wb { min-height: 52vh; margin-top: 12px; resize: vertical; line-height:
 .bar.on .col span { opacity: 1; }
 .bar small { font-size: 11px; color: var(--muted); text-align: center; }
 .bar.on small { color: var(--text); font-weight: 700; }
+
+/* ---- added in 1.2.1: motion ---- */
+/* Tap feedback: buttons shrink a little while pressed, list rows dim. */
+.btn, .chip, .fab, .icon-btn, .seg button, nav.tabs button, .check, button.row, button.setrow, button.person {
+  transition: transform .12s ease, opacity .12s ease, background-color .18s ease, color .18s ease, border-color .18s ease; }
+:is(.btn, .chip, .fab, .icon-btn, .seg button, nav.tabs button, .check):active { transform: scale(.94); }
+:is(button.row, button.setrow, button.person):active { opacity: .55; }
+.btn:disabled, .chip:disabled { opacity: .5; transform: none; }
+
+/* Screen changes (View Transitions; browsers without it just switch). The menu bar and + button stay still. */
+nav.tabs { view-transition-name: tabs; }
+.fab { view-transition-name: fab; }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: .28s; animation-timing-function: cubic-bezier(.2, .8, .2, 1); }
+:root[data-nav="fade"]::view-transition-old(root), :root[data-nav="fade"]::view-transition-new(root) { animation-duration: .18s; }
+:root[data-nav="fwd"]::view-transition-old(root)  { animation-name: vt-out-left; }
+:root[data-nav="fwd"]::view-transition-new(root)  { animation-name: vt-in-right; }
+:root[data-nav="back"]::view-transition-old(root) { animation-name: vt-out-right; }
+:root[data-nav="back"]::view-transition-new(root) { animation-name: vt-in-left; }
+:root[data-nav="up"]::view-transition-old(root)   { animation-name: vt-dim; }
+:root[data-nav="up"]::view-transition-new(root)   { animation-name: vt-in-up; }
+:root[data-nav="down"]::view-transition-old(root) { animation-name: vt-out-down; z-index: 1; }
+:root[data-nav="down"]::view-transition-new(root) { animation-name: vt-undim; }
+@keyframes vt-in-right  { from { transform: translateX(30%); opacity: 0; } }
+@keyframes vt-out-left  { to   { transform: translateX(-12%); opacity: 0; } }
+@keyframes vt-in-left   { from { transform: translateX(-12%); opacity: 0; } }
+@keyframes vt-out-right { to   { transform: translateX(30%); opacity: 0; } }
+@keyframes vt-in-up     { from { transform: translateY(14%); opacity: 0; } }
+@keyframes vt-out-down  { to   { transform: translateY(14%); opacity: 0; } }
+@keyframes vt-dim       { to   { opacity: 0; } }
+@keyframes vt-undim     { from { opacity: 0; } }
+
+/* Toast slides up into view. */
+.toast:not([hidden]) { animation: toast-in .22s cubic-bezier(.2, .8, .2, 1); }
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, 14px); } }
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+  .toast:not([hidden]) { animation: none; }
+  :is(.btn, .chip, .fab, .icon-btn, .seg button, nav.tabs button, .check):active { transform: none; }
+}

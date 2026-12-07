@@ -1,5 +1,5 @@
 # Builds the Rust money core to WebAssembly and copies it next to the web files.
-# Run from anywhere:  powershell -File "C:\Claude\Split Pay\app\build.ps1"
+# Run from anywhere:  powershell -File "C:\Claude\split-pay\app\build.ps1"
 $ErrorActionPreference = "Stop"
 $app = Split-Path -Parent $MyInvocation.MyCommand.Path
 Push-Location "$app\core"

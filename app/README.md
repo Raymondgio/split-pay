@@ -34,14 +34,14 @@ In Claude Code: start the preview named `split-pay` (defined in `C:\Claude\.clau
 
 Or by hand:
 
-```bash
-python -m http.server 8765 --bind 127.0.0.1 --directory "C:\Claude\Split Pay\app\web"
+```powershell
+python -m http.server 8765 --bind 127.0.0.1 --directory "C:\Claude\split-pay\app\web"
 ```
 
 ## After changing the Rust code
 
-```bash
-powershell -ExecutionPolicy Bypass -File "C:\Claude\Split Pay\app\build.ps1"
+```powershell
+powershell -ExecutionPolicy Bypass -File "C:\Claude\split-pay\app\build.ps1"
 ```
 
 Changes to `web/` files need no build: just reload the page.
