@@ -1,6 +1,6 @@
-# 07-Dec v2.0.1
+# 08-Dec v2.0.1
 
-Not pushed yet · Will be live at `https://raymondgio.github.io/split-pay/` · Fixes from a QA review of 2.0.0 against the published Firebase rules
+Pushed: 8 Dec 2026 · Live at `https://raymondgio.github.io/split-pay/` · Fixes from a QA review of 2.0.0 against the published Firebase rules
 
 ## What changed in the app
 
