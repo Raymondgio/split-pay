@@ -18,7 +18,7 @@ flowchart LR
 | `web/app.js` | All screens and actions |
 | `web/media.js` | On-device storage, receipt photos, the share picture, file sharing |
 | `web/core.js` | Loads the Rust core and calls it |
-| `web/sync.js` | Phase 7: Google sign-in, share a group, join by link, live updates (Firebase) |
+| `web/sync.js` | Phase 7: log-in with email and password, online backup, share a group, join by link, live updates (Firebase) |
 | `web/syncmerge.js` | Phase 7: how changes from different phones are merged (no Firebase inside, testable alone) |
 | `web/firebase-config.js` | Public Firebase project settings |
 | `../firestore.rules` | Who may read or change shared groups (published in the Firebase console) |

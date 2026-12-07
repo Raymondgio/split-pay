@@ -2,7 +2,7 @@
 
 ## Style — chosen 16 Nov 2026
 
-**Style A, "Ink & Lime".** Dark, bold, one bright accent. Picked by Raymond from three options ([screenshots](design/screenshots/)).
+**Style A, "Ink & Lime".** Dark, bold, one bright accent. Picked by Raymond from three options ([screenshots](design/screenshots/mockups/)).
 
 | Token | Value | Used for |
 |---|---|---|
@@ -25,11 +25,11 @@ Rules:
 
 | Screen | Mock-up | Status |
 |---|---|---|
-| Home (groups) | [style-A-ink-and-lime.png](design/screenshots/style-A-ink-and-lime.png) | Approved with style |
+| Home (groups) | [style-A-ink-and-lime.png](design/screenshots/mockups/style-A-ink-and-lime.png) | Approved with style |
 | Group detail | same file | Approved with style |
-| Add expense | [style-A-add-expense-and-split.png](design/screenshots/style-A-add-expense-and-split.png) | Approved 16 Nov 2026 |
+| Add expense | [style-A-add-expense-and-split.png](design/screenshots/mockups/style-A-add-expense-and-split.png) | Approved 16 Nov 2026 |
 | Adjust split | same file | Approved 16 Nov 2026 |
-| Balances | [style-A-balances-and-settle-up.png](design/screenshots/style-A-balances-and-settle-up.png) | Approved 16 Nov 2026 |
+| Balances | [style-A-balances-and-settle-up.png](design/screenshots/mockups/style-A-balances-and-settle-up.png) | Approved 16 Nov 2026 |
 | Record a payment | same file | Approved 16 Nov 2026 |
 | Friends, Activity, Account, Create group, Group settings | — | No mock-up; built directly from the same patterns |
 
@@ -37,4 +37,4 @@ The data model in [06-data-model.md](06-data-model.md) was approved on 16 Nov 20
 
 ## App icon
 
-Six options in [app-icons.png](design/screenshots/app-icons.png) (source: [app-icons.html](design/app-icons.html)). Choice: **icon 1, "Split coin"**, picked 16 Nov 2026 "for now" — Raymond may change it later, so keep the icon easy to swap.
+Six options in [app-icons.png](design/screenshots/mockups/app-icons.png) (source: [app-icons.html](design/app-icons.html)). Choice: **icon 1, "Split coin"**, picked 16 Nov 2026 "for now" — Raymond may change it later, so keep the icon easy to swap.

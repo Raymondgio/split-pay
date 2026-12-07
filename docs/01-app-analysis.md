@@ -1,7 +1,7 @@
 # App analysis — reference video
 
 Source: `G:\My Drive\Agentic AI\Split Wise\splitwise 1.mp4` (65 seconds, Android, dark theme, currency IDR).
-Screenshots: [reference-screens/](reference-screens/).
+Screenshots: [../_private/reference-screens/](../_private/reference-screens/) (on this PC only, not in git).
 
 ## Screen map
 
