@@ -5,7 +5,7 @@ import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signO
 import { groupPeople } from './model.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.0.1';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -393,7 +393,7 @@ function vGroupSettings(g) {
       ${canManage && !used.has(id) ? `<button class="chip" data-act="slot-revoke" data-gid="${g.id}" data-id="${id}">Remove</button>` : ''}</div></div>`;
   };
   return `<div class="page sheet">${topBack('Group settings')}
-    <div class="lbl">Name</div><input class="input" data-in="g-name" data-gid="${g.id}" value="${esc(g.name)}" maxlength="40">
+    <div class="lbl">Name</div><input class="input" data-in="g-name" data-gid="${g.id}" value="${esc(g.name)}" maxlength="30">
     <div class="lbl">Type</div><select class="input" data-in="g-type" data-gid="${g.id}">${Object.keys(TYPES).map((t) => opt(t, `${TYPES[t]}  ${t}`, g.type)).join('')}</select>
     <div class="lbl">Dates (optional)</div>
     <div class="tools" style="margin-top:0"><label>From<input type="date" data-in="g-date" data-k="tripStart" data-gid="${g.id}" value="${esc(g.tripStart)}"></label>
@@ -434,8 +434,9 @@ function authForm() {
 
 function vJoin(gid, code, sid = '') {
   const head = `<div class="page"><div class="top center"><button class="icon-btn" data-act="go" data-to="#/" aria-label="Close">${I.close}</button><h1>Join a group</h1><span style="width:28px"></span></div>`;
-  // Wait for the log-in check: this phone's saved copy may belong to someone else.
-  if (!sync.user || sync.user.uid !== S.me) return `${head}<div style="height:6vh"></div><h2 class="title">Joining…</h2></div>`;
+  // Wait for the log-in check (this phone's saved copy may belong to someone else) and for your groups,
+  // so re-opening a link to a group you are already in opens it instead of trying to join twice.
+  if (!sync.user || sync.user.uid !== S.me || !sync.groupsReady) return `${head}<div style="height:6vh"></div><h2 class="title">Joining…</h2></div>`;
   const g = group(gid);
   if (g && g.memberUids.includes(S.me)) { setTimeout(() => { history.replaceState(null, '', `#/g/${g.id}`); render(); }, 0); return head + '</div>'; }
   const key = `${gid}/${sid}/${code}`;
@@ -471,7 +472,7 @@ function vWhiteboard(g) {
 function vNewGroup() {
   const d = ui.draft;
   return `<div class="page sheet">${topBack('Create a group', undefined, I.close)}
-    <div class="lbl">Group name</div><input class="input" data-in="d" data-k="name" value="${esc(d.name)}" placeholder="e.g. Bali Trip" maxlength="40">
+    <div class="lbl">Group name</div><input class="input" data-in="d" data-k="name" value="${esc(d.name)}" placeholder="e.g. Bali Trip" maxlength="30">
     <div class="lbl">Type</div><div class="seg">${Object.keys(TYPES).map((t) => `<button class="${d.gtype === t ? 'on' : ''}" data-act="ng-type" data-t="${t}">${TYPES[t]} ${t}</button>`).join('')}</div>
     ${friends().length ? `<div class="lbl">Friends</div>${friends().map((p) => `<button class="person" data-act="ng-toggle" data-id="${p.id}">${av(p.id)}<div class="n">${esc(p.name)}</div><div class="check ${d.sel[p.id] ? 'on' : ''}">✓</div></button>`).join('')}` : ''}
     <div class="lbl">People not on your Friends list yet</div>
@@ -944,7 +945,7 @@ const actions = {
   'ng-toggle': (d) => { ui.draft.sel[d.id] = !ui.draft.sel[d.id]; render(); },
   'ng-slots': (d) => { ui.draft.slots = +d.n; render(); },
   'ng-save': async () => {
-    const d = ui.draft, name = d.name.trim();
+    const d = ui.draft, name = d.name.trim().slice(0, 30); // the rules allow 1 to 30 characters
     if (!name) return toast('Give the group a name.');
     const friendUids = Object.keys(d.sel).filter((id) => d.sel[id]);
     if (!friendUids.length && !d.slots) return toast('Tick a friend or invite at least one person.');
@@ -1225,7 +1226,7 @@ const inputs = {
   'x-pay': (v, ds) => { ui.draft.payAmts[ds.id] = v; refreshSplit(); },
   'x-payer': (v) => { const x = ui.draft; if (v === '*') x.payerMode = 'multi'; else { x.payerMode = 'single'; x.payerId = v; } render(); },
   // Typing changes the screen at once; the upload waits until typing pauses.
-  'g-name': (v, ds) => { const g = group(ds.gid); if (v.trim()) { g.name = v.trim(); clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 600); } },
+  'g-name': (v, ds) => { const g = group(ds.gid); if (v.trim()) { g.name = v.trim().slice(0, 30); clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 600); } },
   'g-type': async (v, ds) => { const g = group(ds.gid); g.type = v; await commit(); },
   'g-date': (v, ds) => { const g = group(ds.gid); g[ds.k] = v; saveState(); },
   'g-add': (v, ds) => {
