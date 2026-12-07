@@ -37,6 +37,7 @@ Not done or not verified yet:
 | [docs/06-data-model.md](docs/06-data-model.md) | How data is stored, and the rules for money and splits |
 | [docs/07-sync-plan.md](docs/07-sync-plan.md) | Phase 7: Firebase sync, log-in, online backup, shared photos |
 | [docs/design/](docs/design/) | Mock-up pages; `screenshots/mockups/` (style and icon options), `screenshots/app/` (the built app) |
+| [docs/releases/](docs/releases/) | One note per push, named `dd-Mmm vX.Y.Z` (e.g. `07-Dec v1.2.1`): what changed and what was checked |
 | `_private/reference-screens/` | 14 screenshots taken from the video. On this PC only, never in git |
 
 ## One rule
