@@ -17,4 +17,5 @@ Pushed: 7 Dec 2026 · Live at `https://raymondgio.github.io/split-pay/` · Fixes
 - Retry logic: scenario test with the real `dirty()` from `syncmerge.js` (5 checks: waiting, marked, refused → waiting again, retry clears it, late refusal keeps the newer version). All passed.
 - `sync.js` syntax check passed; app loads in the browser preview with no new console errors.
 - Rust: `cargo test --locked` 21 passed, so the lock file is up to date for the publish test.
-- Not checked: a real refusal from Firebase (needs a log-in and a group you were removed from), and the new test job on GitHub (runs on this push).
+- Not checked: a real refusal from Firebase (needs a log-in and a group you were removed from).
+- Later (7 Dec): the new test job on GitHub ran on this push and passed; the app was published.

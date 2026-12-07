@@ -18,10 +18,11 @@ flowchart LR
 | `web/app.js` | All screens and actions |
 | `web/media.js` | On-device storage, receipt photos, the share picture, file sharing |
 | `web/core.js` | Loads the Rust core and calls it |
-| `web/sync.js` | Phase 7: log-in with email and password, online backup, share a group, join by link, live updates (Firebase) |
-| `web/syncmerge.js` | Phase 7: how changes from different phones are merged (no Firebase inside, testable alone) |
+| `web/sync.js` | 2.0: log-in, listens to Firebase (the one database), writes changes, invite links (group and slot), photos |
+| `web/model.js` | 2.0: turns what Firebase holds into the app's view, finds what still has to go online (no Firebase inside, testable alone) |
+| `dev/fake-firebase.js` | A pretend Firebase for testing on this PC only (`http://localhost:8767/web/?fake (preview `split-pay-dev`)`); never used on the real site |
 | `web/firebase-config.js` | Public Firebase project settings |
-| `../firestore.rules` | Who may read or change shared groups (published in the Firebase console) |
+| `../firestore.rules` | Who may read or change what (published in the Firebase console) |
 | `web/core.wasm` | The built Rust core (made by `build.ps1`, do not edit) |
 | `web/styles.css` | Style A (Ink & Lime), dark and light |
 | `web/sw.js`, `web/manifest.webmanifest`, `web/icons/` | Offline support and the home-screen icon |

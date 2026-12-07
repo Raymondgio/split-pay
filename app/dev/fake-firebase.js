@@ -1,0 +1,144 @@
+// A pretend Firebase for testing Split Pay on this PC only (loaded by sync.js on localhost with ?fake).
+// Data lives in localStorage, so two browser tabs act like two phones; each tab has its own log-in.
+// It copies the parts of the Firebase API the app uses, plus the main join checks of firestore.rules.
+const DB = 'fake:db', USERS = 'fake:users', ME = 'fake:me';
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const err = (code) => Object.assign(new Error(code), { code });
+const tsOut = (v) => (v && typeof v === 'object' ? (v.__ts ? { toDate: () => new Date(v.__ts) } : Array.isArray(v) ? v.map(tsOut) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, tsOut(x)]))) : v);
+
+// ------------------------------------------------------------------ auth
+let authCb = null;
+function setUser(u) { sessionStorage.setItem(ME, JSON.stringify(u)); authCb?.(u); }
+const auth = {
+  getAuth: () => ({}),
+  onAuthStateChanged: (_, cb) => { authCb = cb; setTimeout(() => cb(JSON.parse(sessionStorage.getItem(ME) || 'null')), 50); },
+  async createUserWithEmailAndPassword(_, email, pw) {
+    const users = load(USERS, {});
+    if (users[email]) throw err('auth/email-already-in-use');
+    users[email] = { uid: 'u' + Math.random().toString(36).slice(2, 12), pw };
+    save(USERS, users); setUser({ uid: users[email].uid, email });
+  },
+  async signInWithEmailAndPassword(_, email, pw) {
+    const u = load(USERS, {})[email];
+    if (!u || u.pw !== pw) throw err('auth/invalid-credential');
+    setUser({ uid: u.uid, email });
+  },
+  async sendPasswordResetEmail() {},
+  async signOut() { sessionStorage.removeItem(ME); authCb?.(null); },
+};
+
+// ------------------------------------------------------------- firestore
+const SENT = Symbol('sentinel');
+const me = () => JSON.parse(sessionStorage.getItem(ME) || 'null')?.uid;
+const join = (parts) => parts.filter(Boolean).join('/');
+const fs = {
+  initializeFirestore: () => ({}), persistentLocalCache: () => ({}), persistentMultipleTabManager: () => ({}),
+  async terminate() {}, async clearIndexedDbPersistence() {},
+  doc: (_, ...p) => ({ path: join(p), id: p[p.length - 1] }),
+  collection: (_, ...p) => ({ path: join(p), coll: true }),
+  where: (field, op, value) => ({ field, op, value }),
+  query: (c, w) => ({ path: c.path, coll: true, where: w }),
+  serverTimestamp: () => ({ [SENT]: 'ts' }),
+  arrayUnion: (...v) => ({ [SENT]: 'union', v }),
+  arrayRemove: (...v) => ({ [SENT]: 'remove', v }),
+  async getDoc(ref) { return docSnap(ref.path, load(DB, {})[ref.path]); },
+  async setDoc(ref, data) { write(ref.path, (old) => resolve(data, undefined), 'set'); },
+  async updateDoc(ref, data) { write(ref.path, (old) => applyUpdate(old, data), 'update'); },
+  onSnapshot(target, cb, onErr) {
+    const l = { target, cb, onErr, prev: null };
+    listeners.add(l); setTimeout(() => fire(l), 10);
+    return () => listeners.delete(l);
+  },
+};
+
+function resolve(v, old) {
+  if (v && typeof v === 'object' && v[SENT]) {
+    if (v[SENT] === 'ts') return { __ts: new Date().toISOString() };
+    const base = Array.isArray(old) ? [...old] : [];
+    if (v[SENT] === 'union') { for (const x of v.v) if (!base.includes(x)) base.push(x); return base; }
+    return base.filter((x) => !v.v.includes(x));
+  }
+  if (Array.isArray(v)) return v.map((x) => resolve(x));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined).map(([k, x]) => [k, resolve(x, old?.[k])]));
+  return v;
+}
+function applyUpdate(old, data) {
+  if (!old) throw err('not-found');
+  const out = structuredClone(old);
+  for (const [path, v] of Object.entries(data)) {
+    const keys = path.split('.');
+    let o = out;
+    for (const k of keys.slice(0, -1)) o = (o[k] ||= {});
+    const last = keys[keys.length - 1];
+    o[last] = resolve(v, o[last]);
+  }
+  return out;
+}
+/** The join checks of firestore.rules: a non-member may only add themselves with a valid code. */
+function check(path, old, next, kind) {
+  const m = path.match(/^groups2\/([^/]+)(\/items\/.+)?$/);
+  if (!m) return;
+  const uid = me();
+  if (m[2]) { const g = load(DB, {})['groups2/' + m[1]]; if (!g?.memberUids.includes(uid)) throw err('permission-denied'); return; }
+  if (kind === 'set') { if (old) throw err('permission-denied'); return; }
+  if (old.memberUids.includes(uid)) {
+    if (next.addOp && next.addOp.uid !== old.addOp?.uid) {
+      const via = load(DB, {})['groups2/' + next.addOp.via];
+      if (!via?.memberUids.includes(uid) || !via.memberUids.includes(next.addOp.uid)) throw err('permission-denied');
+    }
+    return;
+  }
+  const j = next.joins?.[uid];
+  if (!j || !next.memberUids.includes(uid)) throw err('permission-denied');
+  if (j.slot) {
+    const s = old.slots?.[j.slot];
+    if (!s || s.revoked || old.claims?.[j.slot] || s.code !== j.code || next.claims?.[j.slot] !== uid) throw err('permission-denied');
+  } else if (j.code !== old.inviteCode) throw err('permission-denied');
+}
+function write(path, make, kind) {
+  const db = load(DB, {});
+  const old = db[path];
+  const next = make(old);
+  check(path, old, next, kind);
+  db[path] = next; save(DB, db);
+  setTimeout(fireAll, 0);
+}
+
+function docSnap(path, d) {
+  return { id: path.split('/').pop(), ref: { path }, exists: () => d !== undefined, data: () => (d === undefined ? undefined : tsOut(structuredClone(d))), metadata: { hasPendingWrites: false, fromCache: false } };
+}
+const listeners = new Set();
+function fire(l) {
+  const db = load(DB, {}), t = l.target;
+  if (!t.coll) {
+    const s = JSON.stringify(db[t.path] ?? null);
+    if (s === l.prev) return;
+    l.prev = s; l.cb(docSnap(t.path, db[t.path])); return;
+  }
+  const depth = t.path.split('/').length + 1;
+  const uid = me();
+  const docs = Object.keys(db).filter((p) => p.startsWith(t.path + '/') && p.split('/').length === depth).filter((p) => {
+    if (!t.where) return true;
+    const v = db[p][t.where.field];
+    return t.where.op === 'array-contains' ? Array.isArray(v) && v.includes(t.where.value) : v === t.where.value;
+  });
+  if (t.path.startsWith('groups2/') && t.path.endsWith('/items')) {
+    const g = db[t.path.slice(0, -6)];
+    if (!g?.memberUids.includes(uid)) { if (l.prev !== 'denied') { l.prev = 'denied'; l.onErr?.(err('permission-denied')); } return; }
+  }
+  const now = Object.fromEntries(docs.map((p) => [p, JSON.stringify(db[p])]));
+  const before = l.prevMap || {};
+  const changes = [];
+  for (const p of docs) if (before[p] !== now[p]) changes.push({ type: before[p] === undefined ? 'added' : 'modified', doc: docSnap(p, db[p]) });
+  for (const p of Object.keys(before)) if (!(p in now)) changes.push({ type: 'removed', doc: docSnap(p, undefined) });
+  if (!changes.length && l.prevMap) return;
+  l.prevMap = now;
+  l.cb({ docs: docs.map((p) => docSnap(p, db[p])), docChanges: () => changes });
+}
+function fireAll() { for (const l of listeners) fire(l); }
+window.addEventListener('storage', (e) => { if (e.key === DB) fireAll(); });
+
+export function modules() {
+  return [{ initializeApp: () => ({}) }, auth, fs];
+}

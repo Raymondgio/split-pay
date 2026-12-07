@@ -1,0 +1,189 @@
+// Split Pay 2.0 data model. Pure: no Firebase here, so it can be tested on its own.
+//
+// Firestore is the only source of truth (docs/08-central-db.md):
+//   profiles/{uid}                 { name, color, updatedAt }            one per account
+//   groups2/{gid}                  group settings + memberUids, pastUids, slots, claims, joins, inviteCode, ownerUid
+//   groups2/{gid}/items/{id}       one expense or payment
+//   users/{uid}/hints/{slotId}     { text }  your private note for a pending invite ("was Juju")
+//
+// A person is an account (uid) or a pending invite slot (s_ + 20 chars). A claimed slot is an
+// alias: items keep the slot ID online and are read here as the account that claimed it.
+
+export const GROUP_EDIT = ['name', 'type', 'simplify', 'whiteboard', 'tripStart', 'tripEnd', 'deleted'];
+const ROW_META = ['updatedAt', 'updatedBy', 'createdBy', 'ids', 'kind'];
+
+export const isSlot = (id) => typeof id === 'string' && id.startsWith('s_');
+
+const pickRandom = (alphabet, n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => alphabet[b % alphabet.length]).join('');
+/** 20 characters, no look-alikes; used for group and slot links. */
+export const inviteCode = () => pickRandom('abcdefghijkmnpqrstuvwxyz23456789', 20);
+export const newSlotId = () => 's_' + pickRandom('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789', 20);
+
+/** Firestore Timestamp (or an ISO string) → ISO string. */
+export function toIso(v) {
+  if (!v) return '';
+  if (typeof v === 'string') return v;
+  if (typeof v.toDate === 'function') return v.toDate().toISOString();
+  return '';
+}
+
+/** JSON with sorted keys, so two copies of the same row always give the same text. */
+export function stable(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
+  if (Array.isArray(v)) return `[${v.map((x) => (x === undefined ? 'null' : stable(x))).join(',')}]`;
+  return `{${Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(',')}}`;
+}
+
+// ------------------------------------------------------------- slot aliases
+function mergeAmts(list, sw) {
+  const out = [];
+  for (const a of list || []) {
+    const id = sw(a.id), hit = out.find((x) => x.id === id);
+    if (hit) hit.amount += a.amount; else out.push({ ...a, id });
+  }
+  return out;
+}
+function renameKeys(obj, from, to) {
+  if (!obj || typeof obj !== 'object' || !(from in obj)) return obj;
+  const out = { ...obj };
+  if (!(to in out)) out[to] = out[from];
+  delete out[from];
+  return out;
+}
+export function rowHas(row, pid) {
+  if (row.payers) return [...row.payers, ...row.shares].some((a) => a.id === pid) || row.input?.payerId === pid;
+  return row.from === pid || row.to === pid;
+}
+export function renameInRow(row, from, to) {
+  const sw = (id) => (id === from ? to : id);
+  if (row.payers) {
+    row.payers = mergeAmts(row.payers, sw);
+    row.shares = mergeAmts(row.shares, sw);
+    if (row.input) {
+      const i = row.input;
+      i.payerId = sw(i.payerId);
+      for (const k of ['inc', 'vals', 'payAmts', 'with']) i[k] = renameKeys(i[k], from, to);
+    }
+  } else { row.from = sw(row.from); row.to = sw(row.to); }
+}
+
+// ---------------------------------------------------------------- derive
+const GROUP_DEFAULTS = { name: '', type: 'Other', simplify: false, whiteboard: '', tripStart: '', tripEnd: '', deleted: false };
+
+/**
+ * Build the app's view from what Firestore holds.
+ * raw = { groups: {gid: doc}, items: {gid: {id: doc}}, profiles: {uid: doc} }, hints = {slotId: text}
+ * Returns { groups, people, expenses, payments }.
+ */
+export function derive(raw, me, hints = {}) {
+  const groups = [], expenses = [], payments = [];
+  const people = new Map();
+  const profile = (u) => {
+    const p = raw.profiles[u];
+    return p ? { id: u, name: p.name || 'Someone', color: p.color || '#888' } : { id: u, name: '…', color: '#888', loading: true };
+  };
+  people.set(me, profile(me));
+  for (const [gid, r] of Object.entries(raw.groups)) {
+    const slots = r.slots || {}, claims = r.claims || {};
+    const memberUids = r.memberUids || [], pastUids = r.pastUids || [];
+    const open = Object.keys(slots).filter((s) => !slots[s].revoked && !claims[s]).sort((a, b) => (slots[a].n || 0) - (slots[b].n || 0));
+    const g = { id: gid, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt), ownerUid: r.ownerUid || '', inviteCode: r.inviteCode || '',
+      slots, claims, memberUids, pastUids, memberIds: [...memberUids, ...open], shared: true };
+    for (const k of GROUP_EDIT) g[k] = r[k] ?? GROUP_DEFAULTS[k];
+    groups.push(g);
+    for (const u of [...memberUids, ...pastUids, ...Object.values(claims)]) if (!people.has(u)) people.set(u, profile(u));
+    for (const s of Object.keys(slots)) {
+      if (claims[s] || people.has(s)) continue;
+      people.set(s, { id: s, name: hints[s] || `Invite ${slots[s].n || '?'}`, color: '#5B6170', slot: true, pending: !slots[s].revoked, revoked: !!slots[s].revoked, hint: !!hints[s] });
+    }
+    for (const [id, d] of Object.entries(raw.items[gid] || {})) {
+      const { updatedAt, kind, ids, ...rest } = d; // a Timestamp can't be copied with structuredClone
+      const row = structuredClone(rest);
+      row.id = id; row.groupId = gid;
+      row.updatedAt = toIso(updatedAt);
+      row.updatedBy = d.updatedBy || '';
+      for (const [from, to] of Object.entries(claims)) if (rowHas(row, from)) renameInRow(row, from, to);
+      (kind === 'payment' ? payments : expenses).push(row);
+    }
+  }
+  return { groups, people: [...people.values()], expenses, payments };
+}
+
+// ------------------------------------------------------ change detection
+/** Fingerprint of what a person can change in a row (not who/when). */
+export function rowSig(row) {
+  const o = {};
+  for (const k of Object.keys(row)) if (!ROW_META.includes(k)) o[k] = row[k];
+  return stable(o);
+}
+export const groupEdit = (g) => Object.fromEntries(GROUP_EDIT.map((k) => [k, g[k] ?? GROUP_DEFAULTS[k]]));
+export const groupSig = (g) => stable(groupEdit(g));
+
+/** Fingerprints of everything in a view: { 'g:<gid>': sig, '<itemId>': sig }. */
+export function sigs(view) {
+  const m = {};
+  for (const g of view.groups) m['g:' + g.id] = groupSig(g);
+  for (const r of [...view.expenses, ...view.payments]) m[r.id] = rowSig(r);
+  return m;
+}
+
+/**
+ * Keep this phone's changes that are not online yet. `prev` is the view on screen, `mirror` the
+ * fingerprints of the last view built from Firestore. A row whose fingerprint differs from the
+ * mirror was changed here and is carried into `next` (unless it is in `drop`: Firebase refused it).
+ */
+export function overlay(next, prev, mirror, drop = new Set()) {
+  if (!prev) return next;
+  for (const g of prev.groups || []) {
+    const key = 'g:' + g.id;
+    if (mirror[key] === groupSig(g) || drop.has(key)) continue;
+    const n = next.groups.find((x) => x.id === g.id);
+    if (n) Object.assign(n, groupEdit(g));
+  }
+  for (const [list, nlist] of [[prev.expenses || [], next.expenses], [prev.payments || [], next.payments]]) {
+    for (const r of list) {
+      if (mirror[r.id] === rowSig(r) || drop.has(r.id)) continue;
+      if (!next.groups.some((g) => g.id === r.groupId)) continue; // group gone (left or removed)
+      const i = nlist.findIndex((x) => x.id === r.id);
+      if (i >= 0) nlist[i] = r; else nlist.push(r);
+    }
+  }
+  return next;
+}
+
+/** What still has to go online: rows and groups that differ from the mirror and were not sent yet. */
+export function pending(view, mirror, sent, onlineGroups) {
+  const groups = [], items = [];
+  for (const g of view.groups) {
+    const key = 'g:' + g.id, s = groupSig(g);
+    if (mirror[key] !== s && sent[key] !== s && onlineGroups.has(g.id)) groups.push({ key, sig: s, g });
+  }
+  for (const [kind, list] of [['expense', view.expenses], ['payment', view.payments]]) {
+    for (const row of list) {
+      const s = rowSig(row);
+      if (mirror[row.id] !== s && sent[row.id] !== s && onlineGroups.has(row.groupId)) items.push({ key: row.id, sig: s, kind, row });
+    }
+  }
+  return { groups, items };
+}
+
+/** The document for one expense or payment. `updatedAt` is added by the caller (server time). */
+export function itemDoc(row, kind, me) {
+  const d = JSON.parse(JSON.stringify(row));
+  for (const k of ROW_META) delete d[k];
+  d.kind = kind;
+  d.ids = kind === 'payment' ? [...new Set([row.from, row.to])] : [...new Set([...row.payers, ...row.shares].map((a) => a.id))];
+  d.createdBy = row.createdBy || me;
+  d.updatedBy = me;
+  return d;
+}
+
+/** People listed in a group's settings and balances: members, then anyone else its items name. */
+export function groupPeople(g, rows) {
+  const ids = [...g.memberIds];
+  for (const r of rows) {
+    const named = r.payers ? [...r.payers, ...r.shares].map((a) => a.id) : [r.from, r.to];
+    for (const id of named) if (!ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}

@@ -1,34 +1,36 @@
-// Sync with friends through Firebase (phase 7): email + password log-in, and Firestore.
-// Firebase is loaded only when needed, so the app still opens instantly and offline.
+// Split Pay 2.0: Firestore is the only source of truth (docs/08-central-db.md).
+// This file listens to Firestore, builds the app's view with model.js, and writes changes back.
+// Firestore keeps its own offline cache, so the app works without signal and uploads later.
 import { firebaseConfig } from './firebase-config.js';
-import { applyGroup, applyItem, dirty, clean, groupFields, groupSig, peopleMap, renamePerson, rowHas, inviteCode } from './syncmerge.js';
+import { derive, overlay, sigs, pending, itemDoc, groupEdit, inviteCode, newSlotId, isSlot } from './model.js';
 import { photoGet, photoPut, shrinkDataUrl } from './media.js';
 
 const CDN = 'https://www.gstatic.com/firebasejs/10.14.1';
+const G = 'groups2';
 let fb = null, loading = null, H = null;
-let groupsUnsub = null;
-const itemUnsubs = new Map(); // groupId -> unsubscribe
-const primed = new Set();     // groups whose first item snapshot has arrived
-let pushTimer = null;
 
-/** Live status, read by the screens. */
-export const sync = { user: null, ready: false, error: '', busy: '', otherAccount: false };
+/** Live status, read by the screens. profile: undefined = still loading, null = this account has no name yet. */
+export const sync = { user: null, ready: false, error: '', busy: '', profile: undefined, groupsReady: false };
 
-/** hooks: getS(), saveQuiet(), rerender(), toast(msg), log(text), nm(id), nowIso() */
+/** hooks: getS(), setView(view), onUser(uid), saveQuiet(), rerender(soft), toast(msg), log(text), nm(id) */
 export function initSync(hooks) { H = hooks; }
+
+// Local test double (never on the real site): http://localhost…/web/?fake loads ../dev/fake-firebase.js.
+const FAKE = ['localhost', '127.0.0.1'].includes(location.hostname) && new URLSearchParams(location.search).has('fake');
 
 async function load() {
   if (fb) return fb;
   loading ||= (async () => {
-    const [app, auth, fs] = await Promise.all([
-      import(`${CDN}/firebase-app.js`), import(`${CDN}/firebase-auth.js`), import(`${CDN}/firebase-firestore.js`)]);
+    const [app, auth, fs] = FAKE
+      ? await import('../dev/fake-firebase.js').then((m) => m.modules())
+      : await Promise.all([import(`${CDN}/firebase-app.js`), import(`${CDN}/firebase-auth.js`), import(`${CDN}/firebase-firestore.js`)]);
     const a = app.initializeApp(firebaseConfig);
     const db = fs.initializeFirestore(a, { localCache: fs.persistentLocalCache({ tabManager: fs.persistentMultipleTabManager() }) });
     const au = auth.getAuth(a);
     fb = { auth, fs, db, au };
     await new Promise((resolve) => {
       auth.onAuthStateChanged(au, (u) => {
-        sync.user = u ? { uid: u.uid, name: u.displayName || '', email: u.email || '' } : null;
+        sync.user = u ? { uid: u.uid, email: u.email || '' } : null;
         sync.ready = true;
         onUser();
         resolve();
@@ -39,156 +41,270 @@ async function load() {
   try { return await loading; } catch (e) { loading = null; throw e; }
 }
 
-/** Start loading Firebase early, so the Google pop-up opens right after the tap (browsers block late pop-ups). */
+/** Start loading Firebase early. */
 export function warm() { if (!fb) load().catch(() => {}); }
-
-/** Called at start-up: everyone must be logged in, so Firebase is always loaded. Throws when it cannot load (offline, first time). */
+/** Called at start-up: everyone must be logged in. Throws when Firebase cannot load (offline, first time). */
 export async function start() { await load(); }
 
-/** Start (or restart) syncing for the logged-in account, e.g. right after the phone's data was created. */
-export function refresh() { if (fb) onUser(); }
-
-/** Throws { code: 'need-login' } when nobody is logged in on this phone. */
-export async function signIn() {
-  await load();
-  if (sync.user) return sync.user;
-  throw Object.assign(new Error('Log in first'), { code: 'need-login' });
-}
 const cleanEmail = (e) => String(e || '').trim().toLowerCase();
-export async function logIn(email, password) {
-  const { auth, au } = await load();
-  await auth.signInWithEmailAndPassword(au, cleanEmail(email), password);
-}
-export async function createAccount(email, password) {
-  const { auth, au } = await load();
-  await auth.createUserWithEmailAndPassword(au, cleanEmail(email), password);
-}
-export async function resetPassword(email) {
-  const { auth, au } = await load();
-  await auth.sendPasswordResetEmail(au, cleanEmail(email));
-}
+export async function logIn(email, password) { const { auth, au } = await load(); await auth.signInWithEmailAndPassword(au, cleanEmail(email), password); }
+export async function createAccount(email, password) { const { auth, au } = await load(); await auth.createUserWithEmailAndPassword(au, cleanEmail(email), password); }
+export async function resetPassword(email) { const { auth, au } = await load(); await auth.sendPasswordResetEmail(au, cleanEmail(email)); }
+/** Log out and wipe Firestore's copy on this phone, so the next person can't read it offline. */
 export async function signOut() {
-  const { auth, au } = await load();
+  const { auth, au, fs, db } = await load();
+  stopAll();
   await auth.signOut(au);
+  try { await fs.terminate(db); await fs.clearIndexedDbPersistence(db); } catch { /* another tab still has it open */ }
 }
+
+// ------------------------------------------------------------- listening
+const raw = { groups: {}, items: {}, profiles: {} };
+let hints = {};
+let mirror = {};          // fingerprints of the last view built from Firestore
+const sent = {};          // fingerprints already written (waiting for Firestore to echo them)
+const drop = new Set();   // keys Firebase refused: show the online version again
+const subs = { groups: null, hints: null, items: new Map(), profiles: new Map() };
+let groupsPrimed = false;
+const itemsPrimed = new Set();
 
 function stopAll() {
-  groupsUnsub?.(); groupsUnsub = null;
-  for (const u of itemUnsubs.values()) u();
-  itemUnsubs.clear(); primed.clear();
+  subs.groups?.(); subs.hints?.();
+  subs.groups = subs.hints = null;
+  for (const u of subs.items.values()) u();
+  for (const u of subs.profiles.values()) u();
+  subs.items.clear(); subs.profiles.clear(); itemsPrimed.clear();
+  raw.groups = {}; raw.items = {}; raw.profiles = {}; hints = {};
+  groupsPrimed = false;
+  sync.groupsReady = false;
+  sync.profile = undefined;
 }
 
-async function onUser() {
-  const S = H.getS();
+const data = (snap) => snap.data({ serverTimestamps: 'estimate' });
+
+function onUser() {
   stopAll();
-  sync.otherAccount = false;
-  if (!S || !sync.user) { H.rerender(); return; }
-  S.sync ||= { pushed: {} };
-  // The data on this phone belongs to the account that used it last (kept after log-out).
-  if (S.sync.uid && S.sync.uid !== sync.user.uid) { sync.otherAccount = true; H.rerender(); return; }
-  S.sync.uid = sync.user.uid;
-  await H.saveQuiet();
+  sync.error = '';
+  if (!sync.user) { H.rerender(); return; }
+  const me = sync.user.uid;
+  H.onUser(me);
+  const S = H.getS();
+  mirror = S ? sigs(S) : {}; // what this phone saved last time counts as already online
   const { fs, db } = fb;
-  const q = fs.query(fs.collection(db, 'groups'), fs.where('memberUids', 'array-contains', sync.user.uid));
-  groupsUnsub = fs.onSnapshot(q, (snap) => {
-    const S2 = H.getS();
-    let touched = false;
+  watchProfile(me);
+  subs.hints = fs.onSnapshot(fs.collection(db, 'users', me, 'hints'), (snap) => {
+    hints = Object.fromEntries(snap.docs.map((d) => [d.id, d.data().text || '']));
+    rebuild();
+  }, () => {});
+  const q = fs.query(fs.collection(db, G), fs.where('memberUids', 'array-contains', me));
+  subs.groups = fs.onSnapshot(q, (snap) => {
     for (const ch of snap.docChanges()) {
       const id = ch.doc.id;
-      if (ch.type === 'removed') { const g = S2.groups.find((x) => x.id === id); if (g) { g.shared = false; touched = true; } itemUnsubs.get(id)?.(); itemUnsubs.delete(id); continue; }
-      if (ch.doc.metadata.hasPendingWrites) continue; // our own change, already applied
-      const { isNew, changed } = applyGroup(S2, id, ch.doc.data(), sync.user.uid);
-      if (isNew) H.log(`You joined the shared group “${ch.doc.data().name}”.`);
-      touched = true;
-      if (!itemUnsubs.has(id)) watchItems(id);
+      if (ch.type === 'removed') {
+        delete raw.groups[id]; delete raw.items[id];
+        subs.items.get(id)?.(); subs.items.delete(id); itemsPrimed.delete(id);
+        continue;
+      }
+      const d = data(ch.doc);
+      if (ch.type === 'added' && groupsPrimed && !ch.doc.metadata.hasPendingWrites && d.ownerUid !== me) H.log(`You are now in “${d.name}”.`);
+      raw.groups[id] = d;
+      if (!subs.items.has(id)) watchItems(id);
+      for (const u of [...(d.memberUids || []), ...(d.pastUids || []), ...Object.values(d.claims || {})]) watchProfile(u);
     }
+    groupsPrimed = true;
+    sync.groupsReady = true;
     sync.error = '';
-    if (touched) { H.saveQuiet(); H.rerender(true); }
+    rebuild();
   }, (err) => { sync.error = err.code || String(err); H.rerender(true); });
-  schedulePush();
   H.rerender(true);
+}
+
+function watchProfile(uid) {
+  if (!uid || subs.profiles.has(uid)) return;
+  const { fs, db } = fb;
+  subs.profiles.set(uid, fs.onSnapshot(fs.doc(db, 'profiles', uid), (snap) => {
+    if (snap.exists()) raw.profiles[uid] = snap.data();
+    else delete raw.profiles[uid];
+    if (uid === sync.user?.uid) {
+      // A missing profile read from the offline cache may just not be downloaded yet.
+      sync.profile = snap.exists() ? snap.data() : snap.metadata.fromCache ? sync.profile : null;
+    }
+    rebuild();
+  }, () => {}));
 }
 
 function watchItems(gid) {
   const { fs, db } = fb;
-  const u = fs.onSnapshot(fs.collection(db, 'groups', gid, 'items'), (snap) => {
-    const S = H.getS();
-    const g = S.groups.find((x) => x.id === gid);
-    let touched = false;
+  subs.items.set(gid, fs.onSnapshot(fs.collection(db, G, gid, 'items'), (snap) => {
+    const items = (raw.items[gid] ||= {});
+    const me = sync.user?.uid;
     for (const ch of snap.docChanges()) {
-      if (ch.doc.metadata.hasPendingWrites) continue;
-      const r = ch.doc.data();
-      const res = applyItem(S, r, g?.claims || {});
-      if (!res) continue;
-      touched = true;
-      if (r.photoId) fetchPhoto(gid, r.photoId); // keep a copy on this phone, so it also shows offline
-      if (primed.has(gid) && r.by && r.by !== S.me) {
-        const what = r.kind === 'p' ? `a payment of ${r.currency}` : `“${r.desc}”`;
-        H.log(`${H.nm(r.by)} ${r.deleted ? 'deleted' : res === 'new' ? 'added' : 'edited'} ${what} in “${g?.name || 'a group'}”.`);
+      if (ch.type === 'removed') { delete items[ch.doc.id]; continue; }
+      const d = data(ch.doc);
+      items[ch.doc.id] = d;
+      if (d.photoId) fetchPhoto(gid, d.photoId); // keep a copy, so it also shows offline
+      if (itemsPrimed.has(gid) && !ch.doc.metadata.hasPendingWrites && d.updatedBy && d.updatedBy !== me) {
+        const what = d.kind === 'payment' ? `a payment of ${d.currency}` : `“${d.desc}”`;
+        H.log(`${H.nm(d.updatedBy)} ${d.deleted ? 'deleted' : ch.type === 'added' ? 'added' : 'edited'} ${what} in “${raw.groups[gid]?.name || 'a group'}”.`);
       }
     }
-    primed.add(gid);
-    if (touched) { H.saveQuiet(); H.rerender(true); }
-  }, (err) => { sync.error = err.code || String(err); });
-  itemUnsubs.set(gid, u);
+    itemsPrimed.add(gid);
+    rebuild();
+  }, (err) => { sync.error = err.code || String(err); }));
 }
 
-/** Upload whatever changed on this phone. Called after every save. */
-export function schedulePush() {
-  clearTimeout(pushTimer);
-  pushTimer = setTimeout(push, 400);
+let rebuildQueued = false;
+function rebuild() {
+  if (rebuildQueued) return;
+  rebuildQueued = true;
+  queueMicrotask(() => {
+    rebuildQueued = false;
+    if (!sync.user) return;
+    const next = derive(raw, sync.user.uid, hints);
+    const fresh = sigs(next);
+    overlay(next, H.getS(), mirror, drop); // keep changes made here that are not online yet
+    drop.clear();
+    mirror = fresh;
+    H.setView(next);
+    push();
+  });
 }
-async function push() {
+
+// ---------------------------------------------------------------- writing
+/** Write whatever changed on this phone. Call right after changing the view (before any await). */
+export function push() {
   const S = H.getS();
-  if (!fb || !sync.user || !S || sync.otherAccount) return;
+  if (!fb || !sync.user || !S) return;
+  const me = sync.user.uid, { fs, db } = fb;
+  const { groups, items } = pending(S, mirror, sent, new Set(Object.keys(raw.groups)));
+  for (const { key, sig, g } of groups) {
+    sent[key] = sig;
+    fs.updateDoc(fs.doc(db, G, g.id), { ...groupEdit(g), updatedAt: fs.serverTimestamp(), updatedBy: me }).catch((e) => refused(key, e));
+  }
+  for (const { key, sig, kind, row } of items) {
+    sent[key] = sig;
+    fs.setDoc(fs.doc(db, G, row.groupId, 'items', row.id), { ...itemDoc(row, kind, me), updatedAt: fs.serverTimestamp() }).catch((e) => refused(key, e));
+  }
+  pushPhotos();
+}
+function refused(key, err) {
+  delete sent[key];
+  drop.add(key);
+  rebuild();
+  fail(err);
+}
+function fail(err) {
+  sync.error = err?.code || String(err);
+  H.toast(sync.error === 'permission-denied' ? 'That change was refused. Are you still in this group?' : 'Sync problem. It will retry when online.');
+  H.rerender(true);
+}
+const me = () => sync.user.uid;
+const write = (p) => p.catch(fail);
+
+/** Your own name and colour. */
+export async function setProfile(name, color) {
+  await load();
   const { fs, db } = fb;
-  const { groups, items } = dirty(S);
-  if (!groups.length && !items.length) return pushPhotos();
-  // Each upload is marked as sent right away (Firebase queues it while offline and retries by itself).
-  // If Firebase refuses it outright, the mark is taken back, so the next save or app start sends it again.
-  for (const g of groups) {
-    const key = 'g:' + g.id, prev = S.sync.pushed[key], sent = groupSig(S, g);
-    S.sync.pushed[key] = sent;
-    fs.updateDoc(fs.doc(db, 'groups', g.id), { ...groupFields(g), people: peopleMap(S, g) }).catch((err) => { unmark(key, sent, prev); fail(err); });
-  }
-  for (const { kind, row } of items) {
-    const key = row.id, prev = S.sync.pushed[key], sent = row.updatedAt;
-    S.sync.pushed[key] = sent;
-    fs.setDoc(fs.doc(db, 'groups', row.groupId, 'items', row.id), { ...clean(row), kind, by: S.me }).catch((err) => { unmark(key, sent, prev); fail(err); });
-  }
-  await H.saveQuiet();
-  await pushPhotos();
+  const p = { name, color, updatedAt: fs.serverTimestamp() };
+  sync.profile = { name, color };
+  raw.profiles[me()] = { name, color };
+  rebuild();
+  return fs.setDoc(fs.doc(db, 'profiles', me()), p);
 }
-/** Take back a "sent" mark after Firebase refused the upload, unless a newer version was sent since. */
-function unmark(key, sent, prev) {
-  const S = H.getS();
-  if (!S?.sync?.pushed || S.sync.pushed[key] !== sent) return;
-  if (prev === undefined) delete S.sync.pushed[key]; else S.sync.pushed[key] = prev;
-  H.saveQuiet();
+
+/** New group: you, friends you already share a group with, and invite slots (with your private hints). */
+export function createGroup({ name, type, friendUids = [], hintsList = [] }) {
+  const { fs, db } = fb;
+  const gid = crypto.randomUUID(), now = new Date().toISOString();
+  const slots = {}, slotIds = [];
+  hintsList.forEach((h, i) => { const s = newSlotId(); slotIds.push(s); slots[s] = { createdBy: me(), code: inviteCode(), revoked: false, n: i + 1 }; });
+  write(fs.setDoc(fs.doc(db, G, gid), {
+    name, type, simplify: false, whiteboard: '', tripStart: '', tripEnd: '', deleted: false,
+    ownerUid: me(), memberUids: [me()], pastUids: [], slots, claims: {}, joins: {}, inviteCode: inviteCode(),
+    createdAt: now, updatedAt: fs.serverTimestamp(), updatedBy: me() }));
+  slotIds.forEach((s, i) => { if (hintsList[i]) setHint(s, hintsList[i]); });
+  for (const u of friendUids) addFriend(gid, u);
+  return gid;
 }
+
+/** A group you share with this friend, needed as proof to add them elsewhere. */
+function sharedGroupWith(uid, notGid) {
+  return Object.entries(raw.groups).find(([id, d]) => id !== notGid && (d.memberUids || []).includes(me()) && (d.memberUids || []).includes(uid))?.[0];
+}
+export function addFriend(gid, uid) {
+  const via = sharedGroupWith(uid, gid);
+  if (!via) return false;
+  const { fs, db } = fb;
+  write(fs.updateDoc(fs.doc(db, G, gid), { memberUids: fs.arrayUnion(uid), addOp: { uid, via }, updatedAt: fs.serverTimestamp(), updatedBy: me() }));
+  return true;
+}
+
+export function addSlot(g, hint) {
+  const { fs, db } = fb;
+  const s = newSlotId();
+  const n = Math.max(0, ...Object.values(g.slots || {}).map((x) => x.n || 0)) + 1;
+  write(fs.updateDoc(fs.doc(db, G, g.id), { [`slots.${s}`]: { createdBy: me(), code: inviteCode(), revoked: false, n },
+    slotOp: { slot: s, action: 'add', uid: '' }, updatedAt: fs.serverTimestamp(), updatedBy: me() }));
+  if (hint) setHint(s, hint);
+  return s;
+}
+export function revokeSlot(g, s) {
+  const { fs, db } = fb;
+  write(fs.updateDoc(fs.doc(db, G, g.id), { [`slots.${s}.revoked`]: true, slotOp: { slot: s, action: 'revoke', uid: '' }, updatedAt: fs.serverTimestamp(), updatedBy: me() }));
+}
+/** "This is Nico": tie a pending invite to someone already in the group. */
+export function linkSlot(g, s, uid) {
+  const { fs, db } = fb;
+  write(fs.updateDoc(fs.doc(db, G, g.id), { [`claims.${s}`]: uid, slotOp: { slot: s, action: 'link', uid }, updatedAt: fs.serverTimestamp(), updatedBy: me() }));
+}
+export function setHint(s, text) {
+  const { fs, db } = fb;
+  hints[s] = text; rebuild();
+  write(fs.setDoc(fs.doc(db, 'users', me(), 'hints', s), { text }));
+}
+export function leaveGroup(g) {
+  const { fs, db } = fb;
+  write(fs.updateDoc(fs.doc(db, G, g.id), { memberUids: fs.arrayRemove(me()), pastUids: fs.arrayUnion(me()), updatedAt: fs.serverTimestamp(), updatedBy: me() }));
+}
+
+export const groupLink = (g) => `${location.origin}${location.pathname}#/join/${g.id}/${g.inviteCode}`;
+export const slotLink = (g, s) => `${location.origin}${location.pathname}#/slot/${g.id}/${s}/${g.slots[s].code}`;
+
+/** Group link: join as yourself. Needs the internet (the group can't be read before joining). */
+export async function joinGroup(gid, code) {
+  await load();
+  const { fs, db } = fb;
+  await fs.updateDoc(fs.doc(db, G, gid), { memberUids: fs.arrayUnion(me()), [`joins.${me()}`]: { code, slot: '', at: fs.serverTimestamp() } });
+}
+/** Slot link: join and become that pending invite; its expenses become yours. */
+export async function claimSlot(gid, s, code) {
+  await load();
+  const { fs, db } = fb;
+  await fs.updateDoc(fs.doc(db, G, gid), { memberUids: fs.arrayUnion(me()), [`joins.${me()}`]: { code, slot: s, at: fs.serverTimestamp() }, [`claims.${s}`]: me() });
+}
+export { isSlot };
 
 // ---------------------------------------------------------------- photos
-// A shared group's receipt photos live at groups/{groupId}/photos/{photoId} as a small JPEG.
-// A changed photo always gets a new photoId, so a photo is uploaded once and never edited.
+// A receipt photo lives at groups2/{gid}/photos/{photoId} as a small JPEG. A changed photo always
+// gets a new photoId, so a photo is uploaded once and never edited.
 async function pushPhotos() {
   const S = H.getS();
   const { fs, db } = fb;
-  const shared = new Set(S.groups.filter((g) => g.shared && !g.nongroup).map((g) => g.id));
+  S.sync ||= { pushed: {} };
   for (const e of S.expenses) {
-    if (!e.photoId || e.deleted || !shared.has(e.groupId) || S.sync.pushed['ph:' + e.photoId]) continue;
+    if (!e.photoId || e.deleted || !raw.groups[e.groupId] || S.sync.pushed['ph:' + e.photoId]) continue;
+    S.sync.pushed['ph:' + e.photoId] = true;
     const data = await photoGet(e.photoId);
-    if (!data) continue; // the photo lives on another phone
+    if (!data) { delete S.sync.pushed['ph:' + e.photoId]; continue; } // the photo lives on another phone
     const small = await shrinkDataUrl(data);
     if (!small) continue;
-    S.sync.pushed['ph:' + e.photoId] = true;
-    fs.setDoc(fs.doc(db, 'groups', e.groupId, 'photos', e.photoId), { data: small, expenseId: e.id, by: S.me, updatedAt: H.nowIso() })
+    fs.setDoc(fs.doc(db, G, e.groupId, 'photos', e.photoId), { data: small, expenseId: e.id, by: me(), updatedAt: new Date().toISOString() })
       .catch((err) => { delete S.sync.pushed['ph:' + e.photoId]; fail(err); });
   }
   await H.saveQuiet();
 }
-
 const fetching = new Map();
-/** Get a shared photo from Firebase and keep it on this phone. Returns the picture or null. */
+/** Get a receipt photo from Firebase and keep it on this phone. Returns the picture or null. */
 export function fetchPhoto(gid, photoId) {
   if (!fb || !photoId) return Promise.resolve(null);
   if (fetching.has(photoId)) return fetching.get(photoId);
@@ -196,127 +312,29 @@ export function fetchPhoto(gid, photoId) {
     const have = await photoGet(photoId);
     if (have) return have;
     const { fs, db } = fb;
-    const snap = await fs.getDoc(fs.doc(db, 'groups', gid, 'photos', photoId));
-    const data = snap.exists() ? snap.data().data : null;
-    if (data) {
-      await photoPut(photoId, data);
+    const snap = await fs.getDoc(fs.doc(db, G, gid, 'photos', photoId));
+    const d = snap.exists() ? snap.data().data : null;
+    if (d) {
+      await photoPut(photoId, d);
       const S = H.getS();
-      S.sync.pushed['ph:' + photoId] = true; // already online, no need to upload it back
-      await H.saveQuiet();
+      if (S) { S.sync ||= { pushed: {} }; S.sync.pushed['ph:' + photoId] = true; await H.saveQuiet(); }
       H.rerender(true);
     }
-    return data;
+    return d;
   })().catch(() => null).finally(() => fetching.delete(photoId));
   fetching.set(photoId, p);
   return p;
 }
-function fail(err) {
-  sync.error = err?.code || String(err);
-  H.toast(sync.error === 'permission-denied' ? 'Sync was refused. Are you still in this group?' : 'Sync problem. It will retry when online.');
-}
-
-/** Put a group online and get its invite link. */
-export async function shareGroup(g) {
-  await signIn();
-  const S = H.getS();
-  const { fs, db } = fb;
-  const uid = sync.user.uid, code = inviteCode(), now = H.nowIso();
-  g.updatedAt = now;
-  const data = { ...groupFields(g), createdAt: g.createdAt || now, people: peopleMap(S, g), memberUids: [uid], ownerUid: uid, uids: { [S.me]: uid }, claims: {}, inviteCode: code };
-  await fs.setDoc(fs.doc(db, 'groups', g.id), data);
-  Object.assign(g, { shared: true, inviteCode: code, uids: data.uids, claims: {}, ownerUid: uid });
-  S.sync.pushed['g:' + g.id] = groupSig(S, g);
-  await H.saveQuiet();
-  if (!itemUnsubs.has(g.id)) watchItems(g.id);
-  await push();
-}
-
-export const inviteLink = (g) => `${location.origin}${location.pathname}#/join/${g.id}/${g.inviteCode}`;
-
-/** Add this account to a group, using the code from the invite link. */
-export async function joinGroup(gid, code) {
-  await signIn();
-  const { fs, db } = fb;
-  await fs.updateDoc(fs.doc(db, 'groups', gid), { memberUids: fs.arrayUnion(sync.user.uid), lastJoinCode: code });
-}
-
-/** "I am Juju": the placeholder person becomes this phone's own person. */
-export async function claimName(g, pid) {
-  const S = H.getS();
-  const { fs, db } = fb;
-  const now = H.nowIso(), me = S.me;
-  for (const r of [...S.expenses, ...S.payments]) if (r.groupId === g.id && rowHas(r, pid)) r.updatedAt = now;
-  renamePerson(S, pid, me);
-  g.uids = { ...g.uids, [me]: sync.user.uid };
-  g.claims = { ...g.claims, [pid]: me };
-  g.updatedAt = now;
-  await fs.updateDoc(fs.doc(db, 'groups', g.id),
-    'memberIds', g.memberIds, 'people', peopleMap(S, g), 'updatedAt', now,
-    new fs.FieldPath('uids', me), sync.user.uid, new fs.FieldPath('claims', pid), me);
-  S.sync.pushed['g:' + g.id] = groupSig(S, g);
-  await H.saveQuiet();
-  await push();
-}
-
-/** "I'm not on the list": add this phone's person to the group. */
-export async function addMeTo(g) {
-  const S = H.getS();
-  const { fs, db } = fb;
-  const now = H.nowIso(), me = S.me;
-  if (!g.memberIds.includes(me)) g.memberIds.push(me);
-  g.uids = { ...g.uids, [me]: sync.user.uid };
-  g.updatedAt = now;
-  await fs.updateDoc(fs.doc(db, 'groups', g.id), 'memberIds', g.memberIds, 'people', peopleMap(S, g), 'updatedAt', now, new fs.FieldPath('uids', me), sync.user.uid);
-  S.sync.pushed['g:' + g.id] = groupSig(S, g);
-  await H.saveQuiet();
-}
 
 // ---------------------------------------------------------- online backup
-// users/{userId}/backups/{backupId}            header: when, size, counts, number of parts
-// users/{userId}/backups/{backupId}/parts/{n}  the backup text, in pieces of up to 800,000 characters
-// Only the owner can read them (security rules). The newest KEEP backups are kept.
-const PART = 800_000, KEEP = 5;
-
-/** Upload one backup (the same text as the backup file). Returns the header. */
+// users/{uid}/backups/{id} (header) + /parts/{n}. Used in 2.0 to keep the 1.x data safe.
+const PART = 800_000;
 export async function backupOnline(json, meta = {}) {
-  const user = await signIn();
+  await load();
   const { fs, db } = fb;
   const id = new Date().toISOString().replace(/[:.]/g, '-');
   const parts = Math.max(1, Math.ceil(json.length / PART));
-  for (let i = 0; i < parts; i++) {
-    await fs.setDoc(fs.doc(db, 'users', user.uid, 'backups', id, 'parts', String(i)), { data: json.slice(i * PART, (i + 1) * PART) });
-  }
-  const head = { createdAt: H.nowIso(), parts, size: json.length, ...meta };
-  await fs.setDoc(fs.doc(db, 'users', user.uid, 'backups', id), head); // written last: a header means the backup is complete
-  // Keep only the newest few.
-  const all = await fs.getDocsFromServer(fs.query(fs.collection(db, 'users', user.uid, 'backups'), fs.orderBy('createdAt', 'desc')));
-  for (const old of all.docs.slice(KEEP)) {
-    const n = old.data().parts || 1;
-    for (let i = 0; i < n; i++) await fs.deleteDoc(fs.doc(db, 'users', user.uid, 'backups', old.id, 'parts', String(i)));
-    await fs.deleteDoc(old.ref);
-  }
-  return { id, ...head };
+  for (let i = 0; i < parts; i++) await fs.setDoc(fs.doc(db, 'users', me(), 'backups', id, 'parts', String(i)), { data: json.slice(i * PART, (i + 1) * PART) });
+  await fs.setDoc(fs.doc(db, 'users', me(), 'backups', id), { createdAt: new Date().toISOString(), parts, size: json.length, ...meta });
+  return id;
 }
-/** Newest first. */
-export async function listBackups() {
-  const user = await signIn();
-  const { fs, db } = fb;
-  const snap = await fs.getDocsFromServer(fs.query(fs.collection(db, 'users', user.uid, 'backups'), fs.orderBy('createdAt', 'desc')));
-  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-}
-/** The backup text of one online backup. */
-export async function loadBackup(id) {
-  const user = await signIn();
-  const { fs, db } = fb;
-  const head = await fs.getDocFromServer(fs.doc(db, 'users', user.uid, 'backups', id));
-  if (!head.exists()) throw Object.assign(new Error('missing'), { code: 'not-found' });
-  let text = '';
-  for (let i = 0; i < (head.data().parts || 1); i++) {
-    const p = await fs.getDocFromServer(fs.doc(db, 'users', user.uid, 'backups', id, 'parts', String(i)));
-    text += p.data().data;
-  }
-  return text;
-}
-
-/** Has this account picked who it is in the group? */
-export const claimedHere = (g) => !!sync.user && Object.values(g.uids || {}).includes(sync.user.uid);

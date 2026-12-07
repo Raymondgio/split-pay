@@ -1,58 +1,230 @@
 rules_version = '2';
 
-// Split Pay security rules (phase 7). Published in the Firebase console: Firestore > Rules.
-// Who can do what:
-//  - Only signed-in members of a group can read or change it and its expenses.
-//  - Anyone signed in may create a group with only themselves as member.
-//  - Someone with the invite link may add themselves (and only themselves) to the group.
-//  - Nothing is ever hard-deleted: deleting sets deleted = true.
+// Split Pay 2.0 security rules. Publish in the Firebase console: Firestore > Rules > paste > Publish.
+// Design: docs/08-central-db.md.
+//
+// A person is either an account (uid) or a pending invite slot (s_ + 20 chars) inside a group.
+// Nobody can type a name for someone else: names live only in profiles/{uid}.
+// Every expense lives in a group (non-group expenses were removed in 2.0).
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // ------------------------------------------------------------------ helpers
     function signedIn() { return request.auth != null; }
-    function isMember(data) { return signedIn() && request.auth.uid in data.memberUids; }
+    function me() { return request.auth.uid; }
+    function serverTime(d) { return d.updatedAt == request.time; }
+    function validName(n) { return n is string && n.size() >= 1 && n.size() <= 30; }
+    function grp(gid) { return get(/databases/$(database)/documents/groups2/$(gid)).data; }
+    function isMember(g) { return signedIn() && me() in g.memberUids; }
 
-    // Online backups: each account sees only its own.
-    match /users/{userId}/{document=**} {
-      allow read, write: if signedIn() && request.auth.uid == userId;
+    // Everyone an item in this group may name: current and past accounts, and every slot.
+    function people(g) {
+      return g.memberUids.toSet().union(g.pastUids.toSet()).union(g.slots.keys().toSet());
+    }
+    // The member list grows by exactly one: me.
+    function addsOnlyMe(old, nu) {
+      return nu.memberUids.toSet() == old.memberUids.toSet().union([me()].toSet())
+        && nu.memberUids.size() == old.memberUids.size() + 1;
     }
 
-    match /groups/{groupId} {
+    // ------------------------------------------------------------------ profiles
+    // Readable by uid only (no listing), so nobody can browse accounts.
+    match /profiles/{uid} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create, update: if signedIn() && me() == uid
+        && request.resource.data.keys().hasOnly(['name', 'color', 'updatedAt'])
+        && validName(request.resource.data.name)
+        && request.resource.data.color is string
+        && request.resource.data.color.matches('^#[0-9A-Fa-f]{6}$')
+        && serverTime(request.resource.data);
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------ private space
+    // Private slot hints and online backups: only the owner.
+    match /users/{userId}/{document=**} {
+      allow read, write: if signedIn() && me() == userId;
+    }
+
+    // ------------------------------------------------------------------ groups
+    // A join records joins[uid] = { code, slot, at }. `at` is server time, so every join is a
+    // real change and the code proof can never be inherited from an earlier joiner.
+    function joinEntryOk(old, nu) {
+      let j = nu.joins[me()];
+      return nu.joins.diff(old.joins).affectedKeys().hasOnly([me()])
+        && j.keys().hasOnly(['code', 'slot', 'at'])
+        && j.at == request.time;
+    }
+
+    // Group link: add yourself as a new person.
+    function groupJoinOk(old, nu) {
+      return !(me() in old.memberUids) && old.deleted == false
+        && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'joins'])
+        && joinEntryOk(old, nu)
+        && nu.joins[me()].slot == ''
+        && nu.joins[me()].code == old.inviteCode
+        && addsOnlyMe(old, nu);
+    }
+
+    // Slot link: join and become that pending invite.
+    function slotJoinOk(old, nu) {
+      let s = nu.joins[me()].slot;
+      return !(me() in old.memberUids) && old.deleted == false
+        && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'joins', 'claims'])
+        && joinEntryOk(old, nu)
+        && s in old.slots && old.slots[s].revoked == false && !(s in old.claims)
+        && nu.joins[me()].code == old.slots[s].code
+        && nu.claims.diff(old.claims).affectedKeys().hasOnly([s])
+        && nu.claims[s] == me()
+        && addsOnlyMe(old, nu);
+    }
+
+    // The slot's creator or the group owner may manage a slot.
+    function canManage(g, s) { return g.slots[s].createdBy == me() || g.ownerUid == me(); }
+
+    // One slot change per write, named in slotOp = { slot, action, uid? }.
+    //  add    : a new slot made by me
+    //  revoke : cancel an unclaimed slot
+    //  link   : "This is Nico" — tie an unclaimed slot to an account already in the group
+    function slotChangeOk(old, nu) {
+      let s = nu.slotOp.slot;
+      let a = nu.slotOp.action;
+      return nu.slotOp.keys().hasOnly(['slot', 'action', 'uid'])
+        && nu.slots.diff(old.slots).affectedKeys().hasOnly([s])
+        && nu.claims.diff(old.claims).affectedKeys().hasOnly([s])
+        && (
+          (a == 'add' && !(s in old.slots) && s.matches('^s_[A-Za-z0-9]{20}$')
+            && nu.slots.size() <= 50
+            && nu.slots[s].keys().hasOnly(['createdBy', 'code', 'revoked', 'n'])
+            && nu.slots[s].n is int
+            && nu.slots[s].createdBy == me()
+            && nu.slots[s].code is string && nu.slots[s].code.size() >= 16
+            && nu.slots[s].revoked == false
+            && nu.claims == old.claims)
+          || (a == 'revoke' && s in old.slots && !(s in old.claims) && canManage(old, s)
+            && nu.slots[s].diff(old.slots[s]).affectedKeys().hasOnly(['revoked'])
+            && nu.slots[s].revoked == true
+            && nu.claims == old.claims)
+          || (a == 'link' && s in old.slots && !(s in old.claims) && old.slots[s].revoked == false
+            && canManage(old, s)
+            && nu.slotOp.uid in old.memberUids
+            && nu.claims[s] == nu.slotOp.uid
+            && nu.slots == old.slots)
+        );
+    }
+
+    // Members edit settings and slots; never accounts, owner, invite code or joins.
+    function memberEditOk(old, nu) {
+      return isMember(old)
+        && nu.diff(old).affectedKeys().hasOnly(['name', 'type', 'simplify', 'whiteboard', 'tripStart', 'tripEnd',
+             'deleted', 'updatedAt', 'updatedBy', 'slots', 'claims', 'slotOp'])
+        && validName(nu.name)
+        && nu.updatedBy == me() && serverTime(nu)
+        && ((nu.slots == old.slots && nu.claims == old.claims) || slotChangeOk(old, nu));
+    }
+
+    // Add a friend: someone you already share another group with (that group is the proof).
+    function addFriendOk(old, nu) {
+      let x = nu.addOp.uid;
+      let via = get(/databases/$(database)/documents/groups2/$(nu.addOp.via)).data;
+      return isMember(old)
+        && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'addOp', 'updatedAt', 'updatedBy'])
+        && nu.addOp.keys().hasOnly(['uid', 'via'])
+        && !(x in old.memberUids)
+        && nu.memberUids.toSet() == old.memberUids.toSet().union([x].toSet())
+        && nu.memberUids.size() == old.memberUids.size() + 1
+        && me() in via.memberUids && x in via.memberUids
+        && nu.updatedBy == me() && serverTime(nu);
+    }
+
+    // Leave: remove only yourself (not the owner). You stay nameable in old items via pastUids.
+    function leaveOk(old, nu) {
+      return isMember(old) && me() != old.ownerUid
+        && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'pastUids', 'updatedAt', 'updatedBy'])
+        && nu.memberUids.toSet() == old.memberUids.toSet().difference([me()].toSet())
+        && nu.memberUids.size() == old.memberUids.size() - 1
+        && nu.pastUids.toSet() == old.pastUids.toSet().union([me()].toSet())
+        && nu.updatedBy == me() && serverTime(nu);
+    }
+
+    match /groups2/{gid} {
       allow read: if isMember(resource.data);
 
       allow create: if signedIn()
-        && request.resource.data.memberUids == [request.auth.uid]
-        && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.inviteCode is string
-        && request.resource.data.inviteCode.size() >= 8;
+        && request.resource.data.keys().hasAll(['name', 'ownerUid', 'memberUids', 'pastUids', 'slots', 'claims',
+             'joins', 'inviteCode', 'deleted', 'updatedAt', 'updatedBy'])
+        && request.resource.data.keys().hasOnly(['name', 'type', 'simplify', 'whiteboard', 'tripStart', 'tripEnd',
+             'deleted', 'ownerUid', 'memberUids', 'pastUids', 'slots', 'claims', 'joins', 'inviteCode',
+             'createdAt', 'updatedAt', 'updatedBy', 'slotOp', 'addOp'])
+        && validName(request.resource.data.name)
+        && request.resource.data.ownerUid == me()
+        && request.resource.data.memberUids == [me()]
+        && request.resource.data.pastUids == []
+        && request.resource.data.claims == {}
+        && request.resource.data.joins == {}
+        && request.resource.data.slots is map && request.resource.data.slots.size() <= 50
+        && request.resource.data.inviteCode is string && request.resource.data.inviteCode.size() >= 16
+        && request.resource.data.deleted == false
+        && request.resource.data.updatedBy == me() && serverTime(request.resource.data);
 
-      // Members edit the group, but cannot add or remove other accounts, or change the owner.
-      allow update: if isMember(resource.data)
-        && request.resource.data.memberUids == resource.data.memberUids
-        && request.resource.data.ownerUid == resource.data.ownerUid;
-
-      // Joining with the invite link: add only yourself, and prove you have the code.
-      allow update: if signedIn()
-        && !(request.auth.uid in resource.data.memberUids)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'lastJoinCode'])
-        && request.resource.data.lastJoinCode == resource.data.inviteCode
-        && request.resource.data.memberUids.toSet().difference(resource.data.memberUids.toSet()) == [request.auth.uid].toSet()
-        && resource.data.memberUids.toSet().difference(request.resource.data.memberUids.toSet()).size() == 0;
+      allow update: if signedIn() && (
+        groupJoinOk(resource.data, request.resource.data)
+        || slotJoinOk(resource.data, request.resource.data)
+        || memberEditOk(resource.data, request.resource.data)
+        || addFriendOk(resource.data, request.resource.data)
+        || leaveOk(resource.data, request.resource.data));
 
       allow delete: if false;
 
+      // ---------------------------------------------------------------- items
+      function itemOk(g, gid, d) {
+        return d.kind in ['expense', 'payment']
+          && d.groupId == gid
+          && d.amount is int && d.amount > 0 && d.amount <= 1000000000000000
+          && d.currency is string && d.currency.matches('^[A-Z]{3}$')
+          && d.ids is list && d.ids.size() >= 1 && d.ids.size() <= 50
+          && d.ids.toSet().difference(people(g)).size() == 0
+          && d.deleted is bool
+          && d.updatedBy == me() && serverTime(d);
+      }
+
       match /items/{itemId} {
-        allow read, create, update: if isMember(get(/databases/$(database)/documents/groups/$(groupId)).data);
+        allow read: if isMember(grp(gid));
+        allow create: if isMember(grp(gid)) && itemId.size() <= 64
+          && itemOk(grp(gid), gid, request.resource.data)
+          && request.resource.data.createdBy == me();
+        allow update: if isMember(grp(gid))
+          && itemOk(grp(gid), gid, request.resource.data)
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.kind == resource.data.kind;
         allow delete: if false;
       }
 
-      // Receipt photos: small JPEGs, members only.
+      // Receipt photos: small JPEGs, members only (as in 1.x).
       match /photos/{photoId} {
-        allow read: if isMember(get(/databases/$(database)/documents/groups/$(groupId)).data);
-        allow create, update: if isMember(get(/databases/$(database)/documents/groups/$(groupId)).data)
+        allow read: if isMember(grp(gid));
+        allow create, update: if isMember(grp(gid))
           && request.resource.data.data is string
           && request.resource.data.data.size() < 900000;
         allow delete: if false;
+      }
+    }
+
+    // ------------------------------------------------------------------ app version gate
+    match /meta/app {
+      allow read: if true;
+      allow write: if false; // set in the Firebase console only
+    }
+
+    // ------------------------------------------------------------------ 1.x data, read-only
+    // On switch day 1.x groups can be read (for the guided move) but no longer changed.
+    match /groups/{groupId} {
+      allow read: if signedIn() && me() in resource.data.memberUids;
+      allow write: if false;
+      match /{sub=**} {
+        allow read: if signedIn() && me() in get(/databases/$(database)/documents/groups/$(groupId)).data.memberUids;
+        allow write: if false;
       }
     }
   }

@@ -1,9 +1,11 @@
 import { loadCore, split, balances, balancesConverted } from './core.js';
-import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, photoReplaceAll, compressImage, summaryImage, shareFile } from './media.js';
-import { sync, initSync, start, refresh, warm, signIn, logIn, createAccount, resetPassword, signOut, schedulePush, fetchPhoto, backupOnline, listBackups, loadBackup, shareGroup, inviteLink, joinGroup, claimName, addMeTo, claimedHere } from './sync.js';
+import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, compressImage, summaryImage, shareFile } from './media.js';
+import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
+  createGroup, addFriend, addSlot, revokeSlot, linkSlot, setHint, leaveGroup, groupLink, slotLink, joinGroup, claimSlot } from './sync.js';
+import { groupPeople } from './model.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '1.2.2';
+const APP_VERSION = '2.0.0';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -26,42 +28,44 @@ const I = {
 };
 
 // ---------------------------------------------------------------- state
-let S = null; // saved data
+// S = this phone's view of the online data (rebuilt from Firestore by sync.js) plus its own settings.
+// Groups, people, expenses and payments live in Firebase; settings, activity and the PIN stay on this phone.
+let S = null;
+let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so it can be downloaded)
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, conv: {},
   auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
-  bk: { busy: false, list: null, err: '' } };
+  join: null };
 const $app = document.getElementById('app');
 
-async function saveQuiet() { await kvPut('state', S); }
-async function saveState() { await kvPut('state', S); if (S?.sync?.uid) schedulePush(); }
+async function saveQuiet() { if (S) await kvPut('state', S); }
+/** Send changes online first (synchronously, before any await), then save this phone's copy. */
+async function saveState() { push(); await saveQuiet(); }
 async function commit() { await saveState(); render(); }
 /** Re-draw after a change from a friend, but never under someone's fingers while they type. */
 function softRender() {
   const h = location.hash;
-  const busy = /^#\/(expense|payment|new-group)/.test(h) || /\/(set|wb)$/.test(h) || document.activeElement?.matches?.('input, textarea, select');
+  // Don't redraw under someone typing. A select that just changed doesn't count, so picks like "This is…" show at once.
+  const typing = document.activeElement?.matches?.('textarea, input:not([type=checkbox]):not([type=radio])');
+  const busy = /^#\/(expense|payment|new-group)/.test(h) || /\/wb$/.test(h) || typing;
   if (!busy) render();
 }
 
-/** Fill in fields added after version 1.0, so older data keeps working. */
+/** Fill in missing settings, so older saved data keeps working. */
 function migrate(s) {
   s.settings = { theme: 'dark', currency: 'IDR', ...s.settings };
   s.settings.categories ||= structuredClone(DEFAULT_CATS);
   s.settings.presets ||= [];
   s.settings.rates ||= {};
   s.settings.lock ??= null;
-  for (const g of s.groups) { g.whiteboard ??= ''; g.tripStart ??= ''; g.tripEnd ??= ''; }
+  s.people ||= []; s.groups ||= []; s.expenses ||= []; s.payments ||= []; s.activity ||= [];
   for (const e of s.expenses) { e.repeat ??= 'none'; e.photoId ??= null; }
-  let ng = s.groups.find((g) => g.nongroup);
-  if (!ng) {
-    ng = { id: crypto.randomUUID(), name: 'Non-group expenses', type: 'Other', nongroup: true, memberIds: [], simplify: false, whiteboard: '', tripStart: '', tripEnd: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deleted: false };
-    s.groups.push(ng);
-  }
-  for (const p of s.people) if (!ng.memberIds.includes(p.id)) ng.memberIds.push(p.id);
-  s.sync ||= { uid: null, pushed: {} };
+  s.sync ||= { pushed: {} };
   s.sync.pushed ||= {};
-  s.version = 2;
+  s.version = 3;
   return s;
 }
+/** An empty view for an account; keeps the theme of whoever used the phone before. */
+const freshState = (uid, theme = 'dark') => migrate({ version: 3, me: uid, named: false, settings: { theme, currency: 'IDR' } });
 
 // -------------------------------------------------------------- helpers
 const uid = () => crypto.randomUUID();
@@ -72,11 +76,18 @@ const person = (id) => S.people.find((p) => p.id === id) || { id, name: 'Someone
 const nm = (id) => (id === S.me ? 'You' : person(id).name);
 const group = (id) => S.groups.find((g) => g.id === id && !g.deleted);
 const liveGroups = () => S.groups.filter((g) => !g.deleted);
-const realGroups = () => liveGroups().filter((g) => !g.nongroup);
-const nonGroup = () => S.groups.find((g) => g.nongroup);
-const friends = () => S.people.filter((p) => p.id !== S.me);
+const realGroups = liveGroups;
+/** Friends = accounts you share at least one group with. Pending invites are not friends yet. */
+const friends = () => {
+  const ids = new Set();
+  for (const g of liveGroups()) for (const u of g.memberUids || []) if (u !== S.me) ids.add(u);
+  return [...ids].map(person).sort((a, b) => a.name.localeCompare(b.name));
+};
 const catName = (e) => S.settings.categories.find((c) => c.e === e)?.n || 'Other';
-const groupTitle = (g) => (g.nongroup ? 'Non-group expenses' : g.name);
+const groupTitle = (g) => g.name || '';
+const rowsOf = (g) => [...S.expenses, ...S.payments].filter((r) => r.groupId === g.id && !r.deleted);
+/** Small grey tag after a pending invite's name. */
+const tag = (id) => { const p = person(id); return p.slot ? ` <span class="mut" style="font-size:12px">${p.revoked ? 'removed invite' : 'pending'}</span>` : ''; };
 
 function fmt(amount, cur) {
   const d = CUR[cur] ?? 2;
@@ -105,16 +116,7 @@ function log(text) {
   S.activity.unshift({ id: uid(), ts: nowIso(), text });
   if (S.activity.length > 300) S.activity.length = 300;
 }
-function addPerson(name) {
-  const clean = name.trim();
-  if (!clean) return null;
-  const found = friends().find((p) => p.name.toLowerCase() === clean.toLowerCase());
-  if (found) return found;
-  const p = { id: uid(), name: clean, color: COLORS[(S.people.length - 1) % COLORS.length], updatedAt: nowIso() };
-  S.people.push(p);
-  nonGroup().memberIds.push(p.id);
-  return p;
-}
+const colorFor = (id) => COLORS[[...id].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % COLORS.length];
 const go = (hash) => { location.hash = hash; };
 const back = () => history.back();
 
@@ -195,7 +197,7 @@ function runRepeats() {
     while (next <= t && n < 60) {
       const id = stableId(`${cur.id}|${next}`);
       if (S.expenses.some((x) => x.id === id)) { cur.repeat = 'none'; cur.updatedAt = nowIso(); break; }
-      const copy = { ...structuredClone(cur), id, date: next, createdAt: nowIso(), updatedAt: nowIso(), photoId: null };
+      const copy = { ...structuredClone(cur), id, date: next, createdAt: nowIso(), updatedAt: nowIso(), photoId: null, createdBy: undefined };
       cur.repeat = 'none'; cur.updatedAt = nowIso();
       S.expenses.push(copy);
       cur = copy; n++;
@@ -215,27 +217,21 @@ const fab = (gid = '') => `<button class="fab" data-act="new-expense" data-gid="
 const topBack = (title, right = '<span style="width:28px"></span>', icon = I.back) =>
   `<div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${icon}</button><h1>${title}</h1>${right}</div>`;
 
-/** Step 2 after log-in on a phone with no data: type your name, or bring back an online backup. */
+const invitedHash = () => /^#\/(join|slot)\//.test(location.hash);
+/** Step 2 after log-in, once per account: your name. Friends see it in every group you share. */
 function vOnboard() {
-  const invited = location.hash.startsWith('#/join/');
-  if (ui.bk.list === null && !ui.bk.loading) {
-    ui.bk.loading = true;
-    listBackups().then((l) => { ui.bk.list = l; }).catch(() => { ui.bk.list = []; }).finally(() => { ui.bk.loading = false; render(); });
-  }
-  const latest = ui.bk.list?.[0];
+  const invited = invitedHash();
   return `<div class="page"><div style="height:12vh"></div>
     <h2 class="title">Welcome to<br><span class="pos">Split Pay</span></h2>
-    <p class="mut" style="margin:10px 0 22px">${invited ? 'A friend invited you to a group. First, type your name.' : 'Split costs with friends. No ads. Your data stays on this phone; only groups you share go online.'}</p>
-    ${latest ? `<div class="card"><b>You have an online backup</b><p class="hint" style="text-align:left;margin:4px 0 10px">${new Date(latest.createdAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${latest.expenses ?? '?'} expenses · ${latest.groups ?? '?'} groups</p>
-      <button class="btn" data-act="restore-online" data-id="${esc(latest.id)}" ${ui.bk.busy ? 'disabled' : ''}>${ui.bk.busy ? 'Restoring…' : 'Restore it'}</button></div>
-      <div class="lbl" style="margin-top:18px">Or start fresh: your name</div>` : '<div class="lbl">Your name</div>'}
+    <p class="mut" style="margin:10px 0 22px">${invited ? 'A friend invited you to a group. First, type your name.' : 'Split costs with friends. No ads.'} Friends see this name in every group you share, and only you can change it.</p>
+    <div class="lbl">Your name</div>
     <input class="input" id="ob-name" placeholder="e.g. Raymond" autocomplete="off" maxlength="30">
-    <div class="bottom"><button class="btn ${latest ? 'ghost' : ''}" data-act="onboard">Start</button></div>
+    <div class="bottom"><button class="btn" data-act="onboard" ${ui.obBusy ? 'disabled' : ''}>${ui.obBusy ? 'Saving…' : 'Start'}</button></div>
     <p class="hint" style="margin-top:14px">Logged in as ${esc(sync.user?.email || '')} · <button class="link" data-act="sign-out">Log out</button></p></div>`;
 }
 /** Step 1: nobody may use the app without logging in. */
 function vGate() {
-  const invited = location.hash.startsWith('#/join/');
+  const invited = invitedHash();
   if (invited && !ui.gateSet) { ui.gateSet = true; ui.auth.mode = 'signup'; }
   return `<div class="page"><div style="height:7vh"></div>
     <div class="center"><img src="icons/icon.svg" alt="" width="64" height="64" style="border-radius:16px"></div>
@@ -247,14 +243,6 @@ function vNoConnection() {
     <h2 class="title center">No internet</h2>
     <p class="mut center" style="margin:10px 0 22px">Split Pay needs the internet the first time, to log in. After that it also works offline.</p>
     <button class="btn" data-act="reload">Try again</button></div>`;
-}
-function vOtherAccount() {
-  return `<div class="page"><div style="height:12vh"></div>
-    <h2 class="title">This phone has someone else's data</h2>
-    <p class="mut" style="margin:10px 0 22px">The expenses on this phone belong to a different account than ${esc(sync.user?.email || '')}. Log out so the owner can log in again, or erase this phone's data to use your account here.</p>
-    <button class="btn" data-act="sign-out">Log out</button>
-    <button class="btn danger" style="margin-top:12px" data-act="erase-local">Erase this phone's data</button>
-    <p class="hint" style="margin-top:12px">Erasing does not touch shared groups or online backups.</p></div>`;
 }
 
 function vLock() {
@@ -271,17 +259,14 @@ function vLock() {
 }
 
 function vGroups() {
-  const gs = realGroups(), ng = nonGroup();
+  const gs = realGroups();
   const total = {};
   const add = (nets) => { for (const c in nets) total[c] = (total[c] || 0) + nets[c]; };
   const cards = gs.map((g) => {
     const nets = myNets(groupBal(g)); add(nets);
     return `<button class="row" data-act="go" data-to="#/g/${g.id}"><div class="tile">${TYPES[g.type] || '👥'}</div>
-      <div class="mid"><b>${esc(g.name)}</b><small>${g.memberIds.length} people · ${esc(g.type)}${g.shared ? ' · shared' : ''}${tripText(g)}</small></div>${netsHtml(nets, 'settled up')}</button>`;
+      <div class="mid"><b>${esc(g.name)}</b><small>${g.memberIds.length} people · ${esc(g.type)}${tripText(g)}</small></div>${netsHtml(nets, 'settled up')}</button>`;
   }).join('');
-  const ngNets = myNets(groupBal(ng)); add(ngNets);
-  const ngRow = friends().length || hasItems(ng)
-    ? `<button class="row" data-act="go" data-to="#/g/${ng.id}"><div class="tile">👤</div><div class="mid"><b>Non-group expenses</b><small>With friends, outside any group</small></div>${netsHtml(ngNets, 'settled up')}</button>` : '';
   const keys = Object.keys(total).filter((c) => total[c] !== 0).sort((a, b) => Math.abs(total[b]) - Math.abs(total[a]));
   const line = (c) => `${total[c] > 0 ? 'you are owed' : 'you owe'} ${fmt(total[c], c)}`;
   const hero = !keys.length
@@ -289,13 +274,13 @@ function vGroups() {
     : `<div class="hero"><div class="small">Overall, ${total[keys[0]] > 0 ? 'you are owed' : 'you owe'}</div>
        <div class="big ${total[keys[0]] > 0 ? 'pos' : 'neg'}">${fmt(total[keys[0]], keys[0])}</div>
        ${keys.slice(1).map((c) => `<div class="sub ${total[c] > 0 ? 'pos' : 'neg'}">and ${line(c)}</div>`).join('')}</div>`;
-  const canAdd = gs.length || friends().length;
+  const canAdd = gs.length;
+  const waiting = !gs.length && !sync.groupsReady && sync.user;
   return `<div class="page"><div class="top"><h1>Split Pay</h1>
       <button class="icon-btn" data-act="go" data-to="#/search" aria-label="Search">${I.search}</button>
       <button class="icon-btn right" data-act="new-group" aria-label="New group">${I.plus}</button></div>
     ${hero}<div class="lbl">Groups</div>
-    ${cards || `<div class="empty"><b>No groups yet</b>Create a group, add your friends, then add the first expense.</div>`}
-    ${ngRow}
+    ${cards || (waiting ? '<div class="hint" style="text-align:left">Loading your groups…</div>' : `<div class="empty"><b>No groups yet</b>Create a group, then invite your friends with a link.</div>`)}
     <button class="btn ghost" style="margin-top:18px" data-act="new-group">+ Create a group</button>
     </div>${canAdd ? fab() : ''}${tabs('groups')}`;
 }
@@ -342,15 +327,17 @@ function vGroup(g) {
     lastMonth = month;
     return head + rowHtml(it);
   }).join('');
-  const sub = g.nongroup ? 'Expenses with friends, outside any group' : `${g.memberIds.length} people · ${esc(g.type)}${g.shared ? ' · shared' : ''}${tripText(g)}`;
+  const pend = g.memberIds.filter((id) => person(id).slot).length;
+  const sub = `${g.memberIds.length} people${pend ? ` (${pend} pending)` : ''} · ${esc(g.type)}${tripText(g)}`;
   return `<div class="page"><div class="top"><button class="icon-btn" data-act="go" data-to="#/" aria-label="Back">${I.back}</button><span></span>
-      ${g.nongroup ? '' : `<button class="icon-btn right" data-act="go" data-to="#/g/${g.id}/set" aria-label="Group settings">${I.gear}</button>`}</div>
+      <button class="icon-btn right" data-act="go" data-to="#/g/${g.id}/set" aria-label="Group settings">${I.gear}</button></div>
     <h2 class="title">${esc(groupTitle(g))}</h2><div class="mut">${sub}</div>
+    ${pend && g.memberUids.length === 1 && !items.length ? `<div class="card" style="margin-top:12px"><b>Invite your friends</b><p class="hint" style="text-align:left;margin:4px 0 10px">Each pending person has their own link. Send it, and they appear here with their own name once they join.</p><button class="btn" data-act="go" data-to="#/g/${g.id}/set">Send invite links</button></div>` : ''}
     ${sum}
     <div class="chips"><button class="chip pri" data-act="go" data-to="#/g/${g.id}/bal">Settle up</button>
       <button class="chip" data-act="go" data-to="#/g/${g.id}/bal">Balances</button>
       <button class="chip" data-act="go" data-to="#/g/${g.id}/totals">Totals</button>
-      ${g.nongroup ? '' : `<button class="chip" data-act="go" data-to="#/g/${g.id}/wb">Whiteboard</button>`}
+      <button class="chip" data-act="go" data-to="#/g/${g.id}/wb">Whiteboard</button>
       <button class="chip" data-act="share-summary" data-gid="${g.id}">Share</button>
       <button class="chip" data-act="export-csv" data-gid="${g.id}">Export</button></div>
     ${list || `<div class="empty"><b>No expenses yet</b>Tap + to add the first one.</div>`}
@@ -366,7 +353,7 @@ function vBalances(g) {
     else convErr = r.error.startsWith('rate:') ? `Set the ${r.error.slice(5)} rate in Account → Exchange rates to see everything in ${S.settings.currency}.` : r.error;
   }
   const showConv = conv && !convErr;
-  const ids = g.nongroup ? [S.me, ...g.memberIds.filter((id) => id !== S.me && bal.some((c) => c.nets.some((n) => n.id === id)))] : g.memberIds;
+  const ids = groupPeople(g, rowsOf(g)).filter((id) => g.memberIds.includes(id) || bal.some((c) => c.nets.some((n) => n.id === id && n.amount)));
   const cards = ids.map((id) => {
     const totals = bal.map((c) => ({ cur: c.currency, n: c.nets.find((x) => x.id === id)?.amount || 0 })).filter((x) => x.n !== 0);
     const title = totals.length
@@ -376,7 +363,7 @@ function vBalances(g) {
     const lines = debts.map((d) => `<div class="lines">${debtText(d.from, d.to, d.amount, d.cur)}</div>${showConv ? '' : `
       <div class="acts"><button class="chip" data-act="remind" data-gid="${g.id}" data-from="${d.from}" data-to="${d.to}" data-amount="${d.amount}" data-cur="${d.cur}">Remind</button>
       <button class="chip pri" data-act="new-payment" data-gid="${g.id}" data-from="${d.from}" data-to="${d.to}" data-amount="${d.amount}" data-cur="${d.cur}">Settle up</button></div>`}`).join('');
-    return `<div class="card"><div class="head">${av(id)}<div><b>${esc(nm(id))}</b> ${title}</div></div>${lines}</div>`;
+    return `<div class="card"><div class="head">${av(id)}<div><b>${esc(nm(id))}</b>${tag(id)} ${title}</div></div>${lines}</div>`;
   }).join('');
   const multiCur = groupBal(g).length > 1;
   return `<div class="page sheet">${topBack('Balances')}
@@ -384,16 +371,27 @@ function vBalances(g) {
     ${multiCur || conv ? `<button class="setrow" data-act="toggle-conv" data-gid="${g.id}"><div><b>Show all in ${S.settings.currency}</b><small>${showConv ? 'Converted with your exchange rates. Turn off to settle up.' : 'Uses the rates in Account → Exchange rates'}</small></div><div class="switch ${conv ? 'on' : ''}"></div></button>` : ''}
     ${convErr ? `<div class="hint err" style="margin-top:8px">${esc(convErr)}</div>` : ''}
     ${cards}
-    ${g.nongroup ? '' : `<button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${g.id}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>`}
+    <button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${g.id}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>
     <button class="btn ghost" style="margin-top:14px" data-act="new-payment" data-gid="${g.id}">Record a payment</button>
     <div class="bottom two"><button class="btn ghost" data-act="share-image" data-gid="${g.id}">As picture</button><button class="btn" data-act="share-summary" data-gid="${g.id}">Share to WhatsApp</button></div></div>`;
 }
 
 function vGroupSettings(g) {
-  const used = new Set();
-  for (const e of S.expenses) if (e.groupId === g.id && !e.deleted) { e.payers.forEach((x) => used.add(x.id)); e.shares.forEach((x) => used.add(x.id)); }
-  for (const p of S.payments) if (p.groupId === g.id && !p.deleted) { used.add(p.from); used.add(p.to); }
-  const others = S.people.filter((p) => !g.memberIds.includes(p.id));
+  const used = new Set(rowsOf(g).flatMap((r) => (r.payers ? [...r.payers, ...r.shares].map((a) => a.id) : [r.from, r.to])));
+  const owner = g.ownerUid === S.me;
+  const addable = friends().filter((p) => !g.memberUids.includes(p.id));
+  const accounts = g.memberUids.filter((id) => id !== S.me);
+  const memberRow = (id) => {
+    const p = person(id);
+    if (!p.slot) {
+      return `<div class="person">${av(id)}<div class="n">${esc(nm(id))}<small>${id === g.ownerUid ? 'created the group' : 'joined'}</small></div></div>`;
+    }
+    const canManage = g.slots[id]?.createdBy === S.me || owner;
+    return `<div class="card" style="padding:10px 12px"><div class="person" style="padding:0">${av(id)}<div class="n">${esc(p.name)}${tag(id)}<small>${p.hint ? 'Only you see this name' : 'Waiting for this person to join'}${used.has(id) ? ' · has expenses' : ''}</small></div></div>
+      <div class="acts" style="margin-top:8px"><button class="chip pri" data-act="send-slot" data-gid="${g.id}" data-id="${id}">Send their link</button>
+      ${canManage && accounts.length ? `<select class="chip" data-in="slot-link" data-gid="${g.id}" data-id="${id}" aria-label="This is"><option value="">This is…</option>${accounts.map((u) => opt(u, person(u).name, '')).join('')}</select>` : ''}
+      ${canManage && !used.has(id) ? `<button class="chip" data-act="slot-revoke" data-gid="${g.id}" data-id="${id}">Remove</button>` : ''}</div></div>`;
+  };
   return `<div class="page sheet">${topBack('Group settings')}
     <div class="lbl">Name</div><input class="input" data-in="g-name" data-gid="${g.id}" value="${esc(g.name)}" maxlength="40">
     <div class="lbl">Type</div><select class="input" data-in="g-type" data-gid="${g.id}">${Object.keys(TYPES).map((t) => opt(t, `${TYPES[t]}  ${t}`, g.type)).join('')}</select>
@@ -401,30 +399,17 @@ function vGroupSettings(g) {
     <div class="tools" style="margin-top:0"><label>From<input type="date" data-in="g-date" data-k="tripStart" data-gid="${g.id}" value="${esc(g.tripStart)}"></label>
       <label>To<input type="date" data-in="g-date" data-k="tripEnd" data-gid="${g.id}" value="${esc(g.tripEnd)}"></label></div>
     <div class="lbl">Members</div>
-    ${g.memberIds.map((id) => `<div class="person">${av(id)}<div class="n">${esc(nm(id))}${id === S.me ? '' : `<small>${used.has(id) ? 'has expenses in this group' : 'no expenses yet'}</small>`}</div>
-      ${id !== S.me && !used.has(id) ? `<button class="chip" data-act="g-remove" data-gid="${g.id}" data-id="${id}">Remove</button>` : ''}</div>`).join('')}
-    ${others.length ? `<div class="boxrow"><span class="mut">Add a friend</span><select data-in="g-add" data-gid="${g.id}"><option value="">Choose…</option>${others.map((p) => opt(p.id, p.name, '')).join('')}</select></div>` : ''}
-    <div class="inline"><input class="input" id="g-new" placeholder="New person's name" maxlength="30"><button class="chip pri" data-act="g-add-new" data-gid="${g.id}">Add</button></div>
+    ${g.memberIds.map(memberRow).join('')}
+    ${addable.length ? `<div class="boxrow"><span class="mut">Add a friend</span><select data-in="g-add" data-gid="${g.id}"><option value="">Choose…</option>${addable.map((p) => opt(p.id, p.name, '')).join('')}</select></div>` : ''}
+    <div class="lbl">Invite someone new</div>
+    <div class="inline"><input class="input" id="g-new" placeholder="A note only you see, e.g. Nico" maxlength="30"><button class="chip pri" data-act="g-add-slot" data-gid="${g.id}">Add</button></div>
+    <div class="hint" style="text-align:left;margin-top:6px">Adds a pending person you can split with right away. They get their own link; their real name shows once they join.</div>
+    <div class="lbl">Group link</div>
+    <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">Anyone with this link can join as a new person. To invite a specific pending person, use their own link above.</p>
+      <button class="btn ghost" data-act="send-invite" data-gid="${g.id}">Send group link</button></div>
     <button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${g.id}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>
-    ${vShareBox(g)}
-    <button class="btn danger" style="margin-top:22px" data-act="g-delete" data-gid="${g.id}">Delete group</button></div>`;
-}
-
-// ------------------------------------------------------ sharing (phase 7)
-function vShareBox(g) {
-  warm();
-  if (!g.shared) {
-    return `<div class="lbl">Share with friends</div>
-      <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">Friends get a link, log in with their email and a password, pick their name, and then everyone adds expenses to this group from their own phone. The group is stored online (Google Firebase); other groups stay only on this phone.</p>
-      ${sync.user
-        ? `<button class="btn" data-act="share-group" data-gid="${g.id}" ${sync.busy ? 'disabled' : ''}>${sync.busy === 'share' ? 'Sharing…' : 'Share this group'}</button>`
-        : `<button class="btn" data-act="need-login">Log in to share</button>`}</div>`;
-  }
-  const joined = g.memberIds.filter((id) => g.uids?.[id]).length;
-  return `<div class="lbl">Shared group</div>
-    <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">${joined} of ${g.memberIds.length} people have joined. ${g.memberIds.map((id) => `${esc(nm(id))} ${g.uids?.[id] ? '✓' : '…'}`).join(' · ')}</p>
-    ${g.inviteCode ? `<button class="btn" data-act="send-invite" data-gid="${g.id}">Send invite link</button>` : ''}
-    ${sync.user ? '' : `<button class="btn ghost" style="margin-top:8px" data-act="need-login">Log in to keep this group in sync</button>`}</div>`;
+    ${owner ? `<button class="btn danger" style="margin-top:22px" data-act="g-delete" data-gid="${g.id}">Delete group</button>`
+      : `<button class="btn danger" style="margin-top:22px" data-act="g-leave" data-gid="${g.id}">Leave group</button>`}</div>`;
 }
 
 /** Log in / create account / forgot password. Used on its own page and inside the join screen. */
@@ -433,7 +418,7 @@ function authForm() {
   const title = m === 'signup' ? 'Create an account' : m === 'reset' ? 'Reset your password' : 'Log in';
   const field = (k, label, type, auto, ph) => `<div class="lbl">${label}</div><input class="input" id="auth-${k}" data-in="auth" data-k="${k}" type="${type}" value="${esc(a[k])}" autocomplete="${auto}" placeholder="${ph}" ${k === 'email' ? 'inputmode="email" autocapitalize="off"' : ''}>`;
   return `<h2 class="title" style="font-size:24px">${title}</h2>
-    ${m === 'signup' ? '<p class="mut" style="margin:6px 0 0">Only needed to share groups. Use any email you can open, so you can reset the password later.</p>' : ''}
+    ${m === 'signup' ? '<p class="mut" style="margin:6px 0 0">Use any email you can open, so you can reset the password later.</p>' : ''}
     ${m === 'reset' ? '<p class="mut" style="margin:6px 0 0">We will email you a link to choose a new password.</p>' : ''}
     ${field('email', 'Email', 'email', 'email', 'you@example.com')}
     ${m !== 'reset' ? field('password', 'Password', 'password', m === 'signup' ? 'new-password' : 'current-password', m === 'signup' ? 'At least 6 characters' : '') : ''}
@@ -446,42 +431,27 @@ function authForm() {
       ${m === 'login' ? '<button class="link" data-act="auth-mode" data-m="reset">Forgot password?</button>' : ''}
     </div>`;
 }
-function vLogin() {
-  if (sync.user) { setTimeout(() => { history.replaceState(null, '', ui.afterLogin || '#/account'); render(); }, 0); return '<div class="page"></div>'; }
-  warm();
-  return `<div class="page sheet">${topBack('Account')}${authForm()}</div>`;
-}
 
-function vJoin(gid, code) {
+function vJoin(gid, code, sid = '') {
   const head = `<div class="page"><div class="top center"><button class="icon-btn" data-act="go" data-to="#/" aria-label="Close">${I.close}</button><h1>Join a group</h1><span style="width:28px"></span></div>`;
+  // Wait for the log-in check: this phone's saved copy may belong to someone else.
+  if (!sync.user || sync.user.uid !== S.me) return `${head}<div style="height:6vh"></div><h2 class="title">Joining…</h2></div>`;
   const g = group(gid);
-  warm();
-  if (sync.user && !g && !sync.busy && !sync.error && ui.joinTried !== code) {
-    ui.joinTried = code;
-    setTimeout(() => actions['join-retry']({ gid, code }), 0);
+  if (g && g.memberUids.includes(S.me)) { setTimeout(() => { history.replaceState(null, '', `#/g/${g.id}`); render(); }, 0); return head + '</div>'; }
+  const key = `${gid}/${sid}/${code}`;
+  if (ui.join?.key !== key) {
+    ui.join = { key, state: 'busy', err: '' };
+    setTimeout(() => actions['join-go']({ gid, code, sid }), 0);
   }
-  if (!sync.user) {
-    if (!ui.joinFormSet) { ui.joinFormSet = true; ui.auth.mode = 'signup'; }
-    return `${head}<p class="mut" style="margin:6px 0 4px">You're invited to a shared group. Create an account (or log in) so Split Pay knows it's you.</p>
-      ${authForm()}</div>`;
-  }
-  if (!g) {
-    return `${head}<div style="height:6vh"></div><h2 class="title">Joining…</h2>
-      <p class="mut" style="margin:10px 0 22px">Logged in as ${esc(sync.user.email)}. Getting the group.</p>
-      ${sync.error ? `<div class="hint err">${esc(syncErrorText())}</div><button class="btn" style="margin-top:12px" data-act="join-retry" data-gid="${gid}" data-code="${esc(code)}">Try again</button>` : ''}</div>`;
-  }
-  if (claimedHere(g)) { setTimeout(() => { history.replaceState(null, '', `#/g/${g.id}`); render(); }, 0); return head + '</div>'; }
-  const open = g.memberIds.filter((id) => !g.uids?.[id]);
-  return `${head}<h2 class="title">${esc(g.name)}</h2>
-    <p class="mut" style="margin:6px 0 16px">Who are you in this group?</p>
-    ${open.map((id) => `<button class="person" data-act="claim" data-gid="${g.id}" data-id="${id}">${av(id)}<div class="n">I am ${esc(person(id).name)}</div><span class="pos">›</span></button>`).join('')}
-    <button class="btn ghost" style="margin-top:16px" data-act="add-me" data-gid="${g.id}">I'm not on the list, add me as ${esc(person(S.me).name)}</button></div>`;
+  const j = ui.join;
+  return `${head}<div style="height:6vh"></div><h2 class="title">${j.state === 'err' ? 'Could not join' : 'Joining…'}</h2>
+    <p class="mut" style="margin:10px 0 22px">${j.state === 'err' ? esc(j.err) : j.state === 'done' ? 'Joined. Getting the group…' : `Logged in as ${esc(sync.user?.email || '')}. This needs the internet.`}</p>
+    ${j.state === 'err' ? `<button class="btn" data-act="join-retry">Try again</button>` : ''}</div>`;
 }
 function syncErrorText(code) {
   const e = code || sync.error;
   if (e === 'not-found') return 'This invite link does not work any more. Ask for a new one.';
-  if (e === 'permission-denied') return 'This invite link was not accepted. Ask your friend to send it again.';
-  if (e === 'need-login') return 'Log in first.';
+  if (e === 'permission-denied') return 'This invite link was not accepted. It may have been used already or removed. Ask your friend for a new one.';
   if (e === 'auth/invalid-credential' || e === 'auth/wrong-password' || e === 'auth/user-not-found') return 'Wrong email or password.';
   if (e === 'auth/invalid-email' || e === 'auth/missing-email') return 'That email address does not look right.';
   if (e === 'auth/email-already-in-use') return 'There is already an account with this email. Log in instead.';
@@ -504,8 +474,10 @@ function vNewGroup() {
     <div class="lbl">Group name</div><input class="input" data-in="d" data-k="name" value="${esc(d.name)}" placeholder="e.g. Bali Trip" maxlength="40">
     <div class="lbl">Type</div><div class="seg">${Object.keys(TYPES).map((t) => `<button class="${d.gtype === t ? 'on' : ''}" data-act="ng-type" data-t="${t}">${TYPES[t]} ${t}</button>`).join('')}</div>
     ${friends().length ? `<div class="lbl">Friends</div>${friends().map((p) => `<button class="person" data-act="ng-toggle" data-id="${p.id}">${av(p.id)}<div class="n">${esc(p.name)}</div><div class="check ${d.sel[p.id] ? 'on' : ''}">✓</div></button>`).join('')}` : ''}
-    <div class="lbl">Add new people</div><input class="input" data-in="d" data-k="names" value="${esc(d.names)}" placeholder="Names, separated by commas">
-    <div class="hint" style="margin-top:8px">You are added automatically.</div>
+    <div class="lbl">People not on your Friends list yet</div>
+    <div class="seg">${[0, 1, 2, 3, 4, 5, 6].map((n) => `<button class="${d.slots === n ? 'on' : ''}" data-act="ng-slots" data-n="${n}">${n}</button>`).join('')}</div>
+    ${Array.from({ length: d.slots }, (_, i) => `<input class="input" style="margin-top:8px" data-in="ng-hint" data-i="${i}" value="${esc(d.hints[i] || '')}" placeholder="Invite ${i + 1}: a note only you see, e.g. Nico" maxlength="30">`).join('')}
+    <div class="hint" style="margin-top:8px">You are added automatically. Friends you tick join straight away. Everyone else is a pending invite with their own link; their real name appears once they join.</div>
     <div class="bottom"><button class="btn" data-act="ng-save">Create group</button></div></div>`;
 }
 
@@ -557,13 +529,10 @@ function vTotals(g) {
 }
 
 // ------------------------------------------------------- expense form
-function draftMembers(d) {
-  const g = group(d.groupId);
-  if (!g.nongroup) return g.memberIds;
-  return [S.me, ...friends().filter((p) => d.with[p.id]).map((p) => p.id)];
-}
+// Current members, plus anyone already on the item being edited (they may have left the group since).
+const draftMembers = (d) => [...new Set([...group(d.groupId).memberIds, ...(d.keep || [])])];
 function newExpenseDraft(gid) {
-  const g = group(gid) || realGroups()[0] || nonGroup();
+  const g = group(gid) || realGroups()[0];
   return { type: 'expense', id: null, groupId: g.id, desc: '', category: S.settings.categories[0]?.e || '🧾', amountStr: '', currency: S.settings.currency, date: today(), note: '',
     method: 'equal', inc: {}, vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, with: {}, repeat: 'none', photoId: null, photoData: null, photoDirty: false };
 }
@@ -575,16 +544,13 @@ function draftCalc(d) {
   else if (d.method === 'exact' || d.method === 'adjust') parts = m.map((id) => ({ id, value: parseAmt(d.vals[id], cur) }));
   else parts = m.map((id) => ({ id, value: Math.max(0, Math.round(f(id) * 100)) }));
   let err = '', shares = [];
-  if (group(d.groupId).nongroup && m.length < 2) err = 'Pick at least one friend.';
+  const r = split({ amount, method: d.method, parts });
+  if (r.ok) shares = r.data;
   else {
-    const r = split({ amount, method: d.method, parts });
-    if (r.ok) shares = r.data;
-    else {
-      const [k, v] = r.error.split(':');
-      if (k === 'diff') err = +v > 0 ? `${fmt(+v, cur)} left to assign` : `${fmt(+v, cur)} over the total`;
-      else if (k === 'pct') err = +v > 0 ? `${+v / 100}% left to assign` : `${-v / 100}% over 100%`;
-      else err = r.error;
-    }
+    const [k, v] = r.error.split(':');
+    if (k === 'diff') err = +v > 0 ? `${fmt(+v, cur)} left to assign` : `${fmt(+v, cur)} over the total`;
+    else if (k === 'pct') err = +v > 0 ? `${+v / 100}% left to assign` : `${-v / 100}% over 100%`;
+    else err = r.error;
   }
   let payers, payErr = '';
   if (d.payerMode === 'single') payers = [{ id: m.includes(d.payerId) ? d.payerId : S.me, amount }];
@@ -597,7 +563,6 @@ function draftCalc(d) {
 }
 function expenseHint(d) {
   const c = draftCalc(d);
-  if (c.err && group(d.groupId).nongroup && draftMembers(d).length < 2) return { text: c.err, err: true };
   if (!c.amount) return { text: 'Enter an amount', err: false };
   if (c.payErr) return { text: c.payErr, err: true };
   if (c.err) return { text: c.err, err: true };
@@ -607,10 +572,10 @@ function expenseHint(d) {
 function vExpense() {
   const d = ui.draft, g = group(d.groupId), h = expenseHint(d);
   const payer = d.payerMode === 'single' ? (d.payerId === S.me ? 'you' : person(d.payerId).name) : 'multiple people';
-  const label = (x) => (x.nongroup ? '👤 Friends, no group' : `${TYPES[x.type]} All of ${x.name}`);
-  const choices = [...realGroups(), ...(friends().length ? [nonGroup()] : [])];
+  const label = (x) => `${TYPES[x.type] || '👥'} All of ${x.name}`;
+  const choices = realGroups();
   const cats = S.settings.categories.some((c) => c.e === d.category) ? S.settings.categories : [{ e: d.category, n: catName(d.category) }, ...S.settings.categories];
-  const withRow = g.nongroup ? `<div class="chips wrap">${friends().map((p) => `<button class="chip ${d.with[p.id] ? 'pri' : ''}" data-act="x-with" data-id="${p.id}">${esc(p.name)}</button>`).join('') || '<span class="mut">Add friends in the Friends tab first.</span>'}</div>` : '';
+  const withRow = '';
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit expense' : 'Add expense'}</h1><button class="act" data-act="save-expense">Save</button></div>
     <div class="boxrow" style="margin-top:4px"><span class="mut">With you and</span>${d.id || choices.length < 2 ? `<b>${esc(label(g))}</b>`
       : `<select data-in="x-group">${choices.map((x) => opt(x.id, label(x), d.groupId)).join('')}</select>`}</div>
@@ -664,7 +629,7 @@ function refreshSplit() {
 // ------------------------------------------------------- payment form
 function vPayment() {
   const d = ui.draft, g = group(d.groupId);
-  const sel = (k, v) => `<select data-in="d" data-k="${k}" data-re="1">${g.memberIds.map((id) => opt(id, nm(id), v)).join('')}</select>`;
+  const sel = (k, v) => `<select data-in="d" data-k="${k}" data-re="1">${draftMembers(d).map((id) => opt(id, nm(id), v)).join('')}</select>`;
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>Record a payment</h1><button class="act" data-act="save-payment">Save</button></div>
     <div class="flow">${av(d.from, 'lg')}<div class="arrow">→</div>${av(d.to, 'lg')}</div>
     <div class="boxrow"><span class="mut">From</span>${sel('from', d.from)}</div>
@@ -710,12 +675,13 @@ function vFriends() {
     const n = per[p.id] || {};
     const keys = Object.keys(n).filter((c) => n[c] !== 0);
     const end = keys.length ? `<div class="end">${keys.map((c) => `<span class="${n[c] > 0 ? 'pos' : 'neg'}">${n[c] > 0 ? 'owes you' : 'you owe'}<b>${fmt(n[c], c)}</b></span>`).join('')}</div>` : `<div class="end mut">settled up</div>`;
-    return `<div class="row">${av(p.id)}<div class="mid"><b>${esc(p.name)}</b></div>${end}</div>`;
+    const shared = liveGroups().filter((g) => g.memberUids.includes(p.id)).map((g) => g.name);
+    return `<div class="row">${av(p.id)}<div class="mid"><b>${esc(p.name)}</b><small>${esc(shared.join(', '))}</small></div>${end}</div>`;
   }).join('');
   return `<div class="page"><div class="top"><h1>Friends</h1></div>
-    ${rows || `<div class="empty"><b>No friends yet</b>Add people here, or while creating a group.</div>`}
-    <div class="inline" style="margin-top:18px"><input class="input" id="f-new" placeholder="Friend's name" maxlength="30"><button class="chip pri" data-act="f-add">Add</button></div>
-    </div>${friends().length ? fab(nonGroup().id) : ''}${tabs('friends')}`;
+    ${rows || `<div class="empty"><b>No friends yet</b>Friends appear here, with their own name, once they join one of your groups.</div>`}
+    ${rows ? '<p class="hint" style="margin-top:14px">Everyone who joined a group with you. Pending invites show only inside their group.</p>' : ''}
+    </div>${realGroups().length ? fab() : ''}${tabs('friends')}`;
 }
 function vActivity() {
   const rows = S.activity.map((a) => `<div class="act-item">${esc(a.text)}<br><small>${new Date(a.ts).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</small></div>`).join('');
@@ -732,21 +698,14 @@ function vAccount() {
     <button class="setrow" data-act="go" data-to="#/account/rates"><div><b>Exchange rates</b><small>${rateCount ? `${rateCount} of ${Object.keys(CUR).length - 1} set` : 'Not set yet'}</small></div><span class="mut">›</span></button>
     <button class="setrow" data-act="go" data-to="#/account/categories"><div><b>Categories</b><small>${S.settings.categories.length} categories</small></div><span class="mut">›</span></button>
     <button class="setrow" data-act="go" data-to="#/account/presets"><div><b>People presets</b><small>${S.settings.presets.length ? `${S.settings.presets.length} saved` : 'Save one from “Adjust split”'}</small></div><span class="mut">›</span></button>
-    <div class="lbl">Sync with friends</div>
-    ${(warm(), sync.user)
-      ? `<div class="setrow"><div><b>Logged in</b><small>${esc(sync.user.email)} · ${realGroups().filter((g) => g.shared).length} shared group(s)</small></div><button class="chip" data-act="sign-out">Log out</button></div>`
-      : `<button class="setrow" data-act="need-login"><div><b>Log in or create an account</b><small>${S.sync?.uid ? 'Logged out. Log in again to keep shared groups in sync' : 'Only needed for groups you share. Share one from its settings'}</small></div><span class="pos">Log in</span></button>`}
+    <div class="lbl">Account</div>
+    <div class="setrow"><div><b>Logged in</b><small>${esc(sync.user?.email || '')}${sync.error ? ` · <span class="neg">${esc(syncErrorText(sync.error))}</span>` : ''}</small></div><button class="chip" data-act="sign-out">Log out</button></div>
     <div class="lbl">Security</div>
     <button class="setrow" data-act="go" data-to="#/account/lock"><div><b>App lock</b><small>${S.settings.lock ? `On${S.settings.lock.bio ? ', with fingerprint' : ''}` : 'Off'}</small></div><span class="mut">›</span></button>
     <div class="lbl">Your data</div>
-    ${sync.user
-      ? `<button class="setrow" data-act="backup-online"><div><b>Back up online now</b><small>${S.settings.lastOnlineBackup ? `Last: ${new Date(S.settings.lastOnlineBackup).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} · also automatic once a day` : 'To Firebase, under your account · also automatic once a day'}</small></div><span class="pos">${ui.bk.busy ? '…' : 'Back up'}</span></button>
-        <button class="setrow" data-act="open-backups"><div><b>Restore from online backup</b><small>Pick one of your last 5 online backups</small></div><span class="mut">›</span></button>`
-      : `<button class="setrow" data-act="need-login"><div><b>Online backup</b><small>Log in to back up to Firebase automatically every day</small></div><span class="pos">Log in</span></button>`}
-    <button class="setrow" data-act="backup"><div><b>Back up to a file</b><small>Save one file, e.g. to Google Drive</small></div><span class="pos">Save</span></button>
-    <button class="setrow" data-act="restore"><div><b>Restore from a file</b><small>Replace everything here with a backup file</small></div><span class="pos">Open</span></button>
-    <input type="file" id="restore-file" accept="application/json,.json" hidden>
-    <p class="hint" style="margin-top:22px">Split Pay ${APP_VERSION} · ${S.expenses.filter((e) => !e.deleted).length} expenses · ${realGroups().some((g) => g.shared) ? 'shared groups sync online, the rest stays on this device' : 'data stays on this device'}</p>
+    <button class="setrow" data-act="backup"><div><b>Download a copy</b><small>All your groups and expenses as one file</small></div><span class="pos">Save</span></button>
+    ${legacy ? `<button class="setrow" data-act="legacy-download"><div><b>Download your 1.x data</b><small>What was on this phone before 2.0 (also saved online when you logged in)</small></div><span class="pos">Save</span></button>` : ''}
+    <p class="hint" style="margin-top:22px">Split Pay ${APP_VERSION} · ${S.expenses.filter((e) => !e.deleted).length} expenses · stored online in Firebase, with a copy on this phone for offline use</p>
     </div>${tabs('account')}`;
 }
 function vRates() {
@@ -784,7 +743,7 @@ function vLockSetup() {
     <div class="setrow"><div><b>App lock is on</b><small>Locks on open and after one minute in the background</small></div><span class="pos">On</span></div>
     ${bioOk ? `<button class="setrow" data-act="toggle-bio"><div><b>Unlock with fingerprint</b><small>Uses the phone’s own fingerprint or face unlock</small></div><div class="switch ${L.bio ? 'on' : ''}"></div></button>` : ''}
     <button class="btn danger" style="margin-top:22px" data-act="lock-off">Turn off app lock</button>
-    <p class="hint" style="margin-top:14px">If you forget the PIN, the only way in is to erase the data on this phone and restore a backup.</p></div>`;
+    <p class="hint" style="margin-top:14px">If you forget the PIN, tap “Forgot PIN?” to log out, then log in again with your email and password. Your groups are online, so nothing is lost.</p></div>`;
 }
 
 // ---------------------------------------------------------------- router
@@ -793,12 +752,14 @@ function render() {
   document.querySelector('meta[name=theme-color]').content = S?.settings?.theme === 'light' ? '#F6F7F2' : '#0E0F11';
   // Log-in first, for everyone.
   if (!sync.ready) {
-    if (!ui.authFailed) { $app.innerHTML = '<div class="boot">Split Pay</div>'; return; }
-    if (!S?.sync?.uid) { $app.innerHTML = vNoConnection(); return; }
-    // Logged in before, but the log-in check cannot run (offline): carry on with this phone's data.
+    if (!S?.named) { $app.innerHTML = ui.authFailed ? vNoConnection() : '<div class="boot">Split Pay</div>'; return; }
+    // Logged in before: show this phone's copy right away while Firebase loads (or while offline).
   } else if (!sync.user) { $app.innerHTML = vGate(); return; }
-  else if (sync.otherAccount) { $app.innerHTML = vOtherAccount(); return; }
-  if (!S) { $app.innerHTML = vOnboard(); return; }
+  if (!S) { $app.innerHTML = '<div class="boot">Split Pay</div>'; return; }
+  if (!S.named) {
+    if (sync.profile === undefined) { $app.innerHTML = '<div class="boot">Split Pay</div>'; return; }
+    $app.innerHTML = vOnboard(); return;
+  }
   if (ui.locked) { $app.innerHTML = vLock(); document.getElementById('lock-pin')?.focus(); return; }
   const parts = location.hash.replace(/^#\/?/, '').split('/');
   const d = ui.draft;
@@ -809,14 +770,15 @@ function render() {
   else if (parts[0] === 'g' && group(parts[1])) {
     const g = group(parts[1]);
     html = parts[2] === 'bal' ? vBalances(g) : parts[2] === 'totals' ? vTotals(g)
-      : parts[2] === 'set' && !g.nongroup ? vGroupSettings(g) : parts[2] === 'wb' && !g.nongroup ? vWhiteboard(g) : vGroup(g);
+      : parts[2] === 'set' ? vGroupSettings(g) : parts[2] === 'wb' ? vWhiteboard(g) : vGroup(g);
   } else if (parts[0] === 'join' && parts[1] && parts[2]) html = vJoin(parts[1], parts[2]);
-  else if (parts[0] === 'login') html = vLogin();
+  else if (parts[0] === 'slot' && parts[1] && parts[2] && parts[3]) html = vJoin(parts[1], parts[3], parts[2]);
+  else if (parts[0] === 'g' && parts[1] === ui.expectGroup) html = '<div class="boot">Split Pay</div>'; // just created: Firestore shows it in a moment
   else if (parts[0] === 'search') html = vSearch();
   else if (parts[0] === 'friends') html = vFriends();
   else if (parts[0] === 'activity') html = vActivity();
   else if (parts[0] === 'account') {
-    html = parts[1] === 'backups' ? vBackups() : parts[1] === 'rates' ? vRates() : parts[1] === 'categories' ? vCategories() : parts[1] === 'presets' ? vPresets() : parts[1] === 'lock' ? vLockSetup() : vAccount();
+    html = parts[1] === 'rates' ? vRates() : parts[1] === 'categories' ? vCategories() : parts[1] === 'presets' ? vPresets() : parts[1] === 'lock' ? vLockSetup() : vAccount();
   } else {
     if (parts[0]) history.replaceState(null, '', '#/');
     html = vGroups();
@@ -842,7 +804,8 @@ function navKind(oldHash, newHash) {
 }
 window.addEventListener('hashchange', (ev) => {
   const swap = () => { ui.viewer = null; render(); window.scrollTo(0, 0); };
-  if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
+  // No animation when hidden: a background page would otherwise wait to draw the new screen.
+  if (!document.startViewTransition || document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
   const root = document.documentElement, mine = ++navSeq;
   root.dataset.nav = navKind(new URL(ev.oldURL).hash, location.hash);
   // A quick second tap starts a new transition; only the newest one may clear the direction.
@@ -871,9 +834,7 @@ async function shareText(text) {
 const csvCell = (v) => { const s = String(v ?? ''); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 function groupCsv(g) {
   const items = itemsOf((x) => x.groupId === g.id).reverse();
-  const ids = g.nongroup
-    ? [S.me, ...friends().map((p) => p.id).filter((id) => items.some((it) => (it.e ? [...it.e.payers, ...it.e.shares].some((a) => a.id === id) : it.p.from === id || it.p.to === id)))]
-    : g.memberIds;
+  const ids = groupPeople(g, rowsOf(g));
   const head = ['Date', 'Description', 'Category', 'Cost', 'Currency', ...ids.map((id) => person(id).name), 'Paid by', 'Note'];
   const rows = items.map((it) => {
     if (it.kind === 'p') {
@@ -891,47 +852,21 @@ function groupCsv(g) {
 const fileSafe = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'group';
 
 // ---------------------------------------------------------------- backup
-/** Everything on this phone (all groups, friends, settings and photos) as one text. */
+/** Your groups, expenses and settings as one file (a copy: the real data is online). */
 async function backupText() {
-  return JSON.stringify({ app: 'split-pay', version: 2, exportedAt: nowIso(), state: S, photos: await photoAll() });
+  return JSON.stringify({ app: 'split-pay', version: 3, exportedAt: nowIso(), state: S, photos: await photoAll() });
 }
-const isBackup = (obj) => obj?.app === 'split-pay' && !!obj.state?.people && !!obj.state?.me;
-async function applyBackup(obj) {
-  if (!isBackup(obj)) throw Object.assign(new Error('not a backup'), { code: 'not-a-backup' });
-  S = migrate(obj.state);
-  if (S.settings.lock) S.settings.lock.bio = null; // fingerprint keys belong to one phone
-  if (sync.user) S.sync.uid = sync.user.uid; // the restored data now belongs to whoever is logged in
-  await photoReplaceAll(obj.photos || {});
-  await saveState();
-  if (!location.hash.startsWith('#/join/')) history.replaceState(null, '', '#/');
-  refresh();
-  render();
+/** 1.x data found on this phone at the switch to 2.0: kept, and saved online once. */
+async function keepLegacy() {
+  if (!legacy || !sync.user || (await kvGet('legacy-1x-uploaded')) === sync.user.uid) return;
+  try {
+    const text = JSON.stringify({ app: 'split-pay', version: 2, exportedAt: nowIso(), state: legacy, photos: await photoAll() });
+    await backupOnline(text, { app: '1.x', expenses: (legacy.expenses || []).filter((e) => !e.deleted).length, groups: (legacy.groups || []).filter((g) => !g.deleted && !g.nongroup).length });
+    await kvPut('legacy-1x-uploaded', sync.user.uid);
+    log('Your data from Split Pay 1.x was saved online. Account → Download your 1.x data saves it as a file.');
+    await saveQuiet();
+  } catch { /* tries again next start */ }
 }
-async function doOnlineBackup() {
-  const text = await backupText();
-  await backupOnline(text, { expenses: S.expenses.filter((e) => !e.deleted).length, groups: realGroups().length, app: APP_VERSION });
-  S.settings.lastOnlineBackup = nowIso();
-  await saveQuiet();
-}
-/** Once a day, when logged in: back up online by itself. */
-async function autoBackup() {
-  if (!S || !sync.user) return;
-  if (!S.expenses.length && !realGroups().length) return; // an empty phone must never push out good backups
-  const last = S.settings.lastOnlineBackup;
-  if (last && Date.now() - new Date(last).getTime() < 24 * 3600 * 1000) return;
-  try { await doOnlineBackup(); render(); } catch { /* try again next time */ }
-}
-function vBackups() {
-  const when = (iso) => new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-  const list = ui.bk.list;
-  const rows = !list ? `<div class="hint">${ui.bk.err ? esc(ui.bk.err) : 'Loading…'}</div>`
-    : !list.length ? '<div class="empty"><b>No online backups yet</b>Tap “Back up online now” in Account.</div>'
-      : list.map((b) => `<div class="setrow"><div><b>${when(b.createdAt)}</b><small>${b.expenses ?? '?'} expenses · ${b.groups ?? '?'} groups · ${Math.max(1, Math.round(b.size / 1024))} KB</small></div><button class="chip pri" data-act="restore-online" data-id="${esc(b.id)}" ${ui.bk.busy ? 'disabled' : ''}>Restore</button></div>`).join('');
-  return `<div class="page sheet">${topBack('Online backups')}
-    <p class="hint" style="text-align:left;margin:6px 0 12px">Saved in Firebase under your account (${esc(sync.user?.email || '')}). Only you can open them. The newest 5 are kept.</p>
-    ${rows}</div>`;
-}
-
 // ---------------------------------------------------------------- lock
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
@@ -951,6 +886,30 @@ document.addEventListener('visibilitychange', () => {
   else if (ui.hiddenAt && Date.now() - ui.hiddenAt > LOCK_AFTER_MS) { ui.locked = true; render(); }
 });
 
+// ------------------------------------------------------ online data hooks
+/** Someone logged in: their own (empty or saved) view on this phone. */
+function onAccount(uid) {
+  if (!S || S.me !== uid) { S = freshState(uid, S?.settings?.theme); ui.locked = false; saveQuiet(); }
+  keepLegacy();
+}
+/** sync.js built a new view from Firestore. */
+function setView(v) {
+  if (!S) return;
+  S.groups = v.groups; S.people = v.people; S.expenses = v.expenses; S.payments = v.payments;
+  if (sync.profile) S.named = true;
+  if (ui.expectGroup && group(ui.expectGroup)) ui.expectGroup = null;
+  if (sync.groupsReady && runRepeats()) push(); // copies of repeating expenses that are due
+  saveQuiet();
+  softRender();
+}
+async function doSignOut() {
+  await signOut();
+  await kvPut('state', null);
+  S = null; ui.locked = false;
+  history.replaceState(null, '', '#/');
+  location.reload();
+}
+
 // --------------------------------------------------------------- actions
 async function afterUnlock() { ui.locked = false; render(); }
 const actions = {
@@ -959,23 +918,13 @@ const actions = {
   onboard: async () => {
     const name = document.getElementById('ob-name').value.trim();
     if (!name) return toast('Please type your name.');
-    const me = { id: uid(), name, color: '#C8F135', updatedAt: nowIso() };
-    S = migrate({ version: 2, me: me.id, people: [me], groups: [], expenses: [], payments: [], activity: [], settings: { theme: 'dark', currency: 'IDR' } });
-    S.sync.uid = sync.user?.uid || null;
+    ui.obBusy = true; render();
     navigator.storage?.persist?.();
-    await commit();
-    refresh();
+    setProfile(name, colorFor(S.me)).catch((e) => toast(`Could not save your name: ${syncErrorText(e.code || String(e))}`));
+    S.named = true; ui.obBusy = false;
+    await saveQuiet(); render();
   },
   reload: () => location.reload(),
-  'erase-local': async () => {
-    if (!confirm("Erase all Split Pay data on this phone? The other account's shared groups and online backups are not touched.")) return;
-    await kvPut('state', null);
-    await photoReplaceAll({});
-    S = null; ui.locked = false; ui.bk.list = null;
-    refresh();
-    history.replaceState(null, '', '#/');
-    render();
-  },
   unlock: async () => {
     const pin = document.getElementById('lock-pin').value;
     if (await pinOk(pin)) return afterUnlock();
@@ -987,31 +936,28 @@ const actions = {
     toast('Fingerprint did not work. Use your PIN.');
   },
   'forgot-pin': async () => {
-    if (!confirm('Without the PIN, the only way in is to ERASE all Split Pay data on this phone. You can then restore a backup file. Erase now?')) return;
-    if (!confirm('Last check: erase everything on this phone? This cannot be undone.')) return;
-    await kvPut('state', null);
-    await photoReplaceAll({});
-    S = null; ui.locked = false; render();
+    if (!confirm('Log out to remove the PIN? Then log in again with your email and password. Your groups are online, so nothing is lost.')) return;
+    await doSignOut();
   },
-  'new-group': () => { ui.draft = { type: 'group', name: '', gtype: 'Trip', sel: {}, names: '' }; go('#/new-group'); },
+  'new-group': () => { ui.draft = { type: 'group', name: '', gtype: 'Trip', sel: {}, slots: friends().length ? 0 : 1, hints: [] }; go('#/new-group'); },
   'ng-type': (d) => { ui.draft.gtype = d.t; render(); },
   'ng-toggle': (d) => { ui.draft.sel[d.id] = !ui.draft.sel[d.id]; render(); },
+  'ng-slots': (d) => { ui.draft.slots = +d.n; render(); },
   'ng-save': async () => {
     const d = ui.draft, name = d.name.trim();
     if (!name) return toast('Give the group a name.');
-    const ids = [S.me, ...Object.keys(d.sel).filter((id) => d.sel[id])];
-    for (const n of d.names.split(',')) { const p = addPerson(n); if (p && !ids.includes(p.id)) ids.push(p.id); }
-    if (ids.length < 2) return toast('Add at least one other person.');
-    const g = { id: uid(), name, type: d.gtype, memberIds: ids, simplify: false, whiteboard: '', tripStart: '', tripEnd: '', createdAt: nowIso(), updatedAt: nowIso(), deleted: false };
-    S.groups.push(g);
+    const friendUids = Object.keys(d.sel).filter((id) => d.sel[id]);
+    if (!friendUids.length && !d.slots) return toast('Tick a friend or invite at least one person.');
+    const hintsList = Array.from({ length: d.slots }, (_, i) => (d.hints[i] || '').trim());
+    const gid = createGroup({ name, type: d.gtype, friendUids, hintsList });
     log(`You created the group “${name}”.`);
-    ui.draft = null;
-    await saveState();
-    history.replaceState(null, '', `#/g/${g.id}`);
+    ui.draft = null; ui.expectGroup = gid;
+    await saveQuiet();
+    history.replaceState(null, '', `#/g/${gid}`);
     render();
   },
   'new-expense': (d) => {
-    if (!realGroups().length && !friends().length) return toast('Create a group or add a friend first.');
+    if (!realGroups().length) return toast('Create a group first.');
     ui.draft = newExpenseDraft(d.gid);
     go('#/expense');
   },
@@ -1022,29 +968,21 @@ const actions = {
     for (const a of [...e.payers, ...e.shares]) if (a.id !== S.me) withIds[a.id] = true;
     ui.draft = { type: 'expense', id: e.id, groupId: e.groupId, desc: e.desc, category: e.category, amountStr: toInput(e.amount, e.currency), currency: e.currency, date: e.date, note: e.note || '',
       method: 'equal', inc: {}, vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, ...input, with: input.with || withIds,
-      repeat: e.repeat || 'none', photoId: e.photoId, photoData: null, photoDirty: false };
+      repeat: e.repeat || 'none', photoId: e.photoId, photoData: null, photoDirty: false, keep: [...e.payers, ...e.shares].map((a) => a.id) };
     go('#/expense');
     if (e.photoId) {
       let data = await photoGet(e.photoId);
-      if (!data && group(e.groupId)?.shared) data = await fetchPhoto(e.groupId, e.photoId);
+      if (!data) data = await fetchPhoto(e.groupId, e.photoId);
       if (ui.draft?.id === e.id && !ui.draft.photoDirty) { ui.draft.photoData = data || null; render(); }
     }
   },
   'x-method': (d) => { const x = ui.draft; x.method = d.m; x.vals = {}; if (d.m === 'shares') draftMembers(x).forEach((id) => { x.vals[id] = '1'; }); render(); },
   'x-inc': (d) => { const x = ui.draft; x.inc[d.id] = x.inc[d.id] === false; render(); },
-  'x-with': (d) => {
-    const x = ui.draft; x.with[d.id] = !x.with[d.id];
-    if (!x.with[x.payerId] && x.payerId !== S.me) x.payerId = S.me;
-    render();
-  },
   'x-preset': (d) => {
     const p = S.settings.presets.find((x) => x.id === d.id), x = ui.draft;
-    if (group(x.groupId).nongroup) { x.with = {}; p.ids.forEach((id) => { if (id !== S.me) x.with[id] = true; }); x.inc = {}; }
-    else {
-      const m = draftMembers(x), hits = m.filter((id) => p.ids.includes(id));
-      if (!hits.length) return toast('Nobody from this preset is in the group.');
-      x.inc = {}; m.forEach((id) => { if (!p.ids.includes(id)) x.inc[id] = false; });
-    }
+    const m = draftMembers(x), hits = m.filter((id) => p.ids.includes(id));
+    if (!hits.length) return toast('Nobody from this preset is in the group.');
+    x.inc = {}; m.forEach((id) => { if (!p.ids.includes(id)) x.inc[id] = false; });
     render(); toast(`Using “${p.name}”`);
   },
   'x-preset-save': async () => {
@@ -1102,7 +1040,7 @@ const actions = {
   },
   'edit-payment': (d) => {
     const p = S.payments.find((x) => x.id === d.id); if (!p) return;
-    ui.draft = { type: 'payment', id: p.id, groupId: p.groupId, from: p.from, to: p.to, amountStr: toInput(p.amount, p.currency), currency: p.currency, date: p.date, note: p.note || '' };
+    ui.draft = { type: 'payment', id: p.id, groupId: p.groupId, from: p.from, to: p.to, amountStr: toInput(p.amount, p.currency), currency: p.currency, date: p.date, note: p.note || '', keep: [p.from, p.to] };
     go('#/payment');
   },
   'save-payment': async () => {
@@ -1147,24 +1085,34 @@ const actions = {
   'tot-period': (d) => { ui.tot[d.gid].period = d.p; render(); },
   'tot-cur': (d) => { ui.tot[d.gid].cur = d.c; render(); },
   'tot-month': (d) => { ui.tot[d.gid].sel = +d.i; render(); },
-  'g-remove': async (d) => { const g = group(d.gid); g.memberIds = g.memberIds.filter((id) => id !== d.id); g.updatedAt = nowIso(); await commit(); },
-  'g-add-new': async (d) => {
-    const p = addPerson(document.getElementById('g-new').value);
-    if (!p) return toast('Type a name first.');
-    const g = group(d.gid);
-    if (!g.memberIds.includes(p.id)) g.memberIds.push(p.id);
-    g.updatedAt = nowIso(); await commit();
+  'g-add-slot': async (d) => {
+    const g = group(d.gid), hint = document.getElementById('g-new').value.trim();
+    addSlot(g, hint);
+    toast(hint ? `Added. Now send ${hint} their link.` : 'Added. Now send their link.');
   },
-  'g-delete': async (d) => {
+  'send-slot': (d) => {
+    const g = group(d.gid);
+    shareText(`Join “${g.name}” on Split Pay. This link is just for you: ${slotLink(g, d.id)}`);
+  },
+  'slot-revoke': async (d) => {
+    const g = group(d.gid);
+    if (!confirm(`Remove ${person(d.id).name} from “${g.name}”? Their link stops working.`)) return;
+    revokeSlot(g, d.id);
+  },
+  'g-leave': async (d) => {
+    const g = group(d.gid);
+    const nets = myNets(groupBal(g));
+    if (Object.values(nets).some((v) => v !== 0)) return toast('Settle up first: you still owe or are owed money in this group.');
+    if (!confirm(`Leave “${g.name}”? You can only come back with a new invite.`)) return;
+    leaveGroup(g);
+    log(`You left the group “${g.name}”.`);
+    await saveQuiet(); history.replaceState(null, '', '#/'); render();
+  },  'g-delete': async (d) => {
     const g = group(d.gid);
     if (!confirm(`Delete the group “${g.name}” and all its expenses?`)) return;
     g.deleted = true; g.updatedAt = nowIso();
     log(`You deleted the group “${g.name}”.`);
     await saveState(); history.replaceState(null, '', '#/'); render();
-  },
-  'f-add': async () => {
-    if (!addPerson(document.getElementById('f-new').value)) return toast('Type a name first.');
-    await commit();
   },
   'cat-add': async () => {
     const e = document.getElementById('cat-e').value.trim(), n = document.getElementById('cat-n').value.trim();
@@ -1209,37 +1157,13 @@ const actions = {
     const r = await shareFile(blob, `split-pay-backup-${today()}.json`, 'application/json');
     if (r === 'downloaded') toast('Backup file saved to Downloads');
   },
-  restore: () => document.getElementById('restore-file').click(),
-  'backup-online': async () => {
-    if (ui.bk.busy) return;
-    ui.bk.busy = true; render();
-    try { await doOnlineBackup(); toast('Backed up online'); }
-    catch (e) { if (e.code === 'need-login') { ui.bk.busy = false; return actions['need-login'](); } toast(`Online backup failed: ${syncErrorText(e.code || String(e))}`); }
-    ui.bk.busy = false; render();
-  },
-  'open-backups': async () => {
-    ui.bk.list = null; ui.bk.err = ''; go('#/account/backups');
-    try { ui.bk.list = await listBackups(); } catch (e) { ui.bk.err = syncErrorText(e.code || String(e)); }
-    render();
-  },
-  'restore-online': async (d) => {
-    const b = ui.bk.list?.find((x) => x.id === d.id); if (!b) return;
-    if (!confirm(`Replace all data on this phone with the online backup from ${new Date(b.createdAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}?`)) return;
-    ui.bk.busy = true; render();
-    try {
-      const obj = JSON.parse(await loadBackup(b.id));
-      await applyBackup(obj);
-      toast('Backup restored');
-    } catch (e) { toast(`Restore failed: ${syncErrorText(e.code || String(e))}`); }
-    ui.bk.busy = false; render();
+  'legacy-download': async () => {
+    const text = JSON.stringify({ app: 'split-pay', version: 2, exportedAt: nowIso(), state: legacy, photos: await photoAll() });
+    const r = await shareFile(new Blob([text], { type: 'application/json' }), 'split-pay-1x-data.json', 'application/json');
+    if (r === 'downloaded') toast('File saved to Downloads');
   },
 
-  // ---- sync (phase 7)
-  'need-login': () => {
-    ui.afterLogin = location.hash.startsWith('#/login') ? '#/account' : location.hash || '#/';
-    Object.assign(ui.auth, { mode: 'login', err: '', info: '', password: '', password2: '' });
-    go('#/login');
-  },
+  // ---- log-in and joining
   'auth-mode': (d) => { Object.assign(ui.auth, { mode: d.m, err: '', info: '', password: '', password2: '' }); render(); },
   'auth-submit': async () => {
     const a = ui.auth;
@@ -1256,58 +1180,31 @@ const actions = {
         if (a.mode === 'signup') await createAccount(a.email, a.password); else await logIn(a.email, a.password);
         Object.assign(a, { password: '', password2: '' });
         toast(a.mode === 'signup' ? 'Account created' : 'Logged in');
-        setTimeout(autoBackup, 3000);
       }
     } catch (e) { sync.error = ''; a.err = syncErrorText.call(null, e.code || String(e)); }
     a.busy = false; render();
   },
   'sign-out': async () => {
-    if (!confirm('Log out? You will need your email and password to open Split Pay again. Your data stays on this phone.')) return;
-    await signOut(); ui.bk.list = null; render(); toast('Logged out');
-  },
-  'share-group': async (d) => {
-    const g = group(d.gid);
-    if (!confirm(`Share “${g.name}”? It will be stored online in Google Firebase so friends with the invite link can join.`)) return;
-    sync.busy = 'share'; sync.error = ''; render();
-    try {
-      await shareGroup(g);
-      log(`You shared the group “${g.name}”.`);
-      await saveState();
-      toast('Group shared. Now send the invite link.');
-    } catch (e) {
-      if (e.code === 'need-login') { sync.busy = ''; return actions['need-login'](); }
-      sync.error = e.code || String(e); toast(syncErrorText());
-    }
-    sync.busy = ''; render();
+    if (!confirm('Log out? Your groups stay online; log in again with your email and password to see them.')) return;
+    await doSignOut();
   },
   'send-invite': (d) => {
     const g = group(d.gid);
-    shareText(`Join “${g.name}” on Split Pay, so we can all add expenses: ${inviteLink(g)}`);
+    shareText(`Join “${g.name}” on Split Pay, so we can all add expenses: ${groupLink(g)}`);
   },
-  'join-retry': async (d) => {
-    sync.error = ''; render();
-    try { await joinGroup(d.gid, d.code); } catch (e) { sync.error = e.code || String(e); }
+  'join-go': async ({ gid, code, sid }) => {
+    const key = `${gid}/${sid}/${code}`;
+    try {
+      if (sid) await claimSlot(gid, sid, code); else await joinGroup(gid, code);
+      if (ui.join?.key === key) ui.join.state = 'done';
+      log('You joined a group with an invite link.');
+      await saveQuiet();
+    } catch (e) {
+      if (ui.join?.key === key) Object.assign(ui.join, { state: 'err', err: syncErrorText(e.code || String(e)) });
+    }
     render();
   },
-  claim: async (d) => {
-    const g = group(d.gid), name = person(d.id).name;
-    if (!confirm(`You are ${name} in “${g.name}”? Everything under ${name} becomes yours.`)) return;
-    try {
-      await claimName(g, d.id);
-      log(`You joined “${g.name}” as ${name}.`);
-      await saveState();
-      history.replaceState(null, '', `#/g/${g.id}`); render(); toast(`Welcome to ${g.name}`);
-    } catch (e) { sync.error = e.code || String(e); toast(syncErrorText()); }
-  },
-  'add-me': async (d) => {
-    const g = group(d.gid);
-    try {
-      await addMeTo(g);
-      log(`You joined “${g.name}”.`);
-      await saveState();
-      history.replaceState(null, '', `#/g/${g.id}`); render(); toast(`Welcome to ${g.name}`);
-    } catch (e) { sync.error = e.code || String(e); toast(syncErrorText()); }
-  },
+  'join-retry': () => { ui.join = null; render(); },
 };
 
 document.addEventListener('click', (e) => {
@@ -1323,24 +1220,41 @@ const inputs = {
   d: (v, ds) => { ui.draft[ds.k] = v; if (ds.re) render(); },
   'x-amount': (v) => { ui.draft.amountStr = v; refreshSplit(); },
   'x-cur': (v) => { ui.draft.currency = v; refreshSplit(); },
-  'x-group': (v) => { const x = ui.draft; x.groupId = v; x.inc = {}; x.vals = {}; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = 'equal'; render(); },
+  'x-group': (v) => { const x = ui.draft; x.groupId = v; x.keep = []; x.inc = {}; x.vals = {}; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = 'equal'; render(); },
   'x-val': (v, ds) => { ui.draft.vals[ds.id] = v; refreshSplit(); },
   'x-pay': (v, ds) => { ui.draft.payAmts[ds.id] = v; refreshSplit(); },
   'x-payer': (v) => { const x = ui.draft; if (v === '*') x.payerMode = 'multi'; else { x.payerMode = 'single'; x.payerId = v; } render(); },
-  'g-name': (v, ds) => { const g = group(ds.gid); if (v.trim()) { g.name = v.trim(); g.updatedAt = nowIso(); saveState(); } },
-  'g-type': async (v, ds) => { const g = group(ds.gid); g.type = v; g.updatedAt = nowIso(); await commit(); },
-  'g-date': (v, ds) => { const g = group(ds.gid); g[ds.k] = v; g.updatedAt = nowIso(); saveState(); },
-  'g-add': async (v, ds) => { if (!v) return; const g = group(ds.gid); g.memberIds.push(v); g.updatedAt = nowIso(); await commit(); },
-  wb: (v, ds) => { const g = group(ds.gid); g.whiteboard = v; g.updatedAt = nowIso(); clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 400); },
+  // Typing changes the screen at once; the upload waits until typing pauses.
+  'g-name': (v, ds) => { const g = group(ds.gid); if (v.trim()) { g.name = v.trim(); clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 600); } },
+  'g-type': async (v, ds) => { const g = group(ds.gid); g.type = v; await commit(); },
+  'g-date': (v, ds) => { const g = group(ds.gid); g[ds.k] = v; saveState(); },
+  'g-add': (v, ds) => {
+    if (!v) return;
+    if (addFriend(ds.gid, v)) toast(`${person(v).name} was added`);
+    else toast('You can only add friends you already share a group with. Send them the group link instead.');
+  },
+  'slot-link': (v, ds, el) => {
+    if (!v) return;
+    const g = group(ds.gid);
+    if (confirm(`Is ${person(ds.id).name} really ${person(v).name}? Everything under ${person(ds.id).name} becomes ${person(v).name}'s. This cannot be undone.`)) linkSlot(g, ds.id, v);
+    else el.value = '';
+  },
+  'ng-hint': (v, ds) => { ui.draft.hints[+ds.i] = v; },
+  wb: (v, ds) => { const g = group(ds.gid); g.whiteboard = v; clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 600); },
   search: (v) => { ui.q = v; document.getElementById('results').innerHTML = searchResults(); },
   rate: (v, ds) => { S.settings.rates[ds.c] = v.trim(); saveState(); },
-  'me-name': (v) => { if (v.trim()) { person(S.me).name = v.trim(); saveState(); } },
+  'me-name': (v) => {
+    if (!v.trim()) return;
+    clearTimeout(ui.nameTimer);
+    ui.nameTimer = setTimeout(() => setProfile(v.trim().slice(0, 30), person(S.me).color || colorFor(S.me)).catch(() => toast('Could not save your name. It will retry when you change it again.')), 700);
+  },
   'set-cur': (v) => { S.settings.currency = v; saveState(); },
   auth: (v, ds) => { ui.auth[ds.k] = v; },
 };
 document.addEventListener('input', (e) => {
   const el = e.target.closest('[data-in]');
-  if (el && inputs[el.dataset.in]) inputs[el.dataset.in](el.value, el.dataset, el);
+  if (!el || el.dataset.in === 'g-add' || el.dataset.in === 'slot-link') return; // handled on "change"
+  if (inputs[el.dataset.in]) inputs[el.dataset.in](el.value, el.dataset, el);
 });
 document.addEventListener('change', async (e) => {
   if (e.target.id === 'x-photo-file' && e.target.files[0]) {
@@ -1351,15 +1265,9 @@ document.addEventListener('change', async (e) => {
     } catch { toast('Could not read that picture.'); }
     return;
   }
-  if (e.target.id !== 'restore-file' || !e.target.files[0]) return;
-  try {
-    const obj = JSON.parse(await e.target.files[0].text());
-    if (!isBackup(obj)) throw new Error('not a backup');
-    if (!confirm(`Replace all data on this device with the backup from ${String(obj.exportedAt).slice(0, 10)}?`)) return;
-    await applyBackup(obj);
-    toast('Backup restored');
-  } catch { toast('That file is not a Split Pay backup.'); }
-  e.target.value = '';
+  // Selects that act on "change" (a pick, not every keystroke).
+  const el = e.target.closest('select[data-in="g-add"], select[data-in="slot-link"]');
+  if (el) inputs[el.dataset.in](el.value, el.dataset, el);
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Enter') return;
@@ -1373,14 +1281,17 @@ document.addEventListener('keydown', (e) => {
   try {
     await loadCore();
     const saved = await kvGet('state');
-    S = saved ? migrate(saved) : null;
-    if (S) {
-      ui.locked = !!S.settings.lock;
-      if (runRepeats()) await saveState();
-    }
-    initSync({ getS: () => S, saveQuiet, rerender: (soft) => (soft ? softRender() : render()), toast, log, nm, nowIso });
-    render(); // shows "Split Pay" while the log-in check runs
-    start().catch(() => { ui.authFailed = true; }).then(() => { render(); autoBackup(); });
+    if (saved && (saved.version || 0) < 3) {
+      // 1.x data: 2.0 starts fresh. Keep the old data so it can be saved online and downloaded.
+      await kvPut('legacy-1x', saved);
+      await kvPut('state', null);
+      S = null;
+    } else S = saved ? migrate(saved) : null;
+    legacy = await kvGet('legacy-1x');
+    if (S) ui.locked = !!S.settings.lock;
+    initSync({ getS: () => S, setView, onUser: onAccount, saveQuiet, rerender: (soft) => (soft ? softRender() : render()), toast, log, nm });
+    render(); // this phone's copy, or "Split Pay" while the log-in check runs
+    start().catch(() => { ui.authFailed = true; }).then(() => render());
   } catch (err) {
     $app.innerHTML = `<div class="page"><div class="empty"><b>Split Pay could not start</b>${esc(err.message || err)}</div></div>`;
   }

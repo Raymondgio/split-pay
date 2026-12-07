@@ -6,7 +6,9 @@ This project is **separate from VION**. Nothing here reads from or writes to `C:
 
 ## Status
 
-Current: **version 1.2, phase 7 (sync with friends)**. Log-in with email and password (required for everyone), shared groups, shared receipt photos and a daily online backup run on Firebase since 20 Nov 2026. Notifications are parked. Details: [docs/07-sync-plan.md](docs/07-sync-plan.md).
+Current: **version 2.0, one central database** (built 07 Dec 2026): Firebase is the only source of truth, every person is an account, people not joined yet are pending invite slots with their own link, every phone sees the same data. Groups only (no non-group expenses); the Friends tab lists accounts you share a group with. Fresh start: 1.x data is kept as an online backup you can download from Account. Design: [docs/08-central-db.md](docs/08-central-db.md).
+
+Before: version 1.2, phase 7 (sync with friends), each phone with its own copy, merged afterwards ([docs/07-sync-plan.md](docs/07-sync-plan.md)). Notifications are parked.
 
 History: requirements signed off 15 Nov 2026; design finished 16 Nov 2026 (Style A, icon 1); first working build 16 Nov 2026. See [app/README.md](app/README.md).
 
@@ -27,7 +29,7 @@ Not done or not verified yet:
 | File | What it is |
 |---|---|
 | [app/](app/) | The app itself: Rust core and web screens ([app/README.md](app/README.md)) |
-| [firestore.rules](firestore.rules) | Who may read or change shared groups and backups (published in the Firebase console) |
+| [firestore.rules](firestore.rules) | 2.0 rules: who may read or change groups, invites, expenses and backups (paste into the Firebase console and Publish) |
 | [.github/workflows/pages.yml](.github/workflows/pages.yml) | Publishes `app/web` to GitHub Pages on every push to `main` |
 | [docs/01-app-analysis.md](docs/01-app-analysis.md) | What the reference video shows: screens, features, gaps |
 | [docs/02-roadmap.md](docs/02-roadmap.md) | The 7 phases from idea to `.apk` |
@@ -36,6 +38,7 @@ Not done or not verified yet:
 | [docs/05-design.md](docs/05-design.md) | Chosen style (A, Ink & Lime), colours, screen list |
 | [docs/06-data-model.md](docs/06-data-model.md) | How data is stored, and the rules for money and splits |
 | [docs/07-sync-plan.md](docs/07-sync-plan.md) | Phase 7: Firebase sync, log-in, online backup, shared photos |
+| [docs/08-central-db.md](docs/08-central-db.md) | 2.0 design: one central database, accounts and invite slots |
 | [docs/design/](docs/design/) | Mock-up pages; `screenshots/mockups/` (style and icon options), `screenshots/app/` (the built app) |
 | [docs/releases/](docs/releases/) | One note per push, named `dd-Mmm vX.Y.Z` (e.g. `07-Dec v1.2.1`): what changed and what was checked |
 | `_private/reference-screens/` | 14 screenshots taken from the video. On this PC only, never in git |
