@@ -3,7 +3,7 @@ import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, photoReplaceAll, 
 import { sync, initSync, start, refresh, warm, signIn, logIn, createAccount, resetPassword, signOut, schedulePush, fetchPhoto, backupOnline, listBackups, loadBackup, shareGroup, inviteLink, joinGroup, claimName, addMeTo, claimedHere } from './sync.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.2.2';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };

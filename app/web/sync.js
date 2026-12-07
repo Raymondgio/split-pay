@@ -144,16 +144,27 @@ async function push() {
   const { fs, db } = fb;
   const { groups, items } = dirty(S);
   if (!groups.length && !items.length) return pushPhotos();
+  // Each upload is marked as sent right away (Firebase queues it while offline and retries by itself).
+  // If Firebase refuses it outright, the mark is taken back, so the next save or app start sends it again.
   for (const g of groups) {
-    fs.updateDoc(fs.doc(db, 'groups', g.id), { ...groupFields(g), people: peopleMap(S, g) }).catch(fail);
-    S.sync.pushed['g:' + g.id] = groupSig(S, g);
+    const key = 'g:' + g.id, prev = S.sync.pushed[key], sent = groupSig(S, g);
+    S.sync.pushed[key] = sent;
+    fs.updateDoc(fs.doc(db, 'groups', g.id), { ...groupFields(g), people: peopleMap(S, g) }).catch((err) => { unmark(key, sent, prev); fail(err); });
   }
   for (const { kind, row } of items) {
-    fs.setDoc(fs.doc(db, 'groups', row.groupId, 'items', row.id), { ...clean(row), kind, by: S.me }).catch(fail);
-    S.sync.pushed[row.id] = row.updatedAt;
+    const key = row.id, prev = S.sync.pushed[key], sent = row.updatedAt;
+    S.sync.pushed[key] = sent;
+    fs.setDoc(fs.doc(db, 'groups', row.groupId, 'items', row.id), { ...clean(row), kind, by: S.me }).catch((err) => { unmark(key, sent, prev); fail(err); });
   }
   await H.saveQuiet();
   await pushPhotos();
+}
+/** Take back a "sent" mark after Firebase refused the upload, unless a newer version was sent since. */
+function unmark(key, sent, prev) {
+  const S = H.getS();
+  if (!S?.sync?.pushed || S.sync.pushed[key] !== sent) return;
+  if (prev === undefined) delete S.sync.pushed[key]; else S.sync.pushed[key] = prev;
+  H.saveQuiet();
 }
 
 // ---------------------------------------------------------------- photos
