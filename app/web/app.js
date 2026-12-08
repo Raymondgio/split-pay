@@ -1,11 +1,11 @@
 import { loadCore, split, balances, balancesConverted } from './core.js';
 import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, compressImage, summaryImage, shareFile } from './media.js';
 import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
-  createGroup, addFriend, addSlot, revokeSlot, linkSlot, setHint, leaveGroup, groupLink, slotLink, joinGroup, claimSlot } from './sync.js';
+  createGroup, addFriend, revokeSlot, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified } from './sync.js';
 import { groupPeople } from './model.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '2.0.1';
+const APP_VERSION = '2.1.0';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -34,7 +34,7 @@ let S = null;
 let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so it can be downloaded)
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, conv: {},
   auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
-  join: null };
+  join: null, amQ: '', verify: '' };
 const $app = document.getElementById('app');
 
 async function saveQuiet() { if (S) await kvPut('state', S); }
@@ -217,6 +217,18 @@ const fab = (gid = '') => `<button class="fab" data-act="new-expense" data-gid="
 const topBack = (title, right = '<span style="width:28px"></span>', icon = I.back) =>
   `<div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${icon}</button><h1>${title}</h1>${right}</div>`;
 
+const peopleCount = (n) => (n === 1 ? '1 person' : `${n} people`);
+/** Reminder until this account's email is verified. Nothing is blocked meanwhile. */
+function verifyBanner() {
+  if (!sync.user || sync.user.verified) return '';
+  const email = esc(sync.user.email);
+  const text = ui.verify === 'sent' ? `Link sent to ${email}. Open it, then tap Done. Check spam too.`
+    : `Open the link we emailed to ${email} (check spam too).`;
+  return `<div class="card" style="margin-top:12px"><b>Verify your email</b><p class="hint" style="text-align:left;margin:4px 0 10px">${text}</p>
+    <div class="acts" style="margin-left:0"><button class="chip" data-act="verify-send" ${ui.verify === 'busy' ? 'disabled' : ''}>${ui.verify === 'sent' ? 'Send again' : 'Send link'}</button>
+    <button class="chip pri" data-act="verify-check">Done</button></div></div>`;
+}
+
 const invitedHash = () => /^#\/(join|slot)\//.test(location.hash);
 /** Step 2 after log-in, once per account: your name. Friends see it in every group you share. */
 function vOnboard() {
@@ -265,7 +277,7 @@ function vGroups() {
   const cards = gs.map((g) => {
     const nets = myNets(groupBal(g)); add(nets);
     return `<button class="row" data-act="go" data-to="#/g/${g.id}"><div class="tile">${TYPES[g.type] || '👥'}</div>
-      <div class="mid"><b>${esc(g.name)}</b><small>${g.memberIds.length} people · ${esc(g.type)}${tripText(g)}</small></div>${netsHtml(nets, 'settled up')}</button>`;
+      <div class="mid"><b>${esc(g.name)}</b><small>${peopleCount(g.memberIds.length)} · ${esc(g.type)}${tripText(g)}</small></div>${netsHtml(nets, 'settled up')}</button>`;
   }).join('');
   const keys = Object.keys(total).filter((c) => total[c] !== 0).sort((a, b) => Math.abs(total[b]) - Math.abs(total[a]));
   const line = (c) => `${total[c] > 0 ? 'you are owed' : 'you owe'} ${fmt(total[c], c)}`;
@@ -279,7 +291,7 @@ function vGroups() {
   return `<div class="page"><div class="top"><h1>Split Pay</h1>
       <button class="icon-btn" data-act="go" data-to="#/search" aria-label="Search">${I.search}</button>
       <button class="icon-btn right" data-act="new-group" aria-label="New group">${I.plus}</button></div>
-    ${hero}<div class="lbl">Groups</div>
+    ${verifyBanner()}${hero}<div class="lbl">Groups</div>
     ${cards || (waiting ? '<div class="hint" style="text-align:left">Loading your groups…</div>' : `<div class="empty"><b>No groups yet</b>Create a group, then invite your friends with a link.</div>`)}
     <button class="btn ghost" style="margin-top:18px" data-act="new-group">+ Create a group</button>
     </div>${canAdd ? fab() : ''}${tabs('groups')}`;
@@ -328,11 +340,14 @@ function vGroup(g) {
     return head + rowHtml(it);
   }).join('');
   const pend = g.memberIds.filter((id) => person(id).slot).length;
-  const sub = `${g.memberIds.length} people${pend ? ` (${pend} pending)` : ''} · ${esc(g.type)}${tripText(g)}`;
+  const sub = `${peopleCount(g.memberIds.length)}${pend ? ` (${pend} pending)` : ''} · ${esc(g.type)}${tripText(g)}`;
   return `<div class="page"><div class="top"><button class="icon-btn" data-act="go" data-to="#/" aria-label="Back">${I.back}</button><span></span>
       <button class="icon-btn right" data-act="go" data-to="#/g/${g.id}/set" aria-label="Group settings">${I.gear}</button></div>
     <h2 class="title">${esc(groupTitle(g))}</h2><div class="mut">${sub}</div>
-    ${pend && g.memberUids.length === 1 && !items.length ? `<div class="card" style="margin-top:12px"><b>Invite your friends</b><p class="hint" style="text-align:left;margin:4px 0 10px">Each pending person has their own link. Send it, and they appear here with their own name once they join.</p><button class="btn" data-act="go" data-to="#/g/${g.id}/set">Send invite links</button></div>` : ''}
+    ${verifyBanner()}
+    ${g.memberUids.length === 1 ? `<div class="card center" style="margin-top:12px"><b>You're the only one here!</b>
+      <button class="btn" style="margin-top:12px" data-act="go" data-to="#/g/${g.id}/add">+ Add group members</button>
+      <button class="btn ghost" style="margin-top:10px" data-act="send-invite" data-gid="${g.id}">Share group link</button></div>` : ''}
     ${sum}
     <div class="chips"><button class="chip pri" data-act="go" data-to="#/g/${g.id}/bal">Settle up</button>
       <button class="chip" data-act="go" data-to="#/g/${g.id}/bal">Balances</button>
@@ -379,7 +394,6 @@ function vBalances(g) {
 function vGroupSettings(g) {
   const used = new Set(rowsOf(g).flatMap((r) => (r.payers ? [...r.payers, ...r.shares].map((a) => a.id) : [r.from, r.to])));
   const owner = g.ownerUid === S.me;
-  const addable = friends().filter((p) => !g.memberUids.includes(p.id));
   const accounts = g.memberUids.filter((id) => id !== S.me);
   const memberRow = (id) => {
     const p = person(id);
@@ -400,16 +414,45 @@ function vGroupSettings(g) {
       <label>To<input type="date" data-in="g-date" data-k="tripEnd" data-gid="${g.id}" value="${esc(g.tripEnd)}"></label></div>
     <div class="lbl">Members</div>
     ${g.memberIds.map(memberRow).join('')}
-    ${addable.length ? `<div class="boxrow"><span class="mut">Add a friend</span><select data-in="g-add" data-gid="${g.id}"><option value="">Choose…</option>${addable.map((p) => opt(p.id, p.name, '')).join('')}</select></div>` : ''}
-    <div class="lbl">Invite someone new</div>
-    <div class="inline"><input class="input" id="g-new" placeholder="A note only you see, e.g. Nico" maxlength="30"><button class="chip pri" data-act="g-add-slot" data-gid="${g.id}">Add</button></div>
-    <div class="hint" style="text-align:left;margin-top:6px">Adds a pending person you can split with right away. They get their own link; their real name shows once they join.</div>
+    <button class="btn ghost" style="margin-top:10px" data-act="go" data-to="#/g/${g.id}/add">+ Add group members</button>
     <div class="lbl">Group link</div>
-    <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">Anyone with this link can join as a new person. To invite a specific pending person, use their own link above.</p>
-      <button class="btn ghost" data-act="send-invite" data-gid="${g.id}">Send group link</button></div>
+    <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">Anyone with this link can join this group.</p>
+      <button class="btn ghost" data-act="send-invite" data-gid="${g.id}">Share group link</button></div>
     <button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${g.id}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>
     ${owner ? `<button class="btn danger" style="margin-top:22px" data-act="g-delete" data-gid="${g.id}">Delete group</button>`
       : `<button class="btn danger" style="margin-top:22px" data-act="g-leave" data-gid="${g.id}">Leave group</button>`}</div>`;
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+/** Add group members: type a name or email, pick from contacts (Android Chrome), or share the link. */
+function vAddMembers(g) {
+  const contacts = 'contacts' in navigator && typeof navigator.contacts?.select === 'function';
+  return `<div class="page sheet">${topBack('Add group members')}
+    <div class="mut center" style="font-size:13px">${esc(groupTitle(g))}</div>
+    <input class="input" style="margin-top:12px" id="am-q" data-in="am-q" data-gid="${g.id}" value="${esc(ui.amQ)}" placeholder="Name or email" inputmode="email" autocapitalize="off" autocomplete="off">
+    <div id="am-mail">${mailRow(g)}</div>
+    ${contacts ? `<button class="setrow" style="margin-top:10px" data-act="am-contacts" data-gid="${g.id}"><div><b>Pick from contacts</b><small>Choose people, then send the email</small></div><span class="mut">›</span></button>` : ''}
+    <button class="setrow" style="margin-top:10px" data-act="send-invite" data-gid="${g.id}"><div><b>Share group link</b><small>WhatsApp, Telegram, or copy the link</small></div><span class="mut">›</span></button>
+    <div id="am-results">${addResults(g)}</div>
+    <p class="hint" style="margin-top:16px">Anyone with the group link can join. Their name shows here once they join.</p></div>`;
+}
+function mailRow(g) {
+  const q = ui.amQ.trim();
+  return EMAIL_RE.test(q) ? `<button class="setrow" style="margin-top:10px" data-act="am-email" data-gid="${g.id}" data-email="${esc(q)}"><div><b>Invite ${esc(q)} by email</b><small>Opens your mail app with the group link</small></div><span class="mut">›</span></button>` : '';
+}
+function addResults(g) {
+  const q = ui.amQ.trim(), ql = q.toLowerCase(), isEmail = EMAIL_RE.test(q);
+  const fr = friends().filter((p) => !g.memberUids.includes(p.id) && (!ql || isEmail || p.name.toLowerCase().includes(ql)));
+  const list = fr.map((p) => `<div class="person">${av(p.id)}<div class="n">${esc(p.name)}</div><button class="chip pri" data-act="am-add" data-gid="${g.id}" data-id="${p.id}">Add</button></div>`).join('');
+  const none = q && !isEmail && !fr.length ? `<p class="hint" style="text-align:left;margin-top:10px">No friend called “${esc(q)}”. Type their full email to invite them.</p>` : '';
+  return (fr.length ? `<div class="lbl">Friends from your groups</div>${list}` : '') + none;
+}
+/** Opens the phone's own mail app with the invite filled in. You press Send, from your own address. */
+function mailInvite(emails, g) {
+  const addr = (e) => encodeURIComponent(e.trim()).replace(/%40/g, '@');
+  const subject = `Join “${g.name}” on Split Pay`;
+  const body = `Hi,\n\nI added you to “${g.name}” on Split Pay, so we can split costs.\n\nJoin here:\n${groupLink(g)}\n\n${person(S.me).name}`;
+  location.href = `mailto:${emails.map(addr).join(',')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 }
 
 /** Log in / create account / forgot password. Used on its own page and inside the join screen. */
@@ -474,11 +517,7 @@ function vNewGroup() {
   return `<div class="page sheet">${topBack('Create a group', undefined, I.close)}
     <div class="lbl">Group name</div><input class="input" data-in="d" data-k="name" value="${esc(d.name)}" placeholder="e.g. Bali Trip" maxlength="30">
     <div class="lbl">Type</div><div class="seg">${Object.keys(TYPES).map((t) => `<button class="${d.gtype === t ? 'on' : ''}" data-act="ng-type" data-t="${t}">${TYPES[t]} ${t}</button>`).join('')}</div>
-    ${friends().length ? `<div class="lbl">Friends</div>${friends().map((p) => `<button class="person" data-act="ng-toggle" data-id="${p.id}">${av(p.id)}<div class="n">${esc(p.name)}</div><div class="check ${d.sel[p.id] ? 'on' : ''}">✓</div></button>`).join('')}` : ''}
-    <div class="lbl">People not on your Friends list yet</div>
-    <div class="seg">${[0, 1, 2, 3, 4, 5, 6].map((n) => `<button class="${d.slots === n ? 'on' : ''}" data-act="ng-slots" data-n="${n}">${n}</button>`).join('')}</div>
-    ${Array.from({ length: d.slots }, (_, i) => `<input class="input" style="margin-top:8px" data-in="ng-hint" data-i="${i}" value="${esc(d.hints[i] || '')}" placeholder="Invite ${i + 1}: a note only you see, e.g. Nico" maxlength="30">`).join('')}
-    <div class="hint" style="margin-top:8px">You are added automatically. Friends you tick join straight away. Everyone else is a pending invite with their own link; their real name appears once they join.</div>
+    <div class="hint" style="margin-top:12px">Next you can add friends or share the group link. Anyone can join later.</div>
     <div class="bottom"><button class="btn" data-act="ng-save">Create group</button></div></div>`;
 }
 
@@ -692,6 +731,7 @@ function vAccount() {
   const light = S.settings.theme === 'light';
   const rateCount = Object.keys(CUR).filter((c) => c !== BASE && parseFloat(S.settings.rates[c]) > 0).length;
   return `<div class="page"><div class="top"><h1>Account</h1></div>
+    ${verifyBanner()}
     <div class="card"><div class="head">${av(S.me, 'lg')}<div style="flex:1"><div class="mut" style="font-size:12px">Your name</div><input class="input" data-in="me-name" value="${esc(person(S.me).name)}" maxlength="30"></div></div></div>
     <div class="lbl">Preferences</div>
     <button class="setrow" data-act="toggle-theme"><div><b>Light theme</b><small>Switch between dark and light</small></div><div class="switch ${light ? 'on' : ''}"></div></button>
@@ -771,7 +811,7 @@ function render() {
   else if (parts[0] === 'g' && group(parts[1])) {
     const g = group(parts[1]);
     html = parts[2] === 'bal' ? vBalances(g) : parts[2] === 'totals' ? vTotals(g)
-      : parts[2] === 'set' ? vGroupSettings(g) : parts[2] === 'wb' ? vWhiteboard(g) : vGroup(g);
+      : parts[2] === 'set' ? vGroupSettings(g) : parts[2] === 'add' ? vAddMembers(g) : parts[2] === 'wb' ? vWhiteboard(g) : vGroup(g);
   } else if (parts[0] === 'join' && parts[1] && parts[2]) html = vJoin(parts[1], parts[2]);
   else if (parts[0] === 'slot' && parts[1] && parts[2] && parts[3]) html = vJoin(parts[1], parts[3], parts[2]);
   else if (parts[0] === 'g' && parts[1] === ui.expectGroup) html = '<div class="boot">Split Pay</div>'; // just created: Firestore shows it in a moment
@@ -804,7 +844,7 @@ function navKind(oldHash, newHash) {
   return db > da ? 'fwd' : db < da ? 'back' : 'fade';
 }
 window.addEventListener('hashchange', (ev) => {
-  const swap = () => { ui.viewer = null; render(); window.scrollTo(0, 0); };
+  const swap = () => { ui.viewer = null; if (!/\/add$/.test(location.hash)) ui.amQ = ''; render(); window.scrollTo(0, 0); };
   // No animation when hidden: a background page would otherwise wait to draw the new screen.
   if (!document.startViewTransition || document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
   const root = document.documentElement, mine = ++navSeq;
@@ -882,6 +922,8 @@ async function bioCheck() {
   return !!cred;
 }
 document.addEventListener('visibilitychange', () => {
+  // Back from the mail app after tapping the verify link: check again.
+  if (!document.hidden && sync.user && !sync.user.verified) recheckVerified().catch(() => {});
   if (!S?.settings?.lock) return;
   if (document.hidden) ui.hiddenAt = Date.now();
   else if (ui.hiddenAt && Date.now() - ui.hiddenAt > LOCK_AFTER_MS) { ui.locked = true; render(); }
@@ -940,17 +982,12 @@ const actions = {
     if (!confirm('Log out to remove the PIN? Then log in again with your email and password. Your groups are online, so nothing is lost.')) return;
     await doSignOut();
   },
-  'new-group': () => { ui.draft = { type: 'group', name: '', gtype: 'Trip', sel: {}, slots: friends().length ? 0 : 1, hints: [] }; go('#/new-group'); },
+  'new-group': () => { ui.draft = { type: 'group', name: '', gtype: 'Trip' }; go('#/new-group'); },
   'ng-type': (d) => { ui.draft.gtype = d.t; render(); },
-  'ng-toggle': (d) => { ui.draft.sel[d.id] = !ui.draft.sel[d.id]; render(); },
-  'ng-slots': (d) => { ui.draft.slots = +d.n; render(); },
   'ng-save': async () => {
     const d = ui.draft, name = d.name.trim().slice(0, 30); // the rules allow 1 to 30 characters
     if (!name) return toast('Give the group a name.');
-    const friendUids = Object.keys(d.sel).filter((id) => d.sel[id]);
-    if (!friendUids.length && !d.slots) return toast('Tick a friend or invite at least one person.');
-    const hintsList = Array.from({ length: d.slots }, (_, i) => (d.hints[i] || '').trim());
-    const gid = createGroup({ name, type: d.gtype, friendUids, hintsList });
+    const gid = createGroup({ name, type: d.gtype });
     log(`You created the group “${name}”.`);
     ui.draft = null; ui.expectGroup = gid;
     await saveQuiet();
@@ -1086,11 +1123,6 @@ const actions = {
   'tot-period': (d) => { ui.tot[d.gid].period = d.p; render(); },
   'tot-cur': (d) => { ui.tot[d.gid].cur = d.c; render(); },
   'tot-month': (d) => { ui.tot[d.gid].sel = +d.i; render(); },
-  'g-add-slot': async (d) => {
-    const g = group(d.gid), hint = document.getElementById('g-new').value.trim();
-    addSlot(g, hint);
-    toast(hint ? `Added. Now send ${hint} their link.` : 'Added. Now send their link.');
-  },
   'send-slot': (d) => {
     const g = group(d.gid);
     shareText(`Join “${g.name}” on Split Pay. This link is just for you: ${slotLink(g, d.id)}`);
@@ -1206,6 +1238,33 @@ const actions = {
     render();
   },
   'join-retry': () => { ui.join = null; render(); },
+
+  // ---- adding people and verifying your email
+  'am-email': (d) => mailInvite([d.email], group(d.gid)),
+  'am-add': (d) => {
+    const g = group(d.gid);
+    if (addFriend(g.id, d.id)) { toast(`${person(d.id).name} was added`); log(`You added ${person(d.id).name} to “${g.name}”.`); }
+    else toast('Could not add them. Share the group link instead.');
+  },
+  'am-contacts': async (d) => {
+    const g = group(d.gid);
+    let picked;
+    try { picked = await navigator.contacts.select(['name', 'email'], { multiple: true }); } catch { return toast('Could not open your contacts.'); }
+    if (!picked?.length) return;
+    const emails = picked.map((c) => (c.email || []).find((e) => EMAIL_RE.test(e.trim()))).filter(Boolean);
+    const missing = picked.length - emails.length;
+    if (missing) toast(`${missing === 1 ? '1 contact has' : `${missing} contacts have`} no email. Share the group link with them instead.`);
+    if (emails.length) mailInvite(emails, g);
+  },
+  'verify-send': async () => {
+    ui.verify = 'busy'; softRender();
+    try { await sendVerifyEmail(); ui.verify = 'sent'; } catch (e) { ui.verify = ''; toast(syncErrorText(e.code || String(e))); }
+    softRender();
+  },
+  'verify-check': async () => {
+    if (await recheckVerified()) toast('Email verified');
+    else toast('Not verified yet. Open the link in the email first.');
+  },
 };
 
 document.addEventListener('click', (e) => {
@@ -1229,10 +1288,10 @@ const inputs = {
   'g-name': (v, ds) => { const g = group(ds.gid); if (v.trim()) { g.name = v.trim().slice(0, 30); clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 600); } },
   'g-type': async (v, ds) => { const g = group(ds.gid); g.type = v; await commit(); },
   'g-date': (v, ds) => { const g = group(ds.gid); g[ds.k] = v; saveState(); },
-  'g-add': (v, ds) => {
-    if (!v) return;
-    if (addFriend(ds.gid, v)) toast(`${person(v).name} was added`);
-    else toast('You can only add friends you already share a group with. Send them the group link instead.');
+  'am-q': (v, ds) => {
+    const g = group(ds.gid); ui.amQ = v;
+    document.getElementById('am-mail').innerHTML = mailRow(g);
+    document.getElementById('am-results').innerHTML = addResults(g);
   },
   'slot-link': (v, ds, el) => {
     if (!v) return;
@@ -1240,7 +1299,6 @@ const inputs = {
     if (confirm(`Is ${person(ds.id).name} really ${person(v).name}? Everything under ${person(ds.id).name} becomes ${person(v).name}'s. This cannot be undone.`)) linkSlot(g, ds.id, v);
     else el.value = '';
   },
-  'ng-hint': (v, ds) => { ui.draft.hints[+ds.i] = v; },
   wb: (v, ds) => { const g = group(ds.gid); g.whiteboard = v; clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 600); },
   search: (v) => { ui.q = v; document.getElementById('results').innerHTML = searchResults(); },
   rate: (v, ds) => { S.settings.rates[ds.c] = v.trim(); saveState(); },
@@ -1254,7 +1312,7 @@ const inputs = {
 };
 document.addEventListener('input', (e) => {
   const el = e.target.closest('[data-in]');
-  if (!el || el.dataset.in === 'g-add' || el.dataset.in === 'slot-link') return; // handled on "change"
+  if (!el || el.dataset.in === 'slot-link') return; // handled on "change"
   if (inputs[el.dataset.in]) inputs[el.dataset.in](el.value, el.dataset, el);
 });
 document.addEventListener('change', async (e) => {
@@ -1267,7 +1325,7 @@ document.addEventListener('change', async (e) => {
     return;
   }
   // Selects that act on "change" (a pick, not every keystroke).
-  const el = e.target.closest('select[data-in="g-add"], select[data-in="slot-link"]');
+  const el = e.target.closest('select[data-in="slot-link"]');
   if (el) inputs[el.dataset.in](el.value, el.dataset, el);
 });
 document.addEventListener('keydown', (e) => {

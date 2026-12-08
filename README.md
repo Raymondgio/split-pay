@@ -6,7 +6,7 @@ This project is **separate from VION**. Nothing here reads from or writes to `C:
 
 ## Status
 
-Current: **version 2.0, one central database** (built 07 Dec 2026): Firebase is the only source of truth, every person is an account, people not joined yet are pending invite slots with their own link, every phone sees the same data. Groups only (no non-group expenses); the Friends tab lists accounts you share a group with. Fresh start: 1.x data is kept as an online backup you can download from Account. Design: [docs/08-central-db.md](docs/08-central-db.md).
+Current: **version 2.0, one central database** (built 07 Dec 2026): Firebase is the only source of truth, every person is an account, every phone sees the same data. Since 2.1 (08 Dec 2026) people join with one group link (shared by WhatsApp, by email from your own mail app, or to contacts picked on Android), and new accounts verify their email. Groups only (no non-group expenses); the Friends tab lists accounts you share a group with. Fresh start: 1.x data is kept as an online backup you can download from Account. Design: [docs/08-central-db.md](docs/08-central-db.md).
 
 Before: version 1.2, phase 7 (sync with friends), each phone with its own copy, merged afterwards ([docs/07-sync-plan.md](docs/07-sync-plan.md)). Notifications are parked.
 

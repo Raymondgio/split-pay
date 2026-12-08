@@ -30,7 +30,7 @@ async function load() {
     fb = { auth, fs, db, au };
     await new Promise((resolve) => {
       auth.onAuthStateChanged(au, (u) => {
-        sync.user = u ? { uid: u.uid, email: u.email || '' } : null;
+        sync.user = u ? { uid: u.uid, email: u.email || '', verified: !!u.emailVerified } : null;
         sync.ready = true;
         onUser();
         resolve();
@@ -48,7 +48,22 @@ export async function start() { await load(); }
 
 const cleanEmail = (e) => String(e || '').trim().toLowerCase();
 export async function logIn(email, password) { const { auth, au } = await load(); await auth.signInWithEmailAndPassword(au, cleanEmail(email), password); }
-export async function createAccount(email, password) { const { auth, au } = await load(); await auth.createUserWithEmailAndPassword(au, cleanEmail(email), password); }
+export async function createAccount(email, password) {
+  const { auth, au } = await load();
+  await auth.createUserWithEmailAndPassword(au, cleanEmail(email), password);
+  await sendVerifyEmail().catch(() => {}); // the banner offers "Send again" if this one fails
+}
+/** Email a "verify your address" link (Firebase sends it; free plan allows about 1,000 a day). */
+export async function sendVerifyEmail() { const { auth, au } = await load(); if (au.currentUser) await auth.sendEmailVerification(au.currentUser); }
+/** After the link was clicked (on any device): ask Firebase again. Returns true when verified. */
+export async function recheckVerified() {
+  const { au } = await load();
+  if (!au.currentUser || !sync.user) return false;
+  try { await au.currentUser.reload(); } catch { /* offline: keep what we knew */ }
+  const v = !!au.currentUser?.emailVerified;
+  if (sync.user && v !== sync.user.verified) { sync.user.verified = v; H.rerender(true); }
+  return v;
+}
 export async function resetPassword(email) { const { auth, au } = await load(); await auth.sendPasswordResetEmail(au, cleanEmail(email)); }
 /** Log out and wipe Firestore's copy on this phone, so the next person can't read it offline. */
 export async function signOut() {

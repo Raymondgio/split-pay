@@ -9,10 +9,21 @@ const tsOut = (v) => (v && typeof v === 'object' ? (v.__ts ? { toDate: () => new
 
 // ------------------------------------------------------------------ auth
 let authCb = null;
-function setUser(u) { sessionStorage.setItem(ME, JSON.stringify(u)); authCb?.(u); }
+// The logged-in user, read fresh each time. "Clicking" a verify link in a test: fakeVerify('a@b.co').
+function userNow() {
+  const m = JSON.parse(sessionStorage.getItem(ME) || 'null');
+  if (!m) return null;
+  return { ...m, emailVerified: !!load(USERS, {})[m.email]?.verified, async reload() {} };
+}
+window.fakeVerify = (email) => { const users = load(USERS, {}); if (users[email]) { users[email].verified = true; save(USERS, users); } };
+function setUser(u) { sessionStorage.setItem(ME, JSON.stringify(u)); authCb?.(userNow()); }
 const auth = {
-  getAuth: () => ({}),
-  onAuthStateChanged: (_, cb) => { authCb = cb; setTimeout(() => cb(JSON.parse(sessionStorage.getItem(ME) || 'null')), 50); },
+  getAuth: () => ({ get currentUser() { return userNow(); } }),
+  onAuthStateChanged: (_, cb) => { authCb = cb; setTimeout(() => cb(userNow()), 50); },
+  async sendEmailVerification(user) {
+    const users = load(USERS, {});
+    if (users[user.email]) { users[user.email].mails = (users[user.email].mails || 0) + 1; save(USERS, users); }
+  },
   async createUserWithEmailAndPassword(_, email, pw) {
     const users = load(USERS, {});
     if (users[email]) throw err('auth/email-already-in-use');
