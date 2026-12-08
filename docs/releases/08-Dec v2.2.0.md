@@ -16,6 +16,10 @@ Pushed: 8 Dec 2026 · Live at `https://raymondgio.github.io/split-pay/` · Photo
 - Expenses from 2.1 with one receipt photo show it as photo 1; nothing is lost.
 - Offline cache renamed to `split-pay-v10`.
 
+## Housekeeping (later push, same day, docs only)
+
+- Added `docs/HANDOFF.md`: a one-page summary of where Split Pay stands (versions, open items, working rules, how to test), so a new chat or a Claude Project coordinator can start from it. App unchanged, version stays 2.2.0.
+
 ## Firebase rules: publish needed
 
 `firestore.rules` changed: members of a group may now **delete** that group's photos (before: nobody could). Until it is published, the app still works; deletes are refused quietly and tried again on a later start.

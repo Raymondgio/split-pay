@@ -1,0 +1,30 @@
+# Split Pay: handoff (state on 8 Dec 2026)
+
+Short summary for a new chat. Read this instead of the old conversation.
+
+## Where things are
+- Code: `C:\Claude\split-pay` (GitHub `Raymondgio/split-pay`, branch `main`). Live: https://raymondgio.github.io/split-pay/
+- Live version: **2.2.0** (offline cache `split-pay-v10`). Push = GitHub Actions `test` + `deploy`.
+- Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Email/Password auth.
+- Main files: `app/web/app.js` (screens, actions), `sync.js` (Firestore), `model.js` (pure logic, tested), `media.js` (photos), `styles.css`, `sw.js`, `firestore.rules`.
+- Release notes: `docs/releases/"dd-Mmm vX.Y.Z.md"`, one per push. 2.0 design: `docs/08-central-db.md`.
+
+## Versions this week
+- 2.0.0 / 2.0.1 (7–8 Dec): one central Firestore DB (`groups2/{gid}` + `items`, `photos`), accounts, group link.
+- 2.1.0: group = name + type only; "only one here" card; Add group members (email via own mail app, Android contact picker, share link, add friends from your groups); email verification card.
+- 2.2.0: up to 3 photos on expenses and payments (`photos: [{id, at}]`, old `photoId` = photo 1); viewer with swipe and Share; 900 px WebP; photos deleted online when removed, when the item is deleted, and after 12 months.
+
+## Open items
+- **Raymond must publish `firestore.rules`** (2.2: members may delete photos). Console → Firestore → Rules → paste whole file → Publish.
+- Real-phone tests not done yet: verify email (spam?), mail app invite, Android contact picker, camera/gallery, WebP on iPhone, swipe, Share.
+- Known gaps: no "reset group link" (needs rules change); any member can delete a group; reloading on a group page goes to Groups; 12-month cleanup runs only when a member opens the group; photos open from the edit form, not the list.
+
+## How we work (Raymond)
+- English replies. Ask questions one at a time with options and a recommendation. Show a wireframe before any change. Push only after Raymond says so. Never use his real account.
+- Free-plan numbers: Firestore 1 GiB stored, 50k reads, 20k writes, 20k deletes a day. "800 MB for photos" is Claude's suggestion, not a Firebase limit.
+
+## Testing on this PC
+- Preview `split-pay-dev` (port 8767) → `http://localhost:8767/web/?fake` = pretend Firebase in localStorage; two tabs = two phones.
+- In test tabs: `document.startViewTransition = undefined; window.confirm = () => true;`. `fakeVerify('a@b.co')` marks an email verified.
+- Unit tests: `node app/dev/model.test.mjs` (13 tests). `gh` is not installed; check CI via the public GitHub API.
+- PowerShell: use full paths with `[IO.File]` (a relative path once emptied `sw.js`); write commit messages to a file and use `git commit -F`.
