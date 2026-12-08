@@ -1,6 +1,6 @@
 # 08-Dec v2.1.0
 
-Not pushed yet · Invites redesigned after comparing with Splitwise (decided with Raymond on 8 Dec)
+Pushed: 8 Dec 2026 · Live at `https://raymondgio.github.io/split-pay/` · Invites redesigned after comparing with Splitwise (decided with Raymond on 8 Dec)
 
 ## What changed in the app
 
