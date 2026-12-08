@@ -39,35 +39,38 @@ export async function photoReplaceAll(map) {
   await tx('photos', 'readwrite', (s) => { s.clear(); for (const [k, v] of Object.entries(map || {})) s.put(v, k); });
 }
 
-/** Shrink a camera photo to at most 1280 px and JPEG quality 0.72. */
+// Photos are kept small because they live in Firestore (free plan: 1 GiB for everything).
+// 900 px WebP at quality 0.6 is about 50–80 KB and keeps receipts and transfer screenshots readable.
+const PHOTO_SIDE = 900, PHOTO_Q = 0.6;
+/** Draw an image at most `side` px on its long edge; WebP where the phone can save it, else JPEG. */
+function encode(img, side, q) {
+  const scale = Math.min(1, side / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * scale);
+  c.height = Math.round(img.height * scale);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); // transparent screenshots: white, not black
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  const webp = c.toDataURL('image/webp', q);
+  return webp.startsWith('data:image/webp') ? webp : c.toDataURL('image/jpeg', q);
+}
+const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+
+/** Shrink a camera photo or screenshot for saving: 900 px, WebP (JPEG on phones without WebP). */
 export async function compressImage(file) {
   const url = URL.createObjectURL(file);
-  try {
-    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
-    const scale = Math.min(1, 1280 / Math.max(img.width, img.height));
-    const c = document.createElement('canvas');
-    c.width = Math.round(img.width * scale);
-    c.height = Math.round(img.height * scale);
-    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    return c.toDataURL('image/jpeg', 0.72);
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+  try { return encode(await loadImg(url), PHOTO_SIDE, PHOTO_Q); } finally { URL.revokeObjectURL(url); }
 }
 
 /**
- * Smaller copy of a saved photo, for sharing online (Firestore keeps at most 1 MB per record).
- * Starts at 1000 px / quality 0.6 and steps down until it fits.
+ * The copy that goes online. Photos saved by 2.2+ are already small enough and go as they are;
+ * older, bigger ones are shrunk step by step until they fit `maxChars` (about 150 KB).
  */
-export async function shrinkDataUrl(dataUrl, maxChars = 600_000) {
-  const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = dataUrl; });
-  for (const [side, q] of [[1000, 0.6], [900, 0.5], [800, 0.45], [700, 0.4], [600, 0.35]]) {
-    const scale = Math.min(1, side / Math.max(img.width, img.height));
-    const c = document.createElement('canvas');
-    c.width = Math.round(img.width * scale);
-    c.height = Math.round(img.height * scale);
-    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    const out = c.toDataURL('image/jpeg', q);
+export async function shrinkDataUrl(dataUrl, maxChars = 200_000) {
+  if (dataUrl.length <= maxChars) return dataUrl;
+  const img = await loadImg(dataUrl);
+  for (const [side, q] of [[PHOTO_SIDE, PHOTO_Q], [800, 0.5], [700, 0.45], [600, 0.4]]) {
+    const out = encode(img, side, q);
     if (out.length <= maxChars) return out;
   }
   return null;

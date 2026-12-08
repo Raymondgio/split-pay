@@ -201,13 +201,15 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // Receipt photos: small JPEGs, members only (as in 1.x).
+      // Photos of expenses and payments: small WebP/JPEG, members only.
+      // 2.2: members may delete them (removed from an item, item deleted, or older than 12 months),
+      // so the free 1 GiB is not filled by photos nobody can see any more.
       match /photos/{photoId} {
         allow read: if isMember(grp(gid));
         allow create, update: if isMember(grp(gid))
           && request.resource.data.data is string
           && request.resource.data.data.size() < 900000;
-        allow delete: if false;
+        allow delete: if isMember(grp(gid));
       }
     }
 

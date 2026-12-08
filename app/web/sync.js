@@ -2,7 +2,7 @@
 // This file listens to Firestore, builds the app's view with model.js, and writes changes back.
 // Firestore keeps its own offline cache, so the app works without signal and uploads later.
 import { firebaseConfig } from './firebase-config.js';
-import { derive, overlay, sigs, pending, itemDoc, groupEdit, inviteCode, newSlotId, isSlot } from './model.js';
+import { derive, overlay, sigs, pending, itemDoc, groupEdit, inviteCode, newSlotId, isSlot, photoList, photoCutoff, photoExpired } from './model.js';
 import { photoGet, photoPut, shrinkDataUrl } from './media.js';
 
 const CDN = 'https://www.gstatic.com/firebasejs/10.14.1';
@@ -157,12 +157,13 @@ function watchItems(gid) {
       if (ch.type === 'removed') { delete items[ch.doc.id]; continue; }
       const d = data(ch.doc);
       items[ch.doc.id] = d;
-      if (d.photoId) fetchPhoto(gid, d.photoId); // keep a copy, so it also shows offline
+      for (const p of photoList(d)) fetchPhoto(gid, p.id); // keep a copy, so it also shows offline
       if (itemsPrimed.has(gid) && !ch.doc.metadata.hasPendingWrites && d.updatedBy && d.updatedBy !== me) {
         const what = d.kind === 'payment' ? `a payment of ${d.currency}` : `“${d.desc}”`;
         H.log(`${H.nm(d.updatedBy)} ${d.deleted ? 'deleted' : ch.type === 'added' ? 'added' : 'edited'} ${what} in “${raw.groups[gid]?.name || 'a group'}”.`);
       }
     }
+    if (!itemsPrimed.has(gid)) setTimeout(() => cleanOldPhotos(gid), 5000); // once per start, after things settle
     itemsPrimed.add(gid);
     rebuild();
   }, (err) => { sync.error = err.code || String(err); }));
@@ -300,24 +301,54 @@ export async function claimSlot(gid, s, code) {
 export { isSlot };
 
 // ---------------------------------------------------------------- photos
-// A receipt photo lives at groups2/{gid}/photos/{photoId} as a small JPEG. A changed photo always
-// gets a new photoId, so a photo is uploaded once and never edited.
+// A photo lives at groups2/{gid}/photos/{photoId} as a small WebP/JPEG; an item lists up to 3 as
+// photos: [{ id, at }]. A photo is uploaded once and never edited. It is deleted online when it is
+// removed from its item, when the item is deleted, or 12 months after it was added (free-plan space).
 async function pushPhotos() {
   const S = H.getS();
   const { fs, db } = fb;
   S.sync ||= { pushed: {} };
-  for (const e of S.expenses) {
-    if (!e.photoId || e.deleted || !raw.groups[e.groupId] || S.sync.pushed['ph:' + e.photoId]) continue;
-    S.sync.pushed['ph:' + e.photoId] = true;
-    const data = await photoGet(e.photoId);
-    if (!data) { delete S.sync.pushed['ph:' + e.photoId]; continue; } // the photo lives on another phone
-    const small = await shrinkDataUrl(data);
-    if (!small) continue;
-    fs.setDoc(fs.doc(db, G, e.groupId, 'photos', e.photoId), { data: small, expenseId: e.id, by: me(), updatedAt: new Date().toISOString() })
-      .catch((err) => { delete S.sync.pushed['ph:' + e.photoId]; fail(err); });
+  for (const r of [...S.expenses, ...S.payments]) {
+    if (r.deleted || !raw.groups[r.groupId]) continue;
+    for (const p of r.photos || []) {
+      if (S.sync.pushed['ph:' + p.id]) continue;
+      S.sync.pushed['ph:' + p.id] = true;
+      const data = await photoGet(p.id);
+      if (!data) { delete S.sync.pushed['ph:' + p.id]; continue; } // the photo lives on another phone
+      const small = await shrinkDataUrl(data);
+      if (!small) continue;
+      fs.setDoc(fs.doc(db, G, r.groupId, 'photos', p.id), { data: small, itemId: r.id, by: me(), updatedAt: new Date().toISOString() })
+        .catch((err) => { delete S.sync.pushed['ph:' + p.id]; fail(err); });
+    }
   }
   await H.saveQuiet();
 }
+/** Remove photos online (queued by Firestore when offline). Copies already on phones stay there. */
+export function deletePhotos(gid, ids) {
+  if (!fb || !ids.length) return;
+  const { fs, db } = fb;
+  for (const id of ids) {
+    gone.add(id);
+    // Forget it on failure (e.g. rules not published yet), so a later start tries again.
+    fs.deleteDoc(fs.doc(db, G, gid, 'photos', id)).catch(() => { gone.delete(id); saveGone(); });
+  }
+  saveGone();
+}
+/** Photos older than 12 months: removed online by whichever member's app opens the group first. */
+function cleanOldPhotos(gid) {
+  const cutoff = photoCutoff();
+  const old = [];
+  for (const d of Object.values(raw.items[gid] || {})) {
+    for (const p of photoList(d)) if (photoExpired(p, cutoff) && !gone.has(p.id)) old.push(p.id);
+  }
+  // Deleted items' photos too, in case the phone that deleted the item was offline or on 2.1.
+  for (const d of Object.values(raw.items[gid] || {})) if (d.deleted) for (const p of photoList(d)) if (!gone.has(p.id)) old.push(p.id);
+  deletePhotos(gid, [...new Set(old)]);
+}
+/** Photo IDs this phone removed online, kept between starts so each is deleted (and never fetched) once. */
+const GONE_KEY = 'split-pay:photos-gone';
+const gone = new Set((() => { try { return JSON.parse(localStorage.getItem(GONE_KEY)) || []; } catch { return []; } })());
+function saveGone() { try { localStorage.setItem(GONE_KEY, JSON.stringify([...gone].slice(-5000))); } catch { /* storage full: harmless */ } }
 const fetching = new Map();
 /** Get a receipt photo from Firebase and keep it on this phone. Returns the picture or null. */
 export function fetchPhoto(gid, photoId) {
@@ -325,7 +356,8 @@ export function fetchPhoto(gid, photoId) {
   if (fetching.has(photoId)) return fetching.get(photoId);
   const p = (async () => {
     const have = await photoGet(photoId);
-    if (have) return have;
+    if (have || gone.has(photoId)) return have || null; // gone: this app removed it online
+    // A missing photo may simply not be uploaded yet by the other phone: no mark, try again next time.
     const { fs, db } = fb;
     const snap = await fs.getDoc(fs.doc(db, G, gid, 'photos', photoId));
     const d = snap.exists() ? snap.data().data : null;

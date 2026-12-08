@@ -1,6 +1,6 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
-import { derive, sigs, overlay, pending, itemDoc, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -103,6 +103,21 @@ test('a local edit is pending once, and survives a rebuild until Firestore has i
   mirror = fresh2; view = next;
   assert.equal(pending(view, mirror, {}, new Set(['g1'])).items.length, 0);
   assert.equal(pending(view, mirror, {}, new Set(['g1'])).groups.length, 0);
+});
+
+test('photos: an old single photoId reads as one photo; at most 3; 12-month cutoff', () => {
+  const r = rawData();
+  r.items.g1.e1.photoId = 'ph1';
+  const e = derive(r, A, {}).expenses[0];
+  assert.deepEqual(e.photos, [{ id: 'ph1', at: '2026-12-07T09:00:00Z' }]);
+  assert.equal('photoId' in e, false);
+  assert.equal(photoList({ photos: [1, 2, 3, 4].map((n) => ({ id: 'p' + n, at: '' })) }).length, 3);
+  const cut = photoCutoff(new Date('2026-12-08T00:00:00Z'));
+  assert.equal(cut.slice(0, 10), '2025-12-08');
+  assert.equal(photoExpired({ id: 'a', at: '2025-12-07T23:00:00Z' }, cut), true);
+  assert.equal(photoExpired({ id: 'a', at: '2026-01-01T00:00:00Z' }, cut), false);
+  assert.equal(photoExpired({ id: 'a', at: '' }, cut), false); // unknown date: keep
+  assert.equal(rowSig({ id: 'x', photos: [] }), rowSig({ id: 'x' })); // "no photos" is one state
 });
 
 test('a refused change is dropped: the online version shows again', () => {

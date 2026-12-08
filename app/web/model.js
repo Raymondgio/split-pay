@@ -75,6 +75,24 @@ const GROUP_DEFAULTS = { name: '', type: 'Other', simplify: false, whiteboard: '
  * raw = { groups: {gid: doc}, items: {gid: {id: doc}}, profiles: {uid: doc} }, hints = {slotId: text}
  * Returns { groups, people, expenses, payments }.
  */
+// ---------------------------------------------------------------- photos
+export const MAX_PHOTOS = 3;
+export const PHOTO_KEEP_MONTHS = 12;
+/**
+ * An item's photos as [{ id, at }] (at = when the photo was added, ISO). Up to 2.1 an expense had
+ * one `photoId`; it reads as one photo added when the expense was created.
+ */
+export function photoList(row) {
+  if (Array.isArray(row.photos)) return row.photos.filter((p) => p && typeof p.id === 'string').slice(0, MAX_PHOTOS).map((p) => ({ id: p.id, at: String(p.at || '') }));
+  return row.photoId ? [{ id: row.photoId, at: String(row.createdAt || row.updatedAt || '') }] : [];
+}
+/** Start of the window: photos added before this are removed online. */
+export function photoCutoff(now = new Date()) {
+  const d = new Date(now); d.setMonth(d.getMonth() - PHOTO_KEEP_MONTHS);
+  return d.toISOString();
+}
+export const photoExpired = (p, cutoff) => !!p.at && p.at < cutoff;
+
 export function derive(raw, me, hints = {}) {
   const groups = [], expenses = [], payments = [];
   const people = new Map();
@@ -102,6 +120,8 @@ export function derive(raw, me, hints = {}) {
       row.id = id; row.groupId = gid;
       row.updatedAt = toIso(updatedAt);
       row.updatedBy = d.updatedBy || '';
+      row.photos = photoList(row);
+      delete row.photoId;
       for (const [from, to] of Object.entries(claims)) if (rowHas(row, from)) renameInRow(row, from, to);
       (kind === 'payment' ? payments : expenses).push(row);
     }
@@ -114,6 +134,9 @@ export function derive(raw, me, hints = {}) {
 export function rowSig(row) {
   const o = {};
   for (const k of Object.keys(row)) if (!ROW_META.includes(k)) o[k] = row[k];
+  // "No photos" has several spellings (none, [], photoId: null): all the same change-wise.
+  if (!o.photos?.length) delete o.photos;
+  if (!o.photoId) delete o.photoId;
   return stable(o);
 }
 export const groupEdit = (g) => Object.fromEntries(GROUP_EDIT.map((k) => [k, g[k] ?? GROUP_DEFAULTS[k]]));

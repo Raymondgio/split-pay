@@ -56,6 +56,14 @@ const fs = {
   async getDoc(ref) { return docSnap(ref.path, load(DB, {})[ref.path]); },
   async setDoc(ref, data) { write(ref.path, (old) => resolve(data, undefined), 'set'); },
   async updateDoc(ref, data) { write(ref.path, (old) => applyUpdate(old, data), 'update'); },
+  // Only photos may be deleted (firestore.rules 2.2), and only by members of the group.
+  async deleteDoc(ref) {
+    const m = ref.path.match(/^groups2\/([^/]+)\/photos\/[^/]+$/);
+    const db = load(DB, {});
+    if (!m || !db['groups2/' + m[1]]?.memberUids.includes(me())) throw err('permission-denied');
+    delete db[ref.path]; save(DB, db);
+    setTimeout(fireAll, 0);
+  },
   onSnapshot(target, cb, onErr) {
     const l = { target, cb, onErr, prev: null };
     listeners.add(l); setTimeout(() => fire(l), 10);

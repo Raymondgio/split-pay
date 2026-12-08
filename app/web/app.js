@@ -1,11 +1,11 @@
 import { loadCore, split, balances, balancesConverted } from './core.js';
 import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, compressImage, summaryImage, shareFile } from './media.js';
 import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
-  createGroup, addFriend, revokeSlot, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified } from './sync.js';
-import { groupPeople } from './model.js';
+  createGroup, addFriend, revokeSlot, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos } from './sync.js';
+import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS } from './model.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.2.0';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -58,7 +58,8 @@ function migrate(s) {
   s.settings.rates ||= {};
   s.settings.lock ??= null;
   s.people ||= []; s.groups ||= []; s.expenses ||= []; s.payments ||= []; s.activity ||= [];
-  for (const e of s.expenses) { e.repeat ??= 'none'; e.photoId ??= null; }
+  for (const e of s.expenses) e.repeat ??= 'none';
+  for (const r of [...s.expenses, ...s.payments]) { r.photos = photoList(r); delete r.photoId; } // 2.2: up to 3 photos
   s.sync ||= { pushed: {} };
   s.sync.pushed ||= {};
   s.version = 3;
@@ -197,7 +198,7 @@ function runRepeats() {
     while (next <= t && n < 60) {
       const id = stableId(`${cur.id}|${next}`);
       if (S.expenses.some((x) => x.id === id)) { cur.repeat = 'none'; cur.updatedAt = nowIso(); break; }
-      const copy = { ...structuredClone(cur), id, date: next, createdAt: nowIso(), updatedAt: nowIso(), photoId: null, createdBy: undefined };
+      const copy = { ...structuredClone(cur), id, date: next, createdAt: nowIso(), updatedAt: nowIso(), photos: [], createdBy: undefined };
       cur.repeat = 'none'; cur.updatedAt = nowIso();
       S.expenses.push(copy);
       cur = copy; n++;
@@ -304,7 +305,7 @@ function rowHtml(it, withGroup = false) {
   if (it.kind === 'p') {
     const p = it.p;
     return `<button class="row pay" data-act="edit-payment" data-id="${p.id}">${date}<div class="tile">💸</div>
-      <div class="mid"><b>${esc(nm(p.from))} paid ${esc(p.to === S.me ? 'you' : nm(p.to))}</b><small>Payment${gname}</small></div><div class="end mut"><b>${fmt(p.amount, p.currency)}</b></div></button>`;
+      <div class="mid"><b>${esc(nm(p.from))} paid ${esc(p.to === S.me ? 'you' : nm(p.to))}</b><small>Payment${gname}${photoMark(p)}</small></div><div class="end mut"><b>${fmt(p.amount, p.currency)}</b></div></button>`;
   }
   const e = it.e;
   const paid = e.payers.find((x) => x.id === S.me)?.amount || 0;
@@ -314,7 +315,7 @@ function rowHtml(it, withGroup = false) {
     : diff > 0 ? `<div class="end pos">you lent<b>${fmt(diff, e.currency)}</b></div>`
       : diff < 0 ? `<div class="end neg">you borrowed<b>${fmt(diff, e.currency)}</b></div>` : `<div class="end mut">no balance</div>`;
   const who = e.payers.length === 1 ? `${nm(e.payers[0].id)} paid` : `${e.payers.length} people paid`;
-  const marks = `${e.repeat !== 'none' ? ' · ↻' : ''}${e.photoId ? ' · 📷' : ''}`;
+  const marks = `${e.repeat !== 'none' ? ' · ↻' : ''}${photoMark(e)}`;
   return `<button class="row" data-act="edit-expense" data-id="${e.id}">${date}<div class="tile">${e.category || '🧾'}</div>
     <div class="mid"><b>${esc(e.desc)}</b><small>${esc(who)} ${fmt(e.amount, e.currency)}${gname}${marks}</small></div>${end}</button>`;
 }
@@ -574,7 +575,7 @@ const draftMembers = (d) => [...new Set([...group(d.groupId).memberIds, ...(d.ke
 function newExpenseDraft(gid) {
   const g = group(gid) || realGroups()[0];
   return { type: 'expense', id: null, groupId: g.id, desc: '', category: S.settings.categories[0]?.e || '🧾', amountStr: '', currency: S.settings.currency, date: today(), note: '',
-    method: 'equal', inc: {}, vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, with: {}, repeat: 'none', photoId: null, photoData: null, photoDirty: false };
+    method: 'equal', inc: {}, vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, with: {}, repeat: 'none', photos: [] };
 }
 function draftCalc(d) {
   const cur = d.currency, amount = parseAmt(d.amountStr, cur), m = draftMembers(d);
@@ -627,9 +628,8 @@ function vExpense() {
     <div class="sentence">Paid by <button class="chip pri" data-act="go" data-to="#/expense/split">${esc(payer)}</button> and split <button class="chip pri" data-act="go" data-to="#/expense/split">${METHODS.find((x) => x[0] === d.method)[2]}</button></div>
     <div class="hint ${h.err ? 'err' : ''}" id="x-hint">${esc(h.text)}</div>
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
-    <div class="tools" style="margin-top:8px"><label>↻<select data-in="d" data-k="repeat">${Object.entries(REPEATS).map(([k, v]) => opt(k, v, d.repeat)).join('')}</select></label>
-      <label class="photo-btn">📷 ${d.photoData ? 'Change photo' : 'Add photo'}<input type="file" id="x-photo-file" accept="image/*" hidden></label></div>
-    ${d.photoData ? `<div class="thumb-row"><img class="thumb" src="${d.photoData}" alt="Receipt photo" data-act="view-photo"><button class="chip" data-act="x-photo-remove">Remove photo</button></div>` : ''}
+    <div class="tools" style="margin-top:8px"><label>↻<select data-in="d" data-k="repeat">${Object.entries(REPEATS).map(([k, v]) => opt(k, v, d.repeat)).join('')}</select></label></div>
+    ${photoStrip(d)}
     ${d.id ? `<button class="btn danger" style="margin-top:26px" data-act="delete-expense">Delete expense</button>` : ''}
     <div class="bottom"><button class="btn" data-act="save-expense">Save expense</button></div></div>`;
 }
@@ -666,6 +666,58 @@ function refreshSplit() {
   if (xh) { const h = expenseHint(d); xh.textContent = h.text; xh.classList.toggle('err', h.err); }
 }
 
+// --------------------------------------------------------------- photos
+// In a form, d.photos = [{ id, at, data, loaded, isNew }]: up to 3, saved as photos: [{ id, at }].
+const draftPhotos = (row) => photoList(row || {}).map((p) => ({ ...p, data: null, loaded: false }));
+/** Load the pictures of the item being edited: this phone's copy, else Firebase (unless removed after 12 months). */
+async function loadDraftPhotos(gid) {
+  const d = ui.draft, cutoff = photoCutoff();
+  for (const p of d.photos) {
+    let data = await photoGet(p.id);
+    if (!data && !photoExpired(p, cutoff)) data = await fetchPhoto(gid, p.id);
+    if (ui.draft !== d) return; // the form was closed meanwhile
+    p.data = data || null; p.loaded = true;
+  }
+  if (d.photos.length) render();
+}
+function photoStrip(d, help = '') {
+  const cutoff = photoCutoff();
+  const tiles = d.photos.map((p, i) => {
+    const inner = p.data ? `<img src="${p.data}" alt="Photo ${i + 1}" data-act="view-photo" data-i="${i}">`
+      : !p.loaded ? '…' : photoExpired(p, cutoff) ? 'Removed after 12 months' : 'Not on this phone yet';
+    return `<div class="ph-tile">${inner}<button class="ph-x" data-act="photo-remove" data-i="${i}" aria-label="Remove photo ${i + 1}">×</button></div>`;
+  }).join('');
+  const add = d.photos.length < MAX_PHOTOS
+    ? `<label class="ph-tile ph-add" aria-label="Add photo">📷<span>Add</span><input type="file" id="x-photo-file" accept="image/*" hidden></label>` : '';
+  const note = d.photos.length >= MAX_PHOTOS ? `${MAX_PHOTOS} of ${MAX_PHOTOS}: remove one to add another.` : help;
+  return `<div class="lbl">Photos (${d.photos.length} of ${MAX_PHOTOS})</div><div class="ph-strip">${tiles}${add}</div>
+    ${note ? `<div class="hint" style="text-align:left;margin-top:8px">${esc(note)}</div>` : ''}`;
+}
+/** Save the form's photos on this phone. Returns the item's new list and the IDs to delete online. */
+async function savePhotos(d, before) {
+  const photos = [];
+  for (const p of d.photos) {
+    if (p.isNew) { const id = uid(); await photoPut(id, p.data); photos.push({ id, at: p.at }); }
+    else photos.push({ id: p.id, at: p.at });
+  }
+  const removed = photoList(before || {}).filter((p) => !photos.some((x) => x.id === p.id)).map((p) => p.id);
+  for (const id of removed) await photoDel(id);
+  return { photos, removed };
+}
+/** An item was deleted: its photos go too, on this phone and online. */
+async function dropPhotos(row) {
+  const ids = photoList(row).map((p) => p.id);
+  for (const id of ids) await photoDel(id);
+  deletePhotos(row.groupId, ids);
+  row.photos = [];
+}
+const photoMark = (r) => {
+  const ps = photoList(r);
+  if (!ps.length) return '';
+  const cutoff = photoCutoff();
+  return ps.every((p) => photoExpired(p, cutoff)) ? ' · photo removed (12+ months)' : ` · 📷${ps.length > 1 ? ` ${ps.length}` : ''}`;
+};
+
 // ------------------------------------------------------- payment form
 function vPayment() {
   const d = ui.draft, g = group(d.groupId);
@@ -677,6 +729,7 @@ function vPayment() {
     <div class="field" style="margin-top:10px"><div class="tile cur"><select data-in="d" data-k="currency" aria-label="Currency">${curOpts(d.currency)}</select></div>
       <input class="big" data-in="d" data-k="amountStr" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off"></div>
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
+    ${photoStrip(d, 'For example the bank transfer screenshot.')}
     <div class="hint" style="margin-top:18px">This only records the payment.<br>No money moves inside the app.</div>
     ${d.id ? `<button class="btn danger" style="margin-top:22px" data-act="delete-payment">Delete payment</button>` : ''}
     <div class="bottom"><button class="btn" data-act="save-payment">Save payment</button></div></div>`;
@@ -824,7 +877,13 @@ function render() {
     if (parts[0]) history.replaceState(null, '', '#/');
     html = vGroups();
   }
-  if (ui.viewer) html += `<div class="viewer" data-act="close-viewer"><img src="${ui.viewer}" alt="Receipt photo"><span>Tap to close</span></div>`;
+  if (ui.viewer) {
+    const v = ui.viewer, n = v.list.length;
+    html += `<div class="viewer" data-act="close-viewer"><img src="${v.list[v.i]}" alt="Photo ${v.i + 1} of ${n}">
+      <div class="vbar">${n > 1 ? `<button data-act="viewer-step" data-d="-1" aria-label="Previous photo">‹</button><b>${v.i + 1} of ${n}</b><button data-act="viewer-step" data-d="1" aria-label="Next photo">›</button>` : ''}
+        <button data-act="viewer-share">Share</button></div>
+      <span>${n > 1 ? 'Swipe for the next photo · ' : ''}Tap the photo to close</span></div>`;
+  }
   $app.innerHTML = html;
   refreshSplit();
   if (parts[0] === 'search') { const b = document.getElementById('search-box'); b?.focus(); b?.setSelectionRange(b.value.length, b.value.length); }
@@ -1006,13 +1065,9 @@ const actions = {
     for (const a of [...e.payers, ...e.shares]) if (a.id !== S.me) withIds[a.id] = true;
     ui.draft = { type: 'expense', id: e.id, groupId: e.groupId, desc: e.desc, category: e.category, amountStr: toInput(e.amount, e.currency), currency: e.currency, date: e.date, note: e.note || '',
       method: 'equal', inc: {}, vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, ...input, with: input.with || withIds,
-      repeat: e.repeat || 'none', photoId: e.photoId, photoData: null, photoDirty: false, keep: [...e.payers, ...e.shares].map((a) => a.id) };
+      repeat: e.repeat || 'none', photos: draftPhotos(e), keep: [...e.payers, ...e.shares].map((a) => a.id) };
     go('#/expense');
-    if (e.photoId) {
-      let data = await photoGet(e.photoId);
-      if (!data) data = await fetchPhoto(e.groupId, e.photoId);
-      if (ui.draft?.id === e.id && !ui.draft.photoDirty) { ui.draft.photoData = data || null; render(); }
-    }
+    loadDraftPhotos(e.groupId);
   },
   'x-method': (d) => { const x = ui.draft; x.method = d.m; x.vals = {}; if (d.m === 'shares') draftMembers(x).forEach((id) => { x.vals[id] = '1'; }); render(); },
   'x-inc': (d) => { const x = ui.draft; x.inc[d.id] = x.inc[d.id] === false; render(); },
@@ -1031,8 +1086,20 @@ const actions = {
     S.settings.presets.push({ id: uid(), name: name.trim().slice(0, 30), ids });
     await saveState(); render(); toast('Preset saved');
   },
-  'x-photo-remove': () => { ui.draft.photoData = null; ui.draft.photoDirty = true; render(); },
-  'view-photo': () => { ui.viewer = ui.draft?.photoData; render(); },
+  'photo-remove': (d) => { ui.draft.photos.splice(+d.i, 1); render(); },
+  'view-photo': (d) => {
+    const list = ui.draft.photos.filter((p) => p.data);
+    const i = list.indexOf(ui.draft.photos[+d.i]);
+    ui.viewer = { list: list.map((p) => p.data), i: Math.max(0, i) }; render();
+  },
+  'viewer-step': (d) => { stepViewer(+d.d); },
+  'viewer-share': async () => {
+    const v = ui.viewer, data = v.list[v.i];
+    const type = data.slice(5, data.indexOf(';'));
+    const blob = await (await fetch(data)).blob();
+    const r = await shareFile(blob, `split-pay-photo.${type === 'image/webp' ? 'webp' : 'jpg'}`, type);
+    if (r === 'downloaded') toast('Photo saved to Downloads');
+  },
   'close-viewer': () => { ui.viewer = null; render(); },
   'save-expense': async () => {
     const d = ui.draft, c = draftCalc(d), desc = d.desc.trim();
@@ -1041,21 +1108,18 @@ const actions = {
     if (c.err) return toast(c.err);
     if (c.payErr) return toast(c.payErr);
     const g = group(d.groupId);
-    let photoId = d.photoId;
-    if (d.photoDirty) {
-      // A new or changed photo always gets a new ID, so shared groups upload it once.
-      if (d.photoData) { if (d.photoId) await photoDel(d.photoId); photoId = uid(); await photoPut(photoId, d.photoData); }
-      else { if (d.photoId) await photoDel(d.photoId); photoId = null; }
-    }
+    // A new photo always gets a new ID, so shared groups upload it once.
+    const { photos, removed } = await savePhotos(d, d.id && S.expenses.find((x) => x.id === d.id));
     const date = d.date || today();
     const rec = { groupId: d.groupId, desc, category: d.category, amount: c.amount, currency: d.currency, date, note: d.note.trim(), payers: c.payers, shares: c.shares,
-      repeat: d.repeat, repeatDay: Number(date.slice(8, 10)), photoId,
+      repeat: d.repeat, repeatDay: Number(date.slice(8, 10)), photos,
       input: { method: d.method, inc: d.inc, vals: d.vals, payerMode: d.payerMode, payerId: d.payerId, payAmts: d.payAmts, with: d.with }, updatedAt: nowIso(), deleted: false };
     if (d.id) { Object.assign(S.expenses.find((x) => x.id === d.id), rec); log(`You edited “${desc}” in “${groupTitle(g)}”.`); }
     else { S.expenses.push({ id: uid(), createdAt: nowIso(), ...rec }); log(`You added “${desc}” (${fmt(c.amount, d.currency)}) in “${groupTitle(g)}”.`); }
     const repeated = runRepeats();
     ui.draft = null;
     await saveState();
+    deletePhotos(g.id, removed);
     if (location.hash.includes('/split')) history.go(-2); else back();
     setTimeout(() => { if (location.hash.startsWith('#/expense')) { history.replaceState(null, '', `#/g/${g.id}`); render(); } }, 150);
     toast(repeated ? `Saved, plus ${repeated} repeat${repeated === 1 ? '' : 's'} that were due` : d.id ? 'Expense updated' : 'Expense added');
@@ -1064,7 +1128,7 @@ const actions = {
     const e = S.expenses.find((x) => x.id === ui.draft.id);
     if (!confirm(`Delete “${e.desc}”?`)) return;
     e.deleted = true; e.repeat = 'none'; e.updatedAt = nowIso();
-    if (e.photoId) { await photoDel(e.photoId); e.photoId = null; }
+    await dropPhotos(e);
     log(`You deleted “${e.desc}” in “${groupTitle(group(e.groupId) || {})}”.`);
     ui.draft = null; await saveState(); back(); toast('Expense deleted');
   },
@@ -1073,28 +1137,31 @@ const actions = {
     const from = d.from || g.memberIds.find((id) => id !== S.me), to = d.to || S.me;
     if (!from) return toast('Add a friend first.');
     const cur = d.cur || S.settings.currency;
-    ui.draft = { type: 'payment', id: null, groupId: g.id, from, to, amountStr: d.amount ? toInput(+d.amount, cur) : '', currency: cur, date: today(), note: '' };
+    ui.draft = { type: 'payment', id: null, groupId: g.id, from, to, amountStr: d.amount ? toInput(+d.amount, cur) : '', currency: cur, date: today(), note: '', photos: [] };
     go('#/payment');
   },
   'edit-payment': (d) => {
     const p = S.payments.find((x) => x.id === d.id); if (!p) return;
-    ui.draft = { type: 'payment', id: p.id, groupId: p.groupId, from: p.from, to: p.to, amountStr: toInput(p.amount, p.currency), currency: p.currency, date: p.date, note: p.note || '', keep: [p.from, p.to] };
+    ui.draft = { type: 'payment', id: p.id, groupId: p.groupId, from: p.from, to: p.to, amountStr: toInput(p.amount, p.currency), currency: p.currency, date: p.date, note: p.note || '', keep: [p.from, p.to], photos: draftPhotos(p) };
     go('#/payment');
+    loadDraftPhotos(p.groupId);
   },
   'save-payment': async () => {
     const d = ui.draft, amount = parseAmt(d.amountStr, d.currency);
     if (d.from === d.to) return toast('Pick two different people.');
     if (!amount) return toast('Enter an amount.');
-    const rec = { groupId: d.groupId, from: d.from, to: d.to, amount, currency: d.currency, date: d.date || today(), note: d.note.trim(), updatedAt: nowIso(), deleted: false };
+    const { photos, removed } = await savePhotos(d, d.id && S.payments.find((x) => x.id === d.id));
+    const rec = { groupId: d.groupId, from: d.from, to: d.to, amount, currency: d.currency, date: d.date || today(), note: d.note.trim(), photos, updatedAt: nowIso(), deleted: false };
     if (d.id) Object.assign(S.payments.find((x) => x.id === d.id), rec);
     else S.payments.push({ id: uid(), createdAt: nowIso(), ...rec });
     log(`${nm(d.from)} paid ${d.to === S.me ? 'you' : nm(d.to)} ${fmt(amount, d.currency)} in “${groupTitle(group(d.groupId))}”.`);
-    ui.draft = null; await saveState(); back(); toast('Payment saved');
+    ui.draft = null; await saveState(); deletePhotos(d.groupId, removed); back(); toast('Payment saved');
   },
   'delete-payment': async () => {
     if (!confirm('Delete this payment?')) return;
     const p = S.payments.find((x) => x.id === ui.draft.id);
     p.deleted = true; p.updatedAt = nowIso();
+    await dropPhotos(p);
     log(`You deleted a payment of ${fmt(p.amount, p.currency)} in “${groupTitle(group(p.groupId) || {})}”.`);
     ui.draft = null; await saveState(); back(); toast('Payment deleted');
   },
@@ -1267,7 +1334,23 @@ const actions = {
   },
 };
 
+function stepViewer(dir) {
+  const v = ui.viewer;
+  if (!v || v.list.length < 2) return;
+  v.i = (v.i + dir + v.list.length) % v.list.length;
+  render();
+}
+// Swipe left or right in the photo viewer.
+let swipeX = null;
+document.addEventListener('touchstart', (e) => { swipeX = ui.viewer ? e.touches[0].clientX : null; }, { passive: true });
+document.addEventListener('touchend', (e) => {
+  if (swipeX === null || !ui.viewer) return;
+  const dx = e.changedTouches[0].clientX - swipeX;
+  swipeX = null;
+  if (Math.abs(dx) > 50) { ui.swiped = Date.now(); stepViewer(dx < 0 ? 1 : -1); }
+});
 document.addEventListener('click', (e) => {
+  if (ui.swiped && Date.now() - ui.swiped < 400) return; // the tap that ended a swipe must not close the viewer
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const fn = actions[el.dataset.act];
@@ -1317,10 +1400,10 @@ document.addEventListener('input', (e) => {
 });
 document.addEventListener('change', async (e) => {
   if (e.target.id === 'x-photo-file' && e.target.files[0]) {
+    const d = ui.draft;
     try {
-      ui.draft.photoData = await compressImage(e.target.files[0]);
-      ui.draft.photoDirty = true;
-      render();
+      const data = await compressImage(e.target.files[0]);
+      if (ui.draft === d && d.photos.length < MAX_PHOTOS) { d.photos.push({ id: null, at: nowIso(), data, loaded: true, isNew: true }); render(); }
     } catch { toast('Could not read that picture.'); }
     return;
   }
