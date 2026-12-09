@@ -1,6 +1,6 @@
 # 09-Dec v2.3.0
 
-Not pushed to main yet · "Adjust split" improvements (mockup approved by Raymond on 9 Dec)
+Pushed to main on 9 Dec 2026 (PR #1) · "Adjust split" improvements (mockup approved by Raymond on 9 Dec)
 
 ## What changed in the app
 

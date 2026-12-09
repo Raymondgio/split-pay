@@ -24,10 +24,17 @@ Not done or not verified yet:
 - Exchange rates are typed by hand; nothing is fetched from the internet.
 - Bucket C: sync, log-in and online backup are built (version 1.2); notifications and comments are not. Not yet tested with two real accounts on two phones.
 
+## For AI coding agents
+
+Start with [AGENTS.md](AGENTS.md) (works with Codex, Antigravity, Cursor, Claude Code), then [docs/HANDOFF.md](docs/HANDOFF.md) and [docs/PROJECT-MEMORY.md](docs/PROJECT-MEMORY.md).
+
 ## Files
 
 | File | What it is |
 |---|---|
+| [AGENTS.md](AGENTS.md) | Instructions for any AI coding agent (`CLAUDE.md` and `GEMINI.md` point to it) |
+| [docs/HANDOFF.md](docs/HANDOFF.md) | Start here: live version, open items, how Raymond works |
+| [docs/PROJECT-MEMORY.md](docs/PROJECT-MEMORY.md) | Decisions log and facts saved by AI sessions |
 | [app/](app/) | The app itself: Rust core and web screens ([app/README.md](app/README.md)) |
 | [firestore.rules](firestore.rules) | 2.0 rules: who may read or change groups, invites, expenses and backups (paste into the Firebase console and Publish) |
 | [.github/workflows/pages.yml](.github/workflows/pages.yml) | Publishes `app/web` to GitHub Pages on every push to `main` |

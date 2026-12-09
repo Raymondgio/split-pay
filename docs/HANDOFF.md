@@ -1,10 +1,10 @@
-# Split Pay: handoff (state on 8 Dec 2026)
+# Split Pay: handoff (state on 9 Dec 2026)
 
-Short summary for a new chat. Read this instead of the old conversation.
+Short summary for a new chat. Read this instead of the old conversation. Agent rules: [../AGENTS.md](../AGENTS.md). Saved decisions: [PROJECT-MEMORY.md](PROJECT-MEMORY.md).
 
 ## Where things are
 - Code: `C:\Claude\split-pay` (GitHub `Raymondgio/split-pay`, branch `main`). Live: https://raymondgio.github.io/split-pay/
-- Live version: **2.2.0** (offline cache `split-pay-v10`). Push = GitHub Actions `test` + `deploy`.
+- Live version: **2.3.0** (offline cache `split-pay-v11`). Push = GitHub Actions `test` + `deploy`.
 - Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Email/Password auth.
 - Main files: `app/web/app.js` (screens, actions), `sync.js` (Firestore), `model.js` (pure logic, tested), `media.js` (photos), `styles.css`, `sw.js`, `firestore.rules`.
 - Release notes: `docs/releases/"dd-Mmm vX.Y.Z.md"`, one per push. 2.0 design: `docs/08-central-db.md`.
@@ -13,6 +13,7 @@ Short summary for a new chat. Read this instead of the old conversation.
 - 2.0.0 / 2.0.1 (7–8 Dec): one central Firestore DB (`groups2/{gid}` + `items`, `photos`), accounts, group link.
 - 2.1.0: group = name + type only; "only one here" card; Add group members (email via own mail app, Android contact picker, share link, add friends from your groups); email verification card.
 - 2.2.0: up to 3 photos on expenses and payments (`photos: [{id, at}]`, old `photoId` = photo 1); viewer with swipe and Share; 900 px WebP; photos deleted online when removed, when the item is deleted, and after 12 months.
+- 2.3.0 (9 Dec): Select all / Deselect all on Adjust split; pending invites not charged by default; "You (name)" first; Done disabled when nobody is ticked.
 
 ## Open items
 - **Raymond must publish `firestore.rules`** (2.2: members may delete photos). Console → Firestore → Rules → paste whole file → Publish.
