@@ -1,7 +1,7 @@
 // Offline support: try the network first, fall back to the saved copy.
 // Cached: the app's own files, Google Fonts, and the Firebase code from gstatic.
 // Never cached: Firebase's live traffic (sign-in, database), which handles offline itself.
-const CACHE = 'split-pay-v10';
+const CACHE = 'split-pay-v11';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'core.js', 'media.js', 'sync.js', 'model.js', 'firebase-config.js', 'core.wasm', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 const CACHE_HOSTS = [self.location.host, 'fonts.googleapis.com', 'fonts.gstatic.com', 'www.gstatic.com'];
 

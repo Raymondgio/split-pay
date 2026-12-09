@@ -5,7 +5,7 @@ import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signO
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS } from './model.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -572,10 +572,14 @@ function vTotals(g) {
 // ------------------------------------------------------- expense form
 // Current members, plus anyone already on the item being edited (they may have left the group since).
 const draftMembers = (d) => [...new Set([...group(d.groupId).memberIds, ...(d.keep || [])])];
+/** An invite nobody has used yet ("Invite 3"). */
+const isPending = (id) => { const p = person(id); return !!(p.slot && p.pending); };
+/** New expenses tick everyone except pending invites, so people who haven't joined don't take a share. */
+const freshInc = (gid) => { const inc = {}; for (const id of group(gid)?.memberIds || []) if (isPending(id)) inc[id] = false; return inc; };
 function newExpenseDraft(gid) {
   const g = group(gid) || realGroups()[0];
   return { type: 'expense', id: null, groupId: g.id, desc: '', category: S.settings.categories[0]?.e || '🧾', amountStr: '', currency: S.settings.currency, date: today(), note: '',
-    method: 'equal', inc: {}, vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, with: {}, repeat: 'none', photos: [] };
+    method: 'equal', inc: freshInc(g.id), vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, with: {}, repeat: 'none', photos: [] };
 }
 function draftCalc(d) {
   const cur = d.currency, amount = parseAmt(d.amountStr, cur), m = draftMembers(d);
@@ -636,20 +640,26 @@ function vExpense() {
 function vSplit() {
   const d = ui.draft, m = draftMembers(d);
   const ph = { exact: '0', percent: '%', shares: 'shares', adjust: '+ extra' }[d.method];
-  const people = m.map((id) => d.method === 'equal'
-    ? `<button class="person" data-act="x-inc" data-id="${id}">${av(id)}<div class="n">${esc(nm(id))}</div><div class="amt" data-share="${id}"></div><div class="check ${d.inc[id] !== false ? 'on' : ''}">✓</div></button>`
-    : `<label class="person">${av(id)}<div class="n">${esc(nm(id))}<small data-share="${id}"></small></div><input class="num" data-in="x-val" data-id="${id}" value="${esc(d.vals[id] ?? '')}" placeholder="${ph}" inputmode="decimal" autocomplete="off"></label>`).join('');
+  // The list shows "You (name)" first, so your own row can't be mistaken for someone else's.
+  const list = [...m.filter((id) => id === S.me), ...m.filter((id) => id !== S.me)];
+  const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
+  const ticked = m.filter((id) => d.inc[id] !== false).length, all = ticked === m.length, none = !ticked;
+  const equal = d.method === 'equal';
+  const master = equal ? `<button class="person master" data-act="x-all"><div class="n mut">${ticked} of ${m.length} ticked</div><span class="pick">${all ? 'Deselect all' : 'Select all'}</span><div class="check ${all ? 'on' : none ? '' : 'some'}">${all ? '✓' : none ? '' : '–'}</div></button>` : '';
+  const people = list.map((id) => equal
+    ? `<button class="person" data-act="x-inc" data-id="${id}">${av(id)}<div class="n">${who(id)}${tag(id)}</div><div class="amt" data-share="${id}"></div><div class="check ${d.inc[id] !== false ? 'on' : ''}">✓</div></button>`
+    : `<label class="person">${av(id)}<div class="n">${who(id)}${tag(id)}<small data-share="${id}"></small></div><input class="num" data-in="x-val" data-id="${id}" value="${esc(d.vals[id] ?? '')}" placeholder="${ph}" inputmode="decimal" autocomplete="off"></label>`).join('');
   const multi = d.payerMode === 'multi' ? m.map((id) => `<label class="person">${av(id)}<div class="n">${esc(nm(id))}</div><input class="num" data-in="x-pay" data-id="${id}" value="${esc(d.payAmts[id] ?? '')}" placeholder="0" inputmode="decimal" autocomplete="off"></label>`).join('') : '';
   const help = { equal: 'Tick who shares this cost.', exact: 'Type how much each person owes.', percent: 'Type each person’s percentage. Must total 100.', shares: 'Type shares, e.g. 2 nights = 2 shares.', adjust: 'Type who owes extra. The rest is split equally.' }[d.method];
   const presets = d.method === 'equal' ? `<div class="chips wrap">${S.settings.presets.map((p) => `<button class="chip" data-act="x-preset" data-id="${p.id}">${esc(p.name)}</button>`).join('')}
       <button class="chip" data-act="x-preset-save">+ Save as preset</button></div>` : '';
-  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button class="act" data-act="back">Done</button></div>
+  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button class="act" data-act="back" ${equal && none ? 'disabled' : ''}>Done</button></div>
     <div class="boxrow"><span class="mut">Paid by</span><select data-in="x-payer">${m.map((id) => opt(id, nm(id), d.payerMode === 'single' ? d.payerId : '')).join('')}${opt('*', 'Multiple people', d.payerMode === 'multi' ? '*' : '')}</select></div>
     ${multi}<div class="hint err" id="pay-hint" style="margin-top:6px"></div>
     <div class="lbl">Split method</div><div class="seg">${METHODS.map(([k, label]) => `<button class="${d.method === k ? 'on' : ''}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
     <div class="hint" style="margin:10px 0 2px">${help}</div>
     ${presets}
-    ${people}<div class="hint" id="split-hint" style="margin-top:14px"></div></div>`;
+    ${master}${people}<div class="hint" id="split-hint" style="margin-top:14px"></div></div>`;
 }
 function refreshSplit() {
   const d = ui.draft;
@@ -657,7 +667,7 @@ function refreshSplit() {
   const c = draftCalc(d);
   document.querySelectorAll('[data-share]').forEach((el) => {
     const s = c.shares.find((x) => x.id === el.dataset.share);
-    el.textContent = s && !c.err ? fmt(s.amount, c.cur) : '';
+    el.textContent = s && !c.err ? fmt(s.amount, c.cur) : d.method === 'equal' && d.inc[el.dataset.share] === false ? '–' : '';
   });
   const sh = document.getElementById('split-hint');
   if (sh) { sh.textContent = !c.amount ? 'Enter the amount on the previous screen first.' : c.err || `Total ${fmt(c.amount, c.cur)} · nothing left to assign`; sh.classList.toggle('err', !!c.err && !!c.amount); }
@@ -1071,6 +1081,12 @@ const actions = {
   },
   'x-method': (d) => { const x = ui.draft; x.method = d.m; x.vals = {}; if (d.m === 'shares') draftMembers(x).forEach((id) => { x.vals[id] = '1'; }); render(); },
   'x-inc': (d) => { const x = ui.draft; x.inc[d.id] = x.inc[d.id] === false; render(); },
+  // Select all / Deselect all: when everyone is ticked it clears the list, otherwise it ticks everyone.
+  'x-all': () => {
+    const x = ui.draft, m = draftMembers(x), all = m.every((id) => x.inc[id] !== false);
+    x.inc = {}; if (all) m.forEach((id) => { x.inc[id] = false; });
+    render();
+  },
   'x-preset': (d) => {
     const p = S.settings.presets.find((x) => x.id === d.id), x = ui.draft;
     const m = draftMembers(x), hits = m.filter((id) => p.ids.includes(id));
@@ -1363,7 +1379,7 @@ const inputs = {
   d: (v, ds) => { ui.draft[ds.k] = v; if (ds.re) render(); },
   'x-amount': (v) => { ui.draft.amountStr = v; refreshSplit(); },
   'x-cur': (v) => { ui.draft.currency = v; refreshSplit(); },
-  'x-group': (v) => { const x = ui.draft; x.groupId = v; x.keep = []; x.inc = {}; x.vals = {}; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = 'equal'; render(); },
+  'x-group': (v) => { const x = ui.draft; x.groupId = v; x.keep = []; x.inc = freshInc(v); x.vals = {}; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = 'equal'; render(); },
   'x-val': (v, ds) => { ui.draft.vals[ds.id] = v; refreshSplit(); },
   'x-pay': (v, ds) => { ui.draft.payAmts[ds.id] = v; refreshSplit(); },
   'x-payer': (v) => { const x = ui.draft; if (v === '*') x.payerMode = 'multi'; else { x.payerMode = 'single'; x.payerId = v; } render(); },
