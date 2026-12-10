@@ -28,3 +28,10 @@ export const balances = (req) => call(2, req);
 export const convert = (req) => call(3, req);
 // { expenses, payments, simplify, fx } -> same as balances, all in fx.target
 export const balancesConverted = (req) => call(4, req);
+// { items:[{id, name, amount, who:[ids]}], service, tax, discount, rounding, total }
+//   -> { ok, data:{ subtotal, expected_total, diff, unassigned:[ids] } }
+export const receiptCheck = (receipt) => call(5, receipt);
+// same input -> { ok, data:[{id, amount}] } (feeds an "exact" split) or { ok:false, error: "diff:N" | "unassigned:ID" | text }
+export const receiptSplit = (receipt) => call(6, receipt);
+// { text: "Rp 45.000", decimals: 0 } -> { ok, data: 45000 }
+export const parseAmount = (text, decimals) => call(7, { text, decimals });

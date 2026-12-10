@@ -13,6 +13,7 @@ Newest state first. Update this file when a decision is made; keep it short. Cur
 - Open for Ray: publish the updated `firestore.rules` in the Firebase console (Firestore → Rules → paste whole file → Publish).
 
 ## Decisions log
+- 10 Dec 2026 (proposal, not decided yet): scan a receipt and split it by item. Plan in [09-receipt-scan.md](09-receipt-scan.md): phase 1 = split by receipt items in the Rust core (ops 5–7, offline, no cost); phase 2 = Claude vision through a small Rust service on Cloudflare Workers (API key only as a Worker secret, Firebase ID token check, 20 scans a day). Mockup: https://claude.ai/artifact/DNDWGLmHoaLErURjBFbnVc. Waiting for Ray: reader option, model, mockup approval. No accounts or keys until Ray says go.
 - 9 Dec 2026, 2.3.0: "Adjust split" (`vSplit` in `app/web/app.js`) gets a tri-state Select all / Deselect all row; pending invite slots are not ticked by default on new expenses; own row reads "You (name)" and is first; Done is disabled when nobody is ticked; unticked rows show "–". Mockup approved by Ray before coding; merged as PR #1.
 - 8 Dec 2026, 2.2.0: up to 3 photos per expense or payment, 900 px WebP, deleted online when removed, with the item, or after 12 months.
 - 8 Dec 2026, 2.1.0: group = name + type only; join by one group link; email verification for new accounts.
