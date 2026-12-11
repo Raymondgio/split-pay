@@ -1,12 +1,12 @@
 # Split Pay: scan a receipt and split it by item (proposal)
 
-Written 10 Dec 2026, updated 11 Dec. Status: **reader chosen (Tesseract.js on the phone), Rust parts built, screens wait for mockup approval**. Mockup: https://claude.ai/artifact/DNDWGLmHoaLErURjBFbnVc
+Written 10 Dec 2026, updated 11 Dec. Status: **built as 2.4.0 in PR 3 (not on main yet)**: Rust parts, screens and Tesseract.js on the phone. Mockup: https://claude.ai/artifact/DNDWGLmHoaLErURjBFbnVc
 
 ## Decision (11 Dec 2026, Ray)
 
 - **Reader: Tesseract.js on the phone** (free, offline, the photo never leaves the phone), then a Rust text parser (core op 8). Option 1 below (cloud vision model) is kept for later.
 - **Must stay swappable:** every reader returns the same `Receipt` JSON (below). Ray may move to Google AI Pro, whose $10/month Cloud credits can pay for Gemini through the Rust Worker; that is one new reader, no screen or data change. Tesseract stays as the offline fallback.
-- Files are self-hosted in `app/web` (no third-party CDN): Tesseract core about 3 MB, Indonesian data about 1 MB (English data about 4 MB more, only if the 15-receipt test shows it helps). Downloaded on the first scan only, then cached for offline use.
+- Files are self-hosted in `app/web` (no third-party CDN): Tesseract.js 7.0.0 (`app/web/vendor/tesseract/`, Apache 2.0): the phone downloads about 5 MB on the first scan (3.9 MB core, 1.1 MB Indonesian `tessdata_fast`, small JS), kept in its own offline cache `split-pay-ocr-tess7.0.0` that survives app releases. The repo grows by about 9 MB (core with and without SIMD). English data only if the 15-receipt test shows it helps.
 
 ## What Ray wants
 
@@ -98,13 +98,14 @@ and `input.method = "receipt"`. About 60 items is far below Firestore's 1 MiB do
 
 0. **Built (PR 3):** ops 5–8 in the Rust core with tests. The text parser knows Indonesian/English keywords (SUBTOTAL, SERVICE/SC, PB1/PBJT/PAJAK/PPN, DISKON/PROMO, PEMBULATAN, TOTAL, payment lines), item shapes ("2 Es Teh 24.000", "2 x 12.000", "Es Teh 3 12.000 36.000", name on the line above, "+ extra" modifiers) and OCR digit mistakes (O→0, l→1).
 1. **Split by items (no scanning):** Rust `receipt_check` / `receipt_split` + tests, screens 2–4 with typed items. No keys, no cost, works offline. Release 2.4.0.
-2. **Scan on the phone:** Tesseract.js + op 8, screens from the mockup. Release 2.4.0 together with phase 1.
+2. **Scan on the phone:** Tesseract.js + op 8, screens from the mockup. Release 2.4.0 together with phase 1. **Built in PR 3.**
+   - Browser test (fake Firebase, test accounts): clean printed receipt read 5 of 5 items right in under 1 s; after blur + 3° tilt + low contrast, one digit was wrong (52.000 → 52.900) and the total was not read, and the app showed an orange "Could not read the total" banner instead of green. Offline scan works after the first one.
+   - The banner also warns when the items don't match the printed SUBTOTAL, so digit mistakes that still "add up" are caught.
 3. **Optional cloud reader:** Rust Worker + Gemini (or Claude), only after Ray says go and creates the keys himself.
 4. Later: remember item names per group, tax-inclusive receipts, long bills over several photos.
 
 ## Open questions for Ray
 
-1. Option 1 (Claude via Rust service), or another option?
-2. Which model (or run the 15-receipt test first)?
-3. Spread tax and service in proportion to what each person had (recommended) or equally?
-4. Keep the receipt photo on the expense (recommended: yes)?
+1. Test with 15 real receipts on his phone before going live (recommended).
+2. Name: "Scan receipt" (built) or "Scan bill"?
+3. Built as recommended: tax and service spread in proportion to what each person had; the receipt photo is kept as photo 1 on the expense.

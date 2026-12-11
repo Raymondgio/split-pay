@@ -1,10 +1,11 @@
-# Split Pay: handoff (state on 9 Dec 2026)
+# Split Pay: handoff (state on 11 Dec 2026)
 
 Short summary for a new chat. Read this instead of the old conversation. Agent rules: [../AGENTS.md](../AGENTS.md). Saved decisions: [PROJECT-MEMORY.md](PROJECT-MEMORY.md).
 
 ## Where things are
 - Code: `C:\Claude\split-pay` (GitHub `Raymondgio/split-pay`, branch `main`). Live: https://raymondgio.github.io/split-pay/
 - Live version: **2.3.0** (offline cache `split-pay-v11`). Push = GitHub Actions `test` + `deploy`.
+- Ready, not on main: **2.4.0** receipt scan (PR #3, branch `claude/project-thread-fyia9a`, cache `split-pay-v12`). Waits for Raymond's go. Design: `docs/09-receipt-scan.md`.
 - Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Email/Password auth.
 - Main files: `app/web/app.js` (screens, actions), `sync.js` (Firestore), `model.js` (pure logic, tested), `media.js` (photos), `styles.css`, `sw.js`, `firestore.rules`.
 - Release notes: `docs/releases/"dd-Mmm vX.Y.Z.md"`, one per push. 2.0 design: `docs/08-central-db.md`.
@@ -14,9 +15,11 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 - 2.1.0: group = name + type only; "only one here" card; Add group members (email via own mail app, Android contact picker, share link, add friends from your groups); email verification card.
 - 2.2.0: up to 3 photos on expenses and payments (`photos: [{id, at}]`, old `photoId` = photo 1); viewer with swipe and Share; 900 px WebP; photos deleted online when removed, when the item is deleted, and after 12 months.
 - 2.3.0 (9 Dec): Select all / Deselect all on Adjust split; pending invites not charged by default; "You (name)" first; Done disabled when nobody is ticked.
+- 2.4.0 (11 Dec, PR #3): Scan receipt (Tesseract.js on the phone + Rust text parser), check/edit items, who had what, split by receipt items; amounts like "45.000" read right.
 
 ## Open items
 - **Raymond must publish `firestore.rules`** (2.2: members may delete photos). Console → Firestore → Rules → paste whole file → Publish.
+- Receipt scan: test 15 real receipts on a phone before merging PR #3. Reader is swappable (Gemini/Claude via a Rust Worker later, only after Raymond says go).
 - Real-phone tests not done yet: verify email (spam?), mail app invite, Android contact picker, camera/gallery, WebP on iPhone, swipe, Share.
 - Known gaps: no "reset group link" (needs rules change); any member can delete a group; reloading on a group page goes to Groups; 12-month cleanup runs only when a member opens the group; photos open from the edit form, not the list.
 
@@ -27,5 +30,5 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 ## Testing on this PC
 - Preview `split-pay-dev` (port 8767) → `http://localhost:8767/web/?fake` = pretend Firebase in localStorage; two tabs = two phones.
 - In test tabs: `document.startViewTransition = undefined; window.confirm = () => true;`. `fakeVerify('a@b.co')` marks an email verified.
-- Unit tests: `node app/dev/model.test.mjs` (13 tests). `gh` is not installed; check CI via the public GitHub API.
+- Unit tests: `node app/dev/model.test.mjs` (13 tests), `node app/dev/core.test.mjs` (7, built wasm), `cargo test` in `app/core` (38). `gh` is not installed; check CI via the public GitHub API.
 - PowerShell: use full paths with `[IO.File]` (a relative path once emptied `sw.js`); write commit messages to a file and use `git commit -F`.
