@@ -1,6 +1,12 @@
 # Split Pay: scan a receipt and split it by item (proposal)
 
-Written 10 Dec 2026. Status: **proposal, waiting for Ray's choices**. Mockup: https://claude.ai/artifact/DNDWGLmHoaLErURjBFbnVc
+Written 10 Dec 2026, updated 11 Dec. Status: **reader chosen (Tesseract.js on the phone), Rust parts built, screens wait for mockup approval**. Mockup: https://claude.ai/artifact/DNDWGLmHoaLErURjBFbnVc
+
+## Decision (11 Dec 2026, Ray)
+
+- **Reader: Tesseract.js on the phone** (free, offline, the photo never leaves the phone), then a Rust text parser (core op 8). Option 1 below (cloud vision model) is kept for later.
+- **Must stay swappable:** every reader returns the same `Receipt` JSON (below). Ray may move to Google AI Pro, whose $10/month Cloud credits can pay for Gemini through the Rust Worker; that is one new reader, no screen or data change. Tesseract stays as the offline fallback.
+- Files are self-hosted in `app/web` (no third-party CDN): Tesseract core about 3 MB, Indonesian data about 1 MB (English data about 4 MB more, only if the 15-receipt test shows it helps). Downloaded on the first scan only, then cached for offline use.
 
 ## What Ray wants
 
@@ -57,6 +63,8 @@ flowchart LR
 ```text
 op 5  receipt_check(receipt)  -> { ok, data: { subtotal, expected_total, diff, warnings[] } }
 op 6  receipt_split(receipt)  -> { ok, data: [{ id, amount }] }   // becomes the "exact" split
+op 7  parse_amount(text)      -> { ok, data: 45000 }
+op 8  parse_receipt_text(text) -> { ok, data: { receipt, unclear: [lines], printed_subtotal?, total_guessed } }
 ```
 
 - Each item is split equally among the people ticked on it (remainder handled like `by_weight`).
@@ -88,9 +96,11 @@ and `input.method = "receipt"`. About 60 items is far below Firestore's 1 MiB do
 
 ## Phases
 
+0. **Built (PR 3):** ops 5–8 in the Rust core with tests. The text parser knows Indonesian/English keywords (SUBTOTAL, SERVICE/SC, PB1/PBJT/PAJAK/PPN, DISKON/PROMO, PEMBULATAN, TOTAL, payment lines), item shapes ("2 Es Teh 24.000", "2 x 12.000", "Es Teh 3 12.000 36.000", name on the line above, "+ extra" modifiers) and OCR digit mistakes (O→0, l→1).
 1. **Split by items (no scanning):** Rust `receipt_check` / `receipt_split` + tests, screens 2–4 with typed items. No keys, no cost, works offline. Release 2.4.0.
-2. **Scan:** Rust Worker + Claude call, after Ray says go and creates the Anthropic key and Cloudflare account himself. Release 2.5.0.
-3. Later: remember item names per group, tax-inclusive receipts, long bills over several photos.
+2. **Scan on the phone:** Tesseract.js + op 8, screens from the mockup. Release 2.4.0 together with phase 1.
+3. **Optional cloud reader:** Rust Worker + Gemini (or Claude), only after Ray says go and creates the keys himself.
+4. Later: remember item names per group, tax-inclusive receipts, long bills over several photos.
 
 ## Open questions for Ray
 

@@ -11,11 +11,18 @@ use serde::{Deserialize, Serialize};
 /// Most items one receipt may hold (keeps the Firestore document small).
 pub const MAX_ITEMS: usize = 200;
 
-#[derive(Deserialize, Clone)]
+fn one() -> i64 {
+    1
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ReceiptItem {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// How many were ordered (shown only; `amount` is what counts).
+    #[serde(default = "one")]
+    pub qty: i64,
     /// Line amount (quantity already multiplied in).
     pub amount: i64,
     /// People who share this item, equally.
@@ -23,7 +30,9 @@ pub struct ReceiptItem {
     pub who: Vec<String>,
 }
 
-#[derive(Deserialize, Clone)]
+/// The one receipt shape every reader (on-device OCR, a cloud model later)
+/// must produce, and what is saved on the expense.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Receipt {
     pub items: Vec<ReceiptItem>,
     #[serde(default)]
@@ -36,6 +45,9 @@ pub struct Receipt {
     #[serde(default)]
     pub rounding: i64,
     pub total: i64,
+    /// e.g. "PB1 10%" as printed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tax_label: String,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -203,7 +215,7 @@ mod tests {
     use super::*;
 
     fn item(id: &str, amount: i64, who: &[&str]) -> ReceiptItem {
-        ReceiptItem { id: id.into(), name: id.into(), amount, who: who.iter().map(|s| s.to_string()).collect() }
+        ReceiptItem { id: id.into(), name: id.into(), qty: 1, amount, who: who.iter().map(|s| s.to_string()).collect() }
     }
     fn amts(v: &[(&str, i64)]) -> Vec<Amt> {
         v.iter().map(|(id, amount)| Amt { id: id.to_string(), amount: *amount }).collect()
@@ -223,6 +235,7 @@ mod tests {
             discount: 0,
             rounding: 0,
             total: 229_845,
+            tax_label: String::new(),
         }
     }
 
@@ -268,6 +281,7 @@ mod tests {
             discount: 10_000,
             rounding: -1,
             total: 89_999,
+            tax_label: String::new(),
         };
         let s = split(&r).unwrap();
         assert_eq!(s.iter().map(|a| a.amount).sum::<i64>(), 89_999);
@@ -284,6 +298,7 @@ mod tests {
             discount: 0,
             rounding: 0,
             total: 10,
+            tax_label: String::new(),
         };
         assert_eq!(split(&r).unwrap(), amts(&[("p", 4), ("q", 3), ("r", 3)]));
     }
@@ -297,6 +312,7 @@ mod tests {
             discount: 0,
             rounding: 0,
             total: 55_000,
+            tax_label: String::new(),
         };
         assert_eq!(split(&r).unwrap(), amts(&[("x", 55_000)]));
     }
@@ -306,7 +322,7 @@ mod tests {
         let mut r = bill();
         r.items[0].amount = -1;
         assert!(check(&r).is_err());
-        let r = Receipt { items: vec![], service: 0, tax: 0, discount: 0, rounding: 0, total: 0 };
+        let r = Receipt { items: vec![], service: 0, tax: 0, discount: 0, rounding: 0, total: 0, tax_label: String::new() };
         assert!(check(&r).is_err());
         let mut r = bill();
         r.items = (0..=MAX_ITEMS).map(|i| item(&i.to_string(), 1, &["x"])).collect();

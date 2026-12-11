@@ -42,4 +42,15 @@ test('parse Rupiah', () => {
 test('old ops still work', () => {
   assert.equal(core.split({ amount: 100, method: 'equal', parts: [{ id: 'a' }, { id: 'b' }] }).ok, true);
 });
+test('OCR text to receipt, then split', () => {
+  const text = '2 Es Teh 24.000\nNasi Goreng 45.000\nService 5% 3.450\nPB1 10% 7.245\nTOTAL 79.695\nTUNAI 100.000';
+  const r = core.parseReceiptText(text, 0);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.data.receipt.items.map((i) => [i.name, i.qty, i.amount]), [['Es Teh', 2, 24000], ['Nasi Goreng', 1, 45000]]);
+  assert.equal(core.receiptCheck(r.data.receipt).data.diff, 0);
+  const rec = r.data.receipt;
+  rec.items[0].who = ['a', 'b']; rec.items[1].who = ['a'];
+  const s = core.receiptSplit(rec);
+  assert.equal(s.data.reduce((t, x) => t + x.amount, 0), 79695);
+});
 console.log(`${n} tests passed`);

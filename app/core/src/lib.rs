@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod receipt;
+pub mod receipt_text;
 
 // ---------------------------------------------------------------- splits
 
@@ -350,7 +351,8 @@ pub struct ParseReq {
 
 /// op 1 = split, op 2 = balances, op 3 = convert one amount,
 /// op 4 = balances converted into one currency, op 5 = check a receipt,
-/// op 6 = split a receipt by item, op 7 = read an amount from text.
+/// op 6 = split a receipt by item, op 7 = read an amount from text,
+/// op 8 = read a whole receipt from OCR text.
 /// Input and output are JSON text.
 pub fn call_json(op: u32, input: &str) -> String {
     fn wrap<T: Serialize>(r: Result<T, String>) -> String {
@@ -367,6 +369,9 @@ pub fn call_json(op: u32, input: &str) -> String {
         5 => wrap(serde_json::from_str::<receipt::Receipt>(input).map_err(|e| e.to_string()).and_then(|r| receipt::check(&r))),
         6 => wrap(serde_json::from_str::<receipt::Receipt>(input).map_err(|e| e.to_string()).and_then(|r| receipt::split(&r))),
         7 => wrap(serde_json::from_str::<ParseReq>(input).map_err(|e| e.to_string()).and_then(|r| receipt::parse_amount(&r.text, r.decimals))),
+        8 => wrap(serde_json::from_str::<ParseReq>(input).map_err(|e| e.to_string()).and_then(|r| {
+            if r.decimals > 4 { Err("Unknown currency.".to_string()) } else { receipt_text::parse_text(&r.text, r.decimals) }
+        })),
         _ => wrap::<()>(Err("Unknown operation".into())),
     }
 }

@@ -35,3 +35,6 @@ export const receiptCheck = (receipt) => call(5, receipt);
 export const receiptSplit = (receipt) => call(6, receipt);
 // { text: "Rp 45.000", decimals: 0 } -> { ok, data: 45000 }
 export const parseAmount = (text, decimals) => call(7, { text, decimals });
+// { text: OCR text, decimals } -> { ok, data:{ receipt, unclear:[lines], printed_subtotal?, total_guessed } }
+// receipt has the same shape as receiptCheck/receiptSplit take, so any reader (OCR now, a cloud model later) plugs in.
+export const parseReceiptText = (text, decimals) => call(8, { text, decimals });
