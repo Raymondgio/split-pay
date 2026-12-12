@@ -27,6 +27,8 @@ pub struct Parsed {
     pub total_guessed: bool,
     /// How many item amounts were repaired so that the items match the printed subtotal.
     pub corrected: usize,
+    /// Service and tax were not readable and were worked out from the total and a usual rate (5% / 10%).
+    pub derived: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -333,6 +335,18 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
     }
 
     let corrected = if decimals == 0 { printed_subtotal.map_or(0, |ps| fix_with_subtotal(&mut items, ps)) } else { 0 };
+    let mut derived = false;
+    if let (Some(t), false) = (total, decimals > 0) {
+        let base = printed_subtotal.unwrap_or_else(|| items.iter().fold(0i64, |a, i| a.saturating_add(i.amount)));
+        if let Some((sv, tx)) = derive_charges(base, t, discount, rounding, service, tax) {
+            service = sv;
+            tax = tx;
+            derived = true;
+            if tax_label.is_empty() {
+                tax_label = "Tax".into();
+            }
+        }
+    }
     let subtotal = items.iter().fold(0i64, |a, i| a.saturating_add(i.amount));
     let expected = subtotal.saturating_add(service).saturating_add(tax).saturating_sub(discount).saturating_add(rounding);
     let total_guessed = total.is_none();
@@ -342,7 +356,35 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
         printed_subtotal,
         total_guessed,
         corrected,
+        derived,
     })
+}
+
+/// When the service and tax lines were not read right, the total still tells what they must add up to.
+/// Accept only one pair of usual rates (service 0/5/10%, tax 0/10/11% on subtotal plus service) that matches
+/// exactly, and only when the read values do not already add up.
+fn derive_charges(sub: i64, total: i64, discount: i64, rounding: i64, service: i64, tax: i64) -> Option<(i64, i64)> {
+    let rest = total.checked_sub(sub)?.checked_add(discount)?.checked_sub(rounding)?;
+    if rest <= 0 || service.saturating_add(tax) == rest {
+        return None;
+    }
+    let pct = |v: i64, r: i64| (v.saturating_mul(r) + 50) / 100;
+    let mut found: Vec<(i64, i64)> = Vec::new();
+    for sr in [0, 5, 10] {
+        let sv = pct(sub, sr);
+        for tr in [0, 10, 11] {
+            if sr == 0 && tr == 0 {
+                continue;
+            }
+            for base in [sub + sv, sub] {
+                let tx = pct(base, tr);
+                if sv + tx == rest && !found.contains(&(sv, tx)) {
+                    found.push((sv, tx));
+                }
+            }
+        }
+    }
+    if found.len() == 1 { Some(found[0]) } else { None }
 }
 
 /// Digits the reader often gets wrong in a printed price, and what they probably were
@@ -609,5 +651,19 @@ mod tests {
         // No unique answer, no change.
         let bad = parse_text("1 Alpha 19,000\n1 Bravo 59,000\nSubtotal 99,999\nTotal 99,999\n", 0).unwrap();
         assert_eq!((bad.corrected, bad.receipt.items[0].amount), (0, 19_000));
+    }
+
+    #[test]
+    fn service_and_tax_worked_out_from_the_total() {
+        // 244,000 + 5% service 12,200 + 10% PB1 25,620 = 281,820; both lines unreadable.
+        let p = parse_text("1 Alpha 100,000\n1 Bravo 144,000\nSubtotal 244,000\nService charge PENA YA\nPB1 25,02\nTotal 281,820\n", 0).unwrap();
+        assert_eq!((p.receipt.service, p.receipt.tax, p.derived), (12_200, 25_620, true));
+        assert_eq!(check(&p.receipt).unwrap().diff, 0);
+        // Already adding up: left alone.
+        let q = parse_text("1 Alpha 100,000\n1 Bravo 144,000\nSubtotal 244,000\nService charge 12,200\nPB1 25,620\nTotal 281,820\n", 0).unwrap();
+        assert!(!q.derived);
+        // No usual rate fits: left alone.
+        let r = parse_text("1 Alpha 100,000\nSubtotal 100,000\nPB1 1\nTotal 123,457\n", 0).unwrap();
+        assert_eq!((r.derived, r.receipt.tax), (false, 0));
     }
 }

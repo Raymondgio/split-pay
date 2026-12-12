@@ -70,6 +70,8 @@ test('real receipt photo: phone, postcode and dirt ignored, digits repaired with
   assert.equal(d.printed_subtotal, 244000);
   assert.equal(d.receipt.total, 281820);
   assert.equal(d.corrected, 4);
+  assert.equal(d.derived, true);
+  assert.deepEqual([d.receipt.service, d.receipt.tax], [12200, 25620]);
   // Five of seven prices are right; the Onion Rings 19,000 stays 13,000 (a 3 that could be a 9 in two items): the app flags it.
   assert.deepEqual(d.receipt.items.map((i) => i.amount), [13000, 59000, 33000, 32000, 39000, 33000, 29000]);
 });
