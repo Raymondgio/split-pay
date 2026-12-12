@@ -34,7 +34,7 @@ async function getWorker() {
   try { return await workerP; } catch (e) { workerP = null; throw e; }
 }
 
-/** Grey, stretched contrast and at most OCR_SIDE px: helps faded thermal paper. Returns a canvas. */
+/** Grey with the lighting evened out, at most OCR_SIDE px: helps faded thermal paper and phone shadows. Returns a canvas. */
 async function prepare(file) {
   const url = URL.createObjectURL(file);
   try {
@@ -46,13 +46,22 @@ async function prepare(file) {
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
     ctx.drawImage(img, 0, 0, c.width, c.height);
     const px = ctx.getImageData(0, 0, c.width, c.height), d = px.data;
-    let lo = 255, hi = 0;
-    for (let i = 0; i < d.length; i += 4) {
-      const g = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000;
-      d[i] = g; if (g < lo) lo = g; if (g > hi) hi = g;
+    const W = c.width, H = c.height, g = new Uint8Array(W * H);
+    for (let i = 0, k = 0; i < d.length; i += 4, k++) g[k] = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000;
+    // Flat-field: divide by the local mean (integral image) so shadow, glare and the dark table drop out and
+    // the paper turns white, but the ink keeps its grey edges (a hard black/white cut breaks dotted zeros).
+    const S = W + 1, ii = new Float64Array(S * (H + 1));
+    for (let y = 0; y < H; y++) { let row = 0; for (let x = 0; x < W; x++) { row += g[y * W + x]; ii[(y + 1) * S + x + 1] = ii[y * S + x + 1] + row; } }
+    const r = Math.max(8, Math.round(Math.min(W, H) / 24));
+    for (let y = 0; y < H; y++) {
+      const y0 = Math.max(0, y - r), y1 = Math.min(H, y + r + 1);
+      for (let x = 0; x < W; x++) {
+        const x0 = Math.max(0, x - r), x1 = Math.min(W, x + r + 1);
+        const mean = (ii[y1 * S + x1] - ii[y0 * S + x1] - ii[y1 * S + x0] + ii[y0 * S + x0]) / ((x1 - x0) * (y1 - y0));
+        const v = Math.max(0, Math.min(255, (g[y * W + x] / Math.max(1, mean)) * 255 * 0.93 - 20 * 0)); // flat-field: paper to white, ink stays grey
+        const o = (y * W + x) * 4; d[o] = d[o + 1] = d[o + 2] = v;
+      }
     }
-    const span = Math.max(1, hi - lo);
-    for (let i = 0; i < d.length; i += 4) { const v = ((d[i] - lo) * 255) / span; d[i] = d[i + 1] = d[i + 2] = v; }
     ctx.putImageData(px, 0, 0);
     return c;
   } finally { URL.revokeObjectURL(url); }

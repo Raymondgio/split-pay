@@ -25,6 +25,8 @@ pub struct Parsed {
     pub printed_subtotal: Option<i64>,
     /// True when no TOTAL line was found and the total was computed.
     pub total_guessed: bool,
+    /// How many item amounts were repaired so that the items match the printed subtotal.
+    pub corrected: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -60,7 +62,7 @@ fn kind_of(label: &str) -> Option<Kind> {
     {
         return Some(Kind::Payment);
     }
-    if starts("SUBTOTAL") || starts("SUB TOTAL") || starts("SUB TTL") {
+    if starts("SUBTOTA") || starts("SUB TOTA") || starts("SUB TTL") {
         return Some(Kind::Subtotal);
     }
     if has("PEMBULATAN") || has("ROUNDING") {
@@ -72,7 +74,7 @@ fn kind_of(label: &str) -> Option<Kind> {
     if has("SERVICE") || has("SERVIS") || has("SVC") || has("SC") || joined.contains("SERVICE CHARGE") {
         return Some(Kind::Service);
     }
-    if has("PB1") || has("PBJT") || has("PAJAK") || has("PPN") || has("TAX") || has("VAT") {
+    if has("PB1") || has("PBT") || has("PBJT") || has("PAJAK") || has("PPN") || has("TAX") || has("VAT") {
         return Some(Kind::Tax);
     }
     if has("QTY") || has("ITEM") || has("ITEMS") {
@@ -114,6 +116,10 @@ fn money(tok: &str, decimals: u32) -> Option<i64> {
     if !t.contains(['.', ',']) && digits < 3 {
         return None;
     }
+    // A long bare number is a phone number or an id, not a price: "081399408899".
+    if !t.contains(['.', ',']) && (digits >= 8 || (digits >= 6 && t.starts_with('0'))) {
+        return None;
+    }
     parse_amount(&t, decimals).ok()
 }
 
@@ -139,6 +145,10 @@ struct Line {
 fn read_line(raw: &str, decimals: u32) -> Line {
     let toks: Vec<&str> = raw.split_whitespace().collect();
     let mut end = toks.len();
+    // Specks of dirt after the price ("23,000 H", "29,000 &") are not part of the line.
+    while end >= 3 && toks[end - 1].chars().count() <= 2 && !toks[end - 1].chars().any(|c| c.is_ascii_digit()) && money(toks[end - 2], decimals).is_some() && !toks[end - 1].eq_ignore_ascii_case("rp") && toks[end - 1] != "x" && toks[end - 1] != "@" {
+        end -= 1;
+    }
     let mut amounts = Vec::new();
     let mut negative = false;
     // Trailing money tokens (at most 3: qty-price-amount style uses 2).
@@ -147,6 +157,10 @@ fn read_line(raw: &str, decimals: u32) -> Line {
         if t.trim_end_matches(['.', ':']).eq_ignore_ascii_case("rp") || t == "@" || t == ":" || t == "=" {
             end -= 1;
             continue;
+        }
+        // "Jawa Barat, 40161": a bare number after a comma is a postcode, not a price.
+        if end >= 2 && toks[end - 2].ends_with(',') && !t.contains(['.', ',']) {
+            break;
         }
         match money(t, decimals) {
             Some(v) => {
@@ -318,6 +332,7 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
         }
     }
 
+    let corrected = if decimals == 0 { printed_subtotal.map_or(0, |ps| fix_with_subtotal(&mut items, ps)) } else { 0 };
     let subtotal = items.iter().fold(0i64, |a, i| a.saturating_add(i.amount));
     let expected = subtotal.saturating_add(service).saturating_add(tax).saturating_sub(discount).saturating_add(rounding);
     let total_guessed = total.is_none();
@@ -326,7 +341,129 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
         unclear,
         printed_subtotal,
         total_guessed,
+        corrected,
     })
+}
+
+/// Digits the reader often gets wrong in a printed price, and what they probably were
+/// (dotted or slashed zeros come out as 6, 8, 9 or 3; a 9 can come out as 3).
+fn look_alikes(c: char) -> &'static [char] {
+    match c {
+        '6' | '8' => &['0'],
+        '9' => &['0'],
+        '3' => &['9', '0'],
+        _ => &[],
+    }
+}
+
+/// All readings of `amount` with up to 6 look-alike digits swapped, with their cost (1 per swap in the last
+/// three digits, 3 per swap higher up).
+fn variants(amount: i64, high: bool) -> Vec<(i64, usize)> {
+    let digits: Vec<char> = amount.to_string().chars().collect();
+    let mut out: Vec<(Vec<char>, usize)> = vec![(digits.clone(), 0)];
+    for (pos, c) in digits.iter().enumerate().rev().take(6) {
+        let alts = look_alikes(*c);
+        if alts.is_empty() || (!high && pos + 3 < digits.len()) {
+            continue;
+        }
+        let mut more = Vec::new();
+        for (d, n) in &out {
+            for a in alts {
+                let mut d2 = d.clone();
+                d2[pos] = *a;
+                // A swap in the last three digits (000 read as 006) is likelier than one higher up.
+                more.push((d2, n + if pos + 3 >= digits.len() { 1 } else { 3 }));
+            }
+        }
+        out.extend(more);
+        if out.len() > 243 {
+            break;
+        }
+    }
+    let mut res: Vec<(i64, usize)> = out
+        .into_iter()
+        .filter(|(d, _)| d[0] != '0' || d.len() == 1)
+        .filter_map(|(d, n)| d.iter().collect::<String>().parse().ok().map(|v| (v, n)))
+        .collect();
+    res.sort();
+    res.dedup_by_key(|(v, _)| *v); // keeps the fewest swaps for the same value (sorted by value, then swaps)
+    res
+}
+
+/// The reader can swap look-alike digits (59.000 read as 59.006). When the items do not add up to the
+/// SUBTOTAL printed on the receipt, look for the one reading with the fewest swaps that does. Applied only
+/// when that answer is unique; returns how many amounts changed.
+fn fix_with_subtotal(items: &mut [ReceiptItem], printed: i64) -> usize {
+    let n = fix_unique(items, printed);
+    if n > 0 {
+        return n;
+    }
+    // No single answer (a 3 could be a 9 in two different items): at least repair the last three digits of the
+    // prices (000 read as 006 or 060) when that leaves only a whole number of thousands missing (a mixed-up digit is left for the person).
+    let before: i64 = items.iter().fold(0i64, |a, i| a.saturating_add(i.amount));
+    let fixed: Vec<i64> = items.iter().map(|i| if i.amount % 1000 == 0 { i.amount } else { variants(i.amount, false).into_iter().max_by_key(|(_, c)| *c).map_or(i.amount, |x| x.0).max(0) }).collect();
+    let low: Vec<i64> = items.iter().zip(&fixed).map(|(i, f)| if *f != i.amount && (i.amount - f).abs() < 1000 { *f } else { i.amount }).collect();
+    let after: i64 = low.iter().fold(0i64, |a, v| a.saturating_add(*v));
+    if (printed - before) % 1000 == 0 || (printed - after) % 1000 != 0 {
+        return 0;
+    }
+    let mut changed = 0;
+    for (it, v) in items.iter_mut().zip(low) {
+        if it.amount != v {
+            it.amount = v;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+fn fix_unique(items: &mut [ReceiptItem], printed: i64) -> usize {
+    use std::collections::HashMap;
+    let sum: i64 = items.iter().fold(0i64, |a, i| a.saturating_add(i.amount));
+    if sum == printed || items.is_empty() || items.len() > 12 {
+        return 0;
+    }
+    // A price that ends in 000 is trusted: prices are mostly round, and the misreads are in the other ones.
+    let opts: Vec<Vec<(i64, usize)>> = items.iter().map(|i| if i.amount % 1000 == 0 { vec![(i.amount, 0)] } else { variants(i.amount, true) }).collect();
+    // layers[k]: sum after k items -> (fewest swaps, ways with that many, choice index, previous sum)
+    let mut layers: Vec<HashMap<i64, (usize, u32, usize, i64)>> = vec![HashMap::from([(0, (0, 1, 0, 0))])];
+    for o in &opts {
+        let mut next: HashMap<i64, (usize, u32, usize, i64)> = HashMap::new();
+        for (&sum_before, &(sw, ways, _, _)) in &layers[layers.len() - 1] {
+            for (ci, &(v, n)) in o.iter().enumerate() {
+                let key = sum_before.saturating_add(v);
+                let cand = (sw + n, ways, ci, sum_before);
+                match next.get_mut(&key) {
+                    None => {
+                        next.insert(key, cand);
+                    }
+                    Some(e) if cand.0 < e.0 => *e = cand,
+                    Some(e) if cand.0 == e.0 => e.1 = e.1.saturating_add(ways),
+                    _ => {}
+                }
+            }
+        }
+        if next.len() > 100_000 {
+            return 0;
+        }
+        layers.push(next);
+    }
+    let Some(&(_, ways, _, _)) = layers[items.len()].get(&printed) else { return 0 };
+    if ways != 1 {
+        return 0;
+    }
+    let mut at = printed;
+    let mut changed = 0;
+    for k in (0..items.len()).rev() {
+        let (_, _, ci, prev) = layers[k + 1][&at];
+        let v = opts[k][ci].0;
+        if v != items[k].amount {
+            items[k].amount = v;
+            changed += 1;
+        }
+        at = prev;
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -442,5 +579,35 @@ mod tests {
         assert!(parse_text(&many, 0).is_err());
         let p = parse_text("", 0).unwrap();
         assert!(p.receipt.items.is_empty());
+    }
+    #[test]
+    fn phone_postcode_and_ocr_noise() {
+        let text = "Wheels Coffee Roaster\nBandung, Jawa Barat, 40161\nCall : 0812-8005-0728\nTBL C19\nJUANDA 081399408899\n\n1 Onion Rings 19,000\n1 La Carbonara 59,000\n1 Cheesy Mushrooms 29,000\n\nSubtota!   107,000\nService charge  5,350\nPBT   11,235\nTotal   123,585\n";
+        let p = parse_text(text, 0).unwrap();
+        let names: Vec<_> = p.receipt.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Onion Rings", "La Carbonara", "Cheesy Mushrooms"]);
+        assert_eq!(p.printed_subtotal, Some(107_000));
+        assert_eq!((p.receipt.service, p.receipt.tax, p.receipt.total), (5_350, 11_235, 123_585));
+        assert!(!p.total_guessed);
+    }
+
+    #[test]
+    fn repairs_dotted_zero_misreads_with_the_printed_subtotal() {
+        let text = "1 Onion Rings 13,060\n1 La Carbonara 59,060\n1 Magic 33,009\n1 Americano 32,000\n1 Potato 39,006\n1 Cappuccino 33,000\n1 Mushrooms 29,000\n\nSubtotal 244,000\nService charge 12,200\nPB1 25,620\nTotal 281,820\n";
+        let p = parse_text(text, 0).unwrap();
+        let amounts: Vec<i64> = p.receipt.items.iter().map(|i| i.amount).collect();
+        // A 3 in "13,060" could be a 9 here or in "33,009": no single answer. The last three digits are still
+        // repaired, so the items come within one price of the subtotal and the app flags the rest.
+        assert_eq!(amounts, [13_000, 59_000, 33_000, 32_000, 39_000, 33_000, 29_000]);
+        assert_eq!(p.corrected, 4);
+        let one = parse_text("1 Onion 19,006\n1 Carbonara 59,000\n1 Potato 39,060\nSubtotal 117,000\nTotal 117,000\n", 0).unwrap();
+        assert_eq!(one.receipt.items.iter().map(|i| i.amount).collect::<Vec<_>>(), [19_000, 59_000, 39_000]);
+        assert_eq!(check(&one.receipt).unwrap().diff, 0);
+        // Items that already match are never touched.
+        let ok = parse_text("1 Alpha 19,000\n1 Bravo 59,000\nSubtotal 78,000\nTotal 78,000\n", 0).unwrap();
+        assert_eq!(ok.corrected, 0);
+        // No unique answer, no change.
+        let bad = parse_text("1 Alpha 19,000\n1 Bravo 59,000\nSubtotal 99,999\nTotal 99,999\n", 0).unwrap();
+        assert_eq!((bad.corrected, bad.receipt.items[0].amount), (0, 19_000));
     }
 }

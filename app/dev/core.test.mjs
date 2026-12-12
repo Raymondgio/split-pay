@@ -53,4 +53,24 @@ test('OCR text to receipt, then split', () => {
   const s = core.receiptSplit(rec);
   assert.equal(s.data.reduce((t, x) => t + x.amount, 0), 79695);
 });
+// Real phone photo of a coffee-shop receipt (dotted zeros, shadow). This is what Tesseract returned, with the
+// phone number, customer, cashier and server names masked. Misreads are kept on purpose.
+const wheels = [
+  'TBL C19', 'CUSTOMER 08XXXXXXXXXX', '', '1 Onion Rings                        13,060', '1 La Carbonara                     59,060',
+  '1 50z Magic White Smith Blend           33,009', '1 Iced Americano Black Smith Blend       32,000', "1 Aldy's Potato                       39,006",
+  '1 70z Cappuccino White Smith Blend       33,000', '1 Cheesy Mushrcoms                    29,000 H', '', 'Subtota !                      244,000',
+  'Service charge                        PENA YA', 'PB1                                 25,02', '', 'Total                     281,820',
+  'Bandung, Jawa Barat, 40161', 'Kritik dan saran',
+].join('\n');
+test('real receipt photo: phone, postcode and dirt ignored, digits repaired with the subtotal', () => {
+  const r = core.parseReceiptText(wheels, 0);
+  assert.equal(r.ok, true);
+  const d = r.data;
+  assert.equal(d.receipt.items.length, 7);
+  assert.equal(d.printed_subtotal, 244000);
+  assert.equal(d.receipt.total, 281820);
+  assert.equal(d.corrected, 4);
+  // Five of seven prices are right; the Onion Rings 19,000 stays 13,000 (a 3 that could be a 9 in two items): the app flags it.
+  assert.deepEqual(d.receipt.items.map((i) => i.amount), [13000, 59000, 33000, 32000, 39000, 33000, 29000]);
+});
 console.log(`${n} tests passed`);
