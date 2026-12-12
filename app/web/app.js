@@ -1,17 +1,17 @@
-import { loadCore, split, balances, balancesConverted } from './core.js';
+import { loadCore, split, balances, balancesConverted, receiptCheck, receiptSplit, parseAmount, parseReceiptText } from './core.js';
 import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, compressImage, summaryImage, shareFile } from './media.js';
 import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
   createGroup, addFriend, revokeSlot, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos } from './sync.js';
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS } from './model.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '2.3.0';
+const APP_VERSION = '2.4.0';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
 const DEFAULT_CATS = [['🧾', 'General'], ['🍽️', 'Food'], ['🥤', 'Drinks'], ['🛵', 'Transport'], ['🏠', 'Stay'], ['🎲', 'Fun'], ['🛍️', 'Shopping'], ['📦', 'Other']].map(([e, n]) => ({ e, n }));
 const COLORS = ['#8AB4FF', '#FFB5D0', '#FFD27A', '#B9A6FF', '#7FE0C3', '#FF9F80', '#A8E06A', '#F2A0FF', '#9AD8FF', '#FFC46B'];
-const METHODS = [['equal', 'Equal', 'equally'], ['exact', 'Exact', 'by exact amounts'], ['percent', '%', 'by percentages'], ['shares', 'Shares', 'by shares'], ['adjust', 'Adjust', 'by adjustment']];
+const METHODS = [['equal', 'Equal', 'equally'], ['exact', 'Exact', 'by exact amounts'], ['percent', '%', 'by percentages'], ['shares', 'Shares', 'by shares'], ['adjust', 'Adjust', 'by adjustment'], ['receipt', 'Items', 'by receipt items']];
 const REPEATS = { none: 'Does not repeat', weekly: 'Every week', fortnightly: 'Every 2 weeks', monthly: 'Every month', yearly: 'Every year' };
 const LOCK_AFTER_MS = 60_000;
 
@@ -95,10 +95,12 @@ function fmt(amount, cur) {
   return `${cur} ${(Math.abs(amount) / 10 ** d).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })}`;
 }
 const plain = (amount, cur) => (amount / 10 ** (CUR[cur] ?? 2)).toFixed(CUR[cur] ?? 2);
+/** "45.000", "45,000" and "Rp 45.000" are all 45000 rupiah (the Rust core reads thousands separators). */
 function parseAmt(str, cur) {
-  const n = parseFloat(String(str ?? '').replace(/,/g, ''));
-  if (!isFinite(n) || n < 0) return 0;
-  return Math.round(n * 10 ** (CUR[cur] ?? 2));
+  const t = String(str ?? '').trim();
+  if (!t || t.startsWith('-')) return 0;
+  const r = parseAmount(t, CUR[cur] ?? 2);
+  return r.ok ? r.data : 0;
 }
 const toInput = (amount, cur) => (amount ? String(amount / 10 ** (CUR[cur] ?? 2)) : '');
 const av = (id, cls = '') => { const p = person(id); return `<div class="av ${cls}" style="background:${esc(p.color)}">${esc((p.name || '?').trim()[0]?.toUpperCase() || '?')}</div>`; };
@@ -582,15 +584,17 @@ function newExpenseDraft(gid) {
     method: 'equal', inc: freshInc(g.id), vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, with: {}, repeat: 'none', photos: [] };
 }
 function draftCalc(d) {
-  const cur = d.currency, amount = parseAmt(d.amountStr, cur), m = draftMembers(d);
+  const cur = d.currency, m = draftMembers(d);
+  const amount = d.method === 'receipt' && d.receipt ? d.receipt.total : parseAmt(d.amountStr, cur);
   const f = (id) => parseFloat(d.vals[id]) || 0;
   let parts;
   if (d.method === 'equal') parts = m.filter((id) => d.inc[id] !== false).map((id) => ({ id, value: 0 }));
   else if (d.method === 'exact' || d.method === 'adjust') parts = m.map((id) => ({ id, value: parseAmt(d.vals[id], cur) }));
   else parts = m.map((id) => ({ id, value: Math.max(0, Math.round(f(id) * 100)) }));
   let err = '', shares = [];
-  const r = split({ amount, method: d.method, parts });
+  const r = d.method === 'receipt' ? (d.receipt ? receiptSplit(receiptDoc(d.receipt)) : { ok: false, error: 'Scan or type the receipt items first.' }) : split({ amount, method: d.method, parts });
   if (r.ok) shares = r.data;
+  else if (d.method === 'receipt') err = receiptErr(r.error, d);
   else {
     const [k, v] = r.error.split(':');
     if (k === 'diff') err = +v > 0 ? `${fmt(+v, cur)} left to assign` : `${fmt(+v, cur)} over the total`;
@@ -621,21 +625,25 @@ function vExpense() {
   const choices = realGroups();
   const cats = S.settings.categories.some((c) => c.e === d.category) ? S.settings.categories : [{ e: d.category, n: catName(d.category) }, ...S.settings.categories];
   const withRow = '';
+  const rcp = d.method === 'receipt' && d.receipt;
+  const scanCard = !d.id && !d.receipt ? `<button class="scan-card" data-act="scan-open"><span style="font-size:24px" aria-hidden="true">🧾</span><span class="mid"><b>Scan receipt</b><small>Photo of the bill. We list the items for you.</small></span><span aria-hidden="true">›</span></button>` : '';
+  const rRow = d.receipt ? `<button class="boxrow" style="width:100%;margin-top:12px" data-act="go" data-to="#/expense/receipt"><span>Receipt items (${d.receipt.items.length})${rcp ? '' : ' <span class="mut">not used: pick “Items” in the split</span>'}</span><b class="pos">Edit</b></button>` : '';
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit expense' : 'Add expense'}</h1><button class="act" data-act="save-expense">Save</button></div>
-    <div class="boxrow" style="margin-top:4px"><span class="mut">With you and</span>${d.id || choices.length < 2 ? `<b>${esc(label(g))}</b>`
+    ${scanCard}<div class="boxrow" style="margin-top:4px"><span class="mut">With you and</span>${d.id || choices.length < 2 ? `<b>${esc(label(g))}</b>`
       : `<select data-in="x-group">${choices.map((x) => opt(x.id, label(x), d.groupId)).join('')}</select>`}</div>
     ${withRow}
     <div class="field" style="margin-top:10px"><div class="tile pick"><span>${d.category}</span><select data-in="d" data-k="category" data-re="1" aria-label="Category">${cats.map((c) => opt(c.e, `${c.e} ${c.n}`, d.category)).join('')}</select></div>
       <input data-in="d" data-k="desc" value="${esc(d.desc)}" placeholder="What was it for?" maxlength="60" autocomplete="off"></div>
     <div class="field"><div class="tile cur"><select data-in="x-cur" aria-label="Currency">${curOpts(d.currency)}</select></div>
-      <input class="big" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off"></div>
-    <div class="sentence">Paid by <button class="chip pri" data-act="go" data-to="#/expense/split">${esc(payer)}</button> and split <button class="chip pri" data-act="go" data-to="#/expense/split">${METHODS.find((x) => x[0] === d.method)[2]}</button></div>
-    <div class="hint ${h.err ? 'err' : ''}" id="x-hint">${esc(h.text)}</div>
+      ${rcp ? `<input class="big" value="${esc(toInput(d.receipt.total, d.currency))}" readonly aria-label="Amount from the receipt">` : `<input class="big" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off">`}</div>
+    <div class="sentence">Paid by <button class="chip pri" data-act="go" data-to="#/expense/split">${esc(payer)}</button> and split <button class="chip pri" data-act="go" data-to="${rcp ? '#/expense/receipt/assign' : '#/expense/split'}">${METHODS.find((x) => x[0] === d.method)[2]}</button></div>
+    <div class="hint ${h.err ? 'err' : ''}" id="x-hint">${esc(h.text)}</div>${rRow}
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
     <div class="tools" style="margin-top:8px"><label>↻<select data-in="d" data-k="repeat">${Object.entries(REPEATS).map(([k, v]) => opt(k, v, d.repeat)).join('')}</select></label></div>
     ${photoStrip(d)}
     ${d.id ? `<button class="btn danger" style="margin-top:26px" data-act="delete-expense">Delete expense</button>` : ''}
-    <div class="bottom"><button class="btn" data-act="save-expense">Save expense</button></div></div>`;
+    <div class="bottom"><button class="btn" data-act="save-expense">Save expense</button></div>
+    ${ui.scan ? vScanning() : ui.scanSheet ? vScanSheet() : ''}</div>`;
 }
 function vSplit() {
   const d = ui.draft, m = draftMembers(d);
@@ -656,7 +664,7 @@ function vSplit() {
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button class="act" data-act="back" ${equal && none ? 'disabled' : ''}>Done</button></div>
     <div class="boxrow"><span class="mut">Paid by</span><select data-in="x-payer">${m.map((id) => opt(id, nm(id), d.payerMode === 'single' ? d.payerId : '')).join('')}${opt('*', 'Multiple people', d.payerMode === 'multi' ? '*' : '')}</select></div>
     ${multi}<div class="hint err" id="pay-hint" style="margin-top:6px"></div>
-    <div class="lbl">Split method</div><div class="seg">${METHODS.map(([k, label]) => `<button class="${d.method === k ? 'on' : ''}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
+    <div class="lbl">Split method</div><div class="seg">${METHODS.filter(([k]) => k !== 'receipt' || d.receipt).map(([k, label]) => `<button class="${d.method === k ? 'on' : ''}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
     <div class="hint" style="margin:10px 0 2px">${help}</div>
     ${presets}
     ${master}${people}<div class="hint" id="split-hint" style="margin-top:14px"></div></div>`;
@@ -674,6 +682,161 @@ function refreshSplit() {
   const ph = document.getElementById('pay-hint'); if (ph) ph.textContent = c.amount ? c.payErr : '';
   const xh = document.getElementById('x-hint');
   if (xh) { const h = expenseHint(d); xh.textContent = h.text; xh.classList.toggle('err', h.err); }
+}
+
+// -------------------------------------------------------------- receipt
+// Split by receipt items. d.receipt = { items: [{ id, name, qty, amount, who: [ids] }], service, tax, tax_label,
+// discount, rounding, total, unclear: [lines] }. The Rust core checks it adds up and works out each share
+// (service, tax and discount in proportion to what each person had). Saved on the expense as `receipt`.
+const money = (str, cur) => { const r = parseAmount(String(str ?? ''), CUR[cur] ?? 2); return r.ok ? r.data : null; };
+const emptyReceipt = () => ({ items: [], service: 0, tax: 0, tax_label: '', discount: 0, rounding: 0, total: 0, unclear: [] });
+const receiptDoc = (r) => ({ v: 1, items: r.items.map(({ id, name, qty, amount, who }) => ({ id, name, qty, amount, who: [...who] })),
+  service: r.service, tax: r.tax, tax_label: r.tax_label || '', discount: r.discount, rounding: r.rounding, total: r.total });
+/** Best guess for one unclear line: the parser on that line alone, else its letters as the name. */
+function parseReceiptGuess(raw, cur) {
+  const r = parseReceiptText(raw, CUR[cur] ?? 2), it = r.ok && r.data.receipt.items[0];
+  if (it) return { name: it.name, qty: it.qty, amount: it.amount };
+  const words = raw.split(/\s+/), amt = [...words].reverse().map((w) => money(w.replace(/[Oo]/g, '0').replace(/[lI]/g, '1'), cur)).find((x) => x);
+  return { name: raw.replace(/[0-9.,]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60), qty: 1, amount: amt || 0 };
+}
+const rItemId = () => `i${uid().slice(0, 8)}`;
+/** Show "diff:…" and "unassigned:…" from the Rust core in words. */
+function receiptErr(err, d) {
+  const [k, v] = err.split(':');
+  if (k === 'diff') return +v > 0 ? `Receipt: ${fmt(+v, d.currency)} is missing` : `Receipt: ${fmt(-v, d.currency)} too much`;
+  if (k === 'unassigned') { const it = d.receipt.items.find((i) => i.id === v); return `“${it?.name || 'An item'}” has nobody yet`; }
+  return err;
+}
+/** Each line of the receipt in the scan result becomes the draft's receipt; the photo is kept as a photo too. */
+function useReceipt(d, parsed) {
+  const r = parsed.receipt;
+  d.receipt = { ...emptyReceipt(), ...r, items: r.items.map((i) => ({ ...i, id: rItemId(), who: [] })), unclear: parsed.unclear || [],
+    guessed: !!parsed.total_guessed, printedSub: parsed.printed_subtotal ?? null, fixed: parsed.corrected || 0, derived: !!parsed.derived };
+}
+function rBanner(d) {
+  const r = d.receipt, c = receiptCheck(receiptDoc(r)).data, cur = d.currency;
+  const nUnclear = r.unclear.length ? ` ${r.unclear.length} line${r.unclear.length === 1 ? ' was' : 's were'} not clear: check below.` : '';
+  if (!r.items.length) return `<div class="banner warn">No items yet.${nUnclear || ' Add them with “+ Add item”.'}</div>`;
+  // The reader can misread digits so that the sums still match: then the printed subtotal or a missing total gives it away.
+  const derivedNote = r.derived ? ' Service and tax were worked out from the total: check them.' : '';
+  const fixedNote = (r.derived ? derivedNote : '') + (r.fixed ? ` ${r.fixed} price${r.fixed === 1 ? ' was' : 's were'} repaired using the receipt's subtotal: check them against the photo.` : '');
+  if (r.guessed) return `<div class="banner warn">Could not read the total. Check “Total on receipt” against the photo.${nUnclear}</div>`;
+  if (c && r.printedSub != null && r.printedSub !== c.subtotal) return `<div class="banner warn">Items come to ${fmt(c.subtotal, cur)}, but the receipt says subtotal ${fmt(r.printedSub, cur)}. Check the items.${fixedNote}${nUnclear}</div>`;
+  if (!c || c.diff === 0) return fixedNote ? `<div class="banner warn">Items add up, but${fixedNote}</div>` : `<div class="banner ok">Items add up to the receipt total. Tap an item to fix it.</div>`;
+  return `<div class="banner warn">${c.diff > 0 ? `${fmt(c.diff, cur)} is missing.` : `${fmt(-c.diff, cur)} too much.`}${nUnclear || ' Check the items and the total.'}</div>`;
+}
+function vReceipt() {
+  const d = ui.draft, r = d.receipt, cur = d.currency;
+  const c = receiptCheck(receiptDoc(r)).data || { subtotal: 0, diff: 1 };
+  const ok = r.items.length && c.diff === 0;
+  const each = (i) => (i.qty > 1 && i.amount % i.qty === 0 ? `${i.qty} × ${fmt(i.amount / i.qty, cur)}` : i.qty > 1 ? `${i.qty} items` : '');
+  const items = r.items.map((i, k) => `<button class="ritem" data-act="r-edit" data-i="${k}"><span class="mid"><b>${esc(i.name)}</b>${each(i) ? `<small>${esc(each(i))}</small>` : ''}</span><b>${fmt(i.amount, cur)}</b><span class="mut" aria-hidden="true">✎</span></button>`).join('');
+  const unclear = r.unclear.length ? `<div class="unclear"><div class="lbl" style="margin:0 0 6px">Not clear (${r.unclear.length})</div>
+    ${r.unclear.map((l, k) => `<div class="uline"><code>${esc(l)}</code><button class="chip" data-act="r-edit" data-u="${k}">Add as item</button><button class="chip" data-act="r-drop" data-u="${k}" aria-label="Ignore this line">✕</button></div>`).join('')}</div>` : '';
+  const line = (label, v, cls = '') => `<div class="rtl ${cls}"><span>${esc(label)}</span><span>${fmt(v, cur)}</span></div>`;
+  const totals = `<button class="rtot" data-act="r-totals"><span class="edit">Edit</span>${line('Items', c.subtotal)}${r.service ? line('Service', r.service) : ''}${r.tax ? line(r.tax_label || 'Tax', r.tax) : ''}
+    ${r.discount ? line('Discount', -r.discount) : ''}${r.rounding ? line('Rounding', r.rounding) : ''}${line('Total on receipt', r.total, 'big')}</button>`;
+  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Check items</h1><span class="mut" style="font-size:13px">1 of 2</span></div>
+    ${rBanner(d)}
+    <div class="lbl">Items</div>${items}
+    <button class="chip" style="margin-top:10px" data-act="r-edit" data-i="-1">+ Add item</button>
+    ${unclear}${totals}
+    <div class="bottom">${ok ? '' : '<div class="hint">Next turns on when the receipt adds up.</div>'}<button class="btn" data-act="go" data-to="#/expense/receipt/assign" ${ok ? '' : 'disabled'}>Next: who had what</button></div>
+    ${ui.rs ? vReceiptSheet() : ''}</div>`;
+}
+function vReceiptSheet() {
+  const s = ui.rs, d = ui.draft;
+  const f = (k, label, ph = '', mode = 'decimal') => `<label class="rf"><span>${label}</span><input class="input" id="rs-${k}" data-in="rs" data-k="${k}" value="${esc(s[k] ?? '')}" placeholder="${ph}" inputmode="${mode}" autocomplete="off"></label>`;
+  let body, title, save;
+  if (s.k === 'item') {
+    title = s.i >= 0 ? 'Edit item' : 'Add item'; save = 'r-save-item';
+    body = `${s.raw ? `<div class="unclear" style="margin:0"><small class="mut">Read from receipt</small><code>${esc(s.raw)}</code></div>` : ''}
+      <label class="rf"><span>Item name</span><input class="input" id="rs-name" data-in="rs" data-k="name" value="${esc(s.name)}" maxlength="60" autocomplete="off"></label>
+      <div class="rgrid">${f('qty', 'Qty', '1', 'numeric')}${f('unit', 'Price each', '0')}</div>
+      ${f('line', 'Line total', '0')}
+      <div class="hint" style="text-align:left">Qty × price fills the line total. If the receipt shows a different line total, type it.</div>
+      ${s.i >= 0 ? '<button class="btn danger" data-act="r-del-item">Delete item</button>' : ''}`;
+  } else {
+    title = 'Service, tax and total'; save = 'r-save-totals';
+    body = `<div class="hint" style="text-align:left">Type an amount, or a % for service and tax (e.g. 5%).</div>
+      <div class="rgrid">${f('service', 'Service', '0 or 5%')}${f('tax', esc(s.tax_label || 'Tax'), '0 or 10%')}${f('discount', 'Discount', '0')}${f('rounding', 'Rounding', '0', 'text')}</div>
+      ${f('total', 'Total on receipt', '0')}<div class="hint" id="rs-check" style="text-align:left">${esc(totalsCheck(s, d))}</div>`;
+  }
+  return `<div class="backdrop" data-act="r-close"></div><div class="rsheet" role="dialog" aria-label="${title}">
+    <div class="top"><h1>${title}</h1><button class="act" data-act="r-close" style="color:var(--muted)">Cancel</button></div>
+    ${body}<button class="btn" data-act="${save}">Save</button></div>`;
+}
+/** Amount or "n%" of a base; rounding may be negative. */
+function pctOr(str, base, cur, neg = false) {
+  const t = String(str ?? '').trim();
+  if (!t) return 0;
+  if (t.endsWith('%')) { const p = parseFloat(t.replace(',', '.')); return isFinite(p) && p >= 0 ? Math.round((base * p) / 100) : null; }
+  const minus = neg && t.startsWith('-'), v = money(t.replace(/^-/, ''), cur);
+  return v === null ? null : minus ? -v : v;
+}
+function totalsValues(s, d) {
+  const cur = d.currency, sub = d.receipt.items.reduce((a, i) => a + i.amount, 0);
+  const service = pctOr(s.service, sub, cur), tax = pctOr(s.tax, sub + (service || 0), cur);
+  return { sub, service, tax, discount: pctOr(s.discount, sub, cur), rounding: pctOr(s.rounding, 0, cur, true), total: money(s.total, cur) };
+}
+function totalsCheck(s, d) {
+  const v = totalsValues(s, d), cur = d.currency;
+  if ([v.service, v.tax, v.discount, v.rounding, v.total].some((x) => x === null)) return 'Check the numbers.';
+  const exp = v.sub + v.service + v.tax - v.discount + v.rounding, diff = v.total - exp;
+  return diff === 0 ? `Items ${fmt(v.sub, cur)} + service + tax = ${fmt(exp, cur)}. Adds up.` : `Items and charges make ${fmt(exp, cur)}: ${fmt(Math.abs(diff), cur)} ${diff > 0 ? 'missing' : 'too much'}.`;
+}
+function vReceiptAssign() {
+  const d = ui.draft, r = d.receipt, cur = d.currency, m = draftMembers(d);
+  const list = [...m.filter((id) => id === S.me), ...m.filter((id) => id !== S.me)];
+  const short = (id) => (id === S.me ? 'You' : esc(person(id).name));
+  const rows = r.items.map((i, k) => {
+    const all = list.every((id) => i.who.includes(id));
+    return `<div class="rassign"><div class="rhead"><b>${esc(i.name)}${i.qty > 1 ? ` ×${i.qty}` : ''}</b><b>${fmt(i.amount, cur)}</b></div><div class="chips wrap" style="margin:6px 0 0">
+      ${list.map((id) => `<button class="chip pchip ${i.who.includes(id) ? 'on' : ''}" aria-pressed="${i.who.includes(id)}" data-act="r-who" data-i="${k}" data-id="${id}">${short(id)}</button>`).join('')}
+      <button class="chip pchip ${all ? 'on' : ''}" aria-pressed="${all}" data-act="r-who-all" data-i="${k}">All</button>
+      ${i.who.length > 1 ? '<span class="mut" style="font-size:12px;align-self:center">shared</span>' : ''}</div></div>`;
+  }).join('');
+  const s = receiptSplit(receiptDoc(r));
+  const missing = r.items.filter((i) => !i.who.length).length;
+  const sums = s.ok ? `<div class="rsums">${s.data.map((a) => `<span>${short(a.id)}<b>${fmt(a.amount, cur)}</b></span>`).join('')}</div>
+      <div class="hint" style="text-align:left">Service and tax are shared in proportion to what each person had.</div>`
+    : `<div class="hint err">${missing ? `${missing} item${missing === 1 ? ' has' : 's have'} nobody yet.` : esc(receiptErr(s.error, d))}</div>`;
+  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Who had what</h1><span class="mut" style="font-size:13px">2 of 2</span></div>
+    <div class="hint" style="text-align:left;margin-top:4px">Tap names on each item. Tick more than one to share it equally.</div>
+    ${rows}<div style="height:150px"></div>
+    <div class="bottom rbottom">${sums}<button class="btn" data-act="r-use" ${s.ok ? '' : 'disabled'}>Use this split</button></div></div>`;
+}
+function vScanSheet() {
+  return `<div class="backdrop" data-act="scan-close"></div><div class="rsheet" role="dialog" aria-label="Scan receipt">
+    <div class="top"><h1>Scan receipt</h1><button class="act" data-act="scan-close" style="color:var(--muted)">Cancel</button></div>
+    <label class="srow">📷 Take photo<input type="file" accept="image/*" capture="environment" data-receipt="1" hidden></label>
+    <label class="srow">🖼️ Choose from gallery<input type="file" accept="image/*" data-receipt="1" hidden></label>
+    <button class="srow" data-act="r-type">⌨️ Type the items instead</button>
+    <div class="hint" style="text-align:left">Read on this phone: the photo is not sent anywhere. The first scan downloads the reader once (about 5 MB, Wi-Fi recommended). Works offline after that.</div></div>`;
+}
+const vScanning = () => `<div class="backdrop solid"></div><div class="rsheet" role="status" aria-live="polite"><h1 style="font-size:18px">Scan receipt</h1>
+  <div class="hint" id="scan-l" style="text-align:left">${esc(ui.scan.label)}</div><div class="track"><span id="scan-p" style="width:${Math.round(ui.scan.p * 100)}%"></span></div></div>`;
+async function scanFile(file) {
+  const d = ui.draft;
+  ui.scanSheet = false; ui.scan = { p: 0, label: 'Getting the reader ready…' }; render();
+  const show = (p, label) => {
+    ui.scan = { p, label };
+    const bar = document.getElementById('scan-p'), l = document.getElementById('scan-l');
+    if (bar) { bar.style.width = `${Math.round(p * 100)}%`; l.textContent = label; } else render();
+  };
+  try {
+    const { readOnPhone } = await import('./ocr.js');
+    const parsed = await readOnPhone(file, CUR[d.currency] ?? 2, show);
+    if (ui.draft !== d) return;
+    useReceipt(d, parsed);
+    if (d.photos.length < MAX_PHOTOS) { try { d.photos.push({ id: null, at: nowIso(), data: await compressImage(file), loaded: true, isNew: true }); } catch { /* the receipt still works without the photo */ } }
+    ui.scan = null;
+    go('#/expense/receipt');
+  } catch (e) {
+    console.warn('scan failed', e);
+    ui.scan = null; render();
+    toast(navigator.onLine ? 'Could not read that photo. Try again in good light, or type the items.' : 'The first scan needs internet to get the reader. Or type the items.');
+  }
 }
 
 // --------------------------------------------------------------- photos
@@ -868,7 +1031,9 @@ function render() {
   const parts = location.hash.replace(/^#\/?/, '').split('/');
   const d = ui.draft;
   let html;
-  if (parts[0] === 'expense' && d?.type === 'expense' && group(d.groupId)) html = parts[1] === 'split' ? vSplit() : vExpense();
+  if (parts[0] === 'expense' && d?.type === 'expense' && group(d.groupId)) {
+    html = parts[1] === 'split' ? vSplit() : parts[1] === 'receipt' && d.receipt ? (parts[2] === 'assign' ? vReceiptAssign() : vReceipt()) : vExpense();
+  }
   else if (parts[0] === 'payment' && d?.type === 'payment' && group(d.groupId)) html = vPayment();
   else if (parts[0] === 'new-group' && d?.type === 'group') html = vNewGroup();
   else if (parts[0] === 'g' && group(parts[1])) {
@@ -913,7 +1078,7 @@ function navKind(oldHash, newHash) {
   return db > da ? 'fwd' : db < da ? 'back' : 'fade';
 }
 window.addEventListener('hashchange', (ev) => {
-  const swap = () => { ui.viewer = null; if (!/\/add$/.test(location.hash)) ui.amQ = ''; render(); window.scrollTo(0, 0); };
+  const swap = () => { ui.viewer = null; ui.rs = null; ui.scanSheet = false; if (!/\/add$/.test(location.hash)) ui.amQ = ''; render(); window.scrollTo(0, 0); };
   // No animation when hidden: a background page would otherwise wait to draw the new screen.
   if (!document.startViewTransition || document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
   const root = document.documentElement, mine = ++navSeq;
@@ -1075,9 +1240,71 @@ const actions = {
     for (const a of [...e.payers, ...e.shares]) if (a.id !== S.me) withIds[a.id] = true;
     ui.draft = { type: 'expense', id: e.id, groupId: e.groupId, desc: e.desc, category: e.category, amountStr: toInput(e.amount, e.currency), currency: e.currency, date: e.date, note: e.note || '',
       method: 'equal', inc: {}, vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, ...input, with: input.with || withIds,
-      repeat: e.repeat || 'none', photos: draftPhotos(e), keep: [...e.payers, ...e.shares].map((a) => a.id) };
+      repeat: e.repeat || 'none', photos: draftPhotos(e), keep: [...e.payers, ...e.shares].map((a) => a.id),
+      receipt: e.receipt ? { ...emptyReceipt(), ...structuredClone(e.receipt), unclear: [] } : null };
     go('#/expense');
     loadDraftPhotos(e.groupId);
+  },
+  'scan-open': () => { ui.scanSheet = true; render(); },
+  'scan-close': () => { ui.scanSheet = false; render(); },
+  'r-type': () => { const d = ui.draft; ui.scanSheet = false; d.receipt ||= emptyReceipt(); go('#/expense/receipt'); },
+  'r-edit': (ds) => {
+    const d = ui.draft, cur = d.currency;
+    if (ds.u !== undefined) {
+      // A line the reader could not place: guess from it, show it, let the person fix it.
+      const raw = d.receipt.unclear[+ds.u], g = parseReceiptGuess(raw, cur);
+      ui.rs = { k: 'item', i: -1, u: +ds.u, raw, name: g.name, qty: String(g.qty), unit: '', line: g.amount ? toInput(g.amount, cur) : '', lineTyped: !!g.amount };
+    } else if (+ds.i >= 0) {
+      const it = d.receipt.items[+ds.i], unit = it.qty > 0 && it.amount % it.qty === 0 ? it.amount / it.qty : null;
+      ui.rs = { k: 'item', i: +ds.i, u: -1, raw: '', name: it.name, qty: String(it.qty), unit: unit === null ? '' : toInput(unit, cur), line: toInput(it.amount, cur), lineTyped: unit === null };
+    } else ui.rs = { k: 'item', i: -1, u: -1, raw: '', name: '', qty: '1', unit: '', line: '', lineTyped: false };
+    render(); document.getElementById('rs-name')?.focus();
+  },
+  'r-close': () => { ui.rs = null; render(); },
+  'r-drop': (ds) => { ui.draft.receipt.unclear.splice(+ds.u, 1); render(); },
+  'r-save-item': () => {
+    const d = ui.draft, s = ui.rs, cur = d.currency, name = s.name.trim().slice(0, 60);
+    if (!name) return toast('Type the item name.');
+    const qty = Math.max(1, Math.min(999, parseInt(s.qty, 10) || 1));
+    const amount = s.lineTyped ? money(s.line, cur) : (money(s.unit, cur) ?? null) !== null ? qty * money(s.unit, cur) : money(s.line, cur);
+    if (amount === null) return toast('Type the price.');
+    const items = d.receipt.items;
+    if (s.i >= 0) Object.assign(items[s.i], { name, qty, amount });
+    else {
+      if (items.length >= 200) return toast('A receipt can have at most 200 items.');
+      items.push({ id: rItemId(), name, qty, amount, who: [] });
+    }
+    if (s.u >= 0) d.receipt.unclear.splice(s.u, 1);
+    if (!d.receipt.total) d.receipt.total = Math.max(0, receiptCheck(receiptDoc(d.receipt)).data?.expected_total || 0);
+    ui.rs = null; render();
+  },
+  'r-del-item': () => { const d = ui.draft; d.receipt.items.splice(ui.rs.i, 1); ui.rs = null; render(); },
+  'r-totals': () => {
+    const r = ui.draft.receipt, cur = ui.draft.currency, v = (x) => (x ? toInput(x, cur) : '');
+    ui.rs = { k: 'totals', service: v(r.service), tax: v(r.tax), tax_label: r.tax_label, discount: v(r.discount), rounding: r.rounding ? `${r.rounding < 0 ? '-' : ''}${toInput(Math.abs(r.rounding), cur)}` : '', total: v(r.total) };
+    render();
+  },
+  'r-save-totals': () => {
+    const d = ui.draft, v = totalsValues(ui.rs, d);
+    if ([v.service, v.tax, v.discount, v.rounding].some((x) => x === null)) return toast('Check the numbers.');
+    const exp = v.sub + v.service + v.tax - v.discount + v.rounding;
+    Object.assign(d.receipt, { service: v.service, tax: v.tax, discount: v.discount, rounding: v.rounding, total: v.total ?? Math.max(0, exp), guessed: false, printedSub: null, derived: false });
+    ui.rs = null; render();
+  },
+  'r-who': (ds) => {
+    const who = ui.draft.receipt.items[+ds.i].who, k = who.indexOf(ds.id);
+    if (k >= 0) who.splice(k, 1); else who.push(ds.id);
+    render();
+  },
+  'r-who-all': (ds) => {
+    const d = ui.draft, it = d.receipt.items[+ds.i], m = draftMembers(d);
+    it.who = m.every((id) => it.who.includes(id)) ? [] : [...m];
+    render();
+  },
+  'r-use': () => {
+    const d = ui.draft;
+    d.method = 'receipt'; d.amountStr = toInput(d.receipt.total, d.currency);
+    if (location.hash.endsWith('/assign')) history.go(-2); else go('#/expense');
   },
   'x-method': (d) => { const x = ui.draft; x.method = d.m; x.vals = {}; if (d.m === 'shares') draftMembers(x).forEach((id) => { x.vals[id] = '1'; }); render(); },
   'x-inc': (d) => { const x = ui.draft; x.inc[d.id] = x.inc[d.id] === false; render(); },
@@ -1128,7 +1355,7 @@ const actions = {
     const { photos, removed } = await savePhotos(d, d.id && S.expenses.find((x) => x.id === d.id));
     const date = d.date || today();
     const rec = { groupId: d.groupId, desc, category: d.category, amount: c.amount, currency: d.currency, date, note: d.note.trim(), payers: c.payers, shares: c.shares,
-      repeat: d.repeat, repeatDay: Number(date.slice(8, 10)), photos,
+      repeat: d.repeat, repeatDay: Number(date.slice(8, 10)), photos, receipt: d.method === 'receipt' && d.receipt ? receiptDoc(d.receipt) : null,
       input: { method: d.method, inc: d.inc, vals: d.vals, payerMode: d.payerMode, payerId: d.payerId, payAmts: d.payAmts, with: d.with }, updatedAt: nowIso(), deleted: false };
     if (d.id) { Object.assign(S.expenses.find((x) => x.id === d.id), rec); log(`You edited “${desc}” in “${groupTitle(g)}”.`); }
     else { S.expenses.push({ id: uid(), createdAt: nowIso(), ...rec }); log(`You added “${desc}” (${fmt(c.amount, d.currency)}) in “${groupTitle(g)}”.`); }
@@ -1408,6 +1635,20 @@ const inputs = {
   },
   'set-cur': (v) => { S.settings.currency = v; saveState(); },
   auth: (v, ds) => { ui.auth[ds.k] = v; },
+  // Receipt edit sheets: typing changes the sheet's values; the receipt changes on Save.
+  rs: (v, ds) => {
+    const s = ui.rs; if (!s) return;
+    s[ds.k] = v;
+    const cur = ui.draft.currency;
+    if (s.k === 'item') {
+      if (ds.k === 'line') s.lineTyped = true;
+      else if ((ds.k === 'qty' || ds.k === 'unit') && money(s.unit, cur) !== null) {
+        s.lineTyped = false;
+        s.line = toInput(Math.max(1, parseInt(s.qty, 10) || 1) * money(s.unit, cur), cur);
+        const el = document.getElementById('rs-line'); if (el) el.value = s.line;
+      }
+    } else { const el = document.getElementById('rs-check'); if (el) el.textContent = totalsCheck(s, ui.draft); }
+  },
 };
 document.addEventListener('input', (e) => {
   const el = e.target.closest('[data-in]');
@@ -1415,6 +1656,7 @@ document.addEventListener('input', (e) => {
   if (inputs[el.dataset.in]) inputs[el.dataset.in](el.value, el.dataset, el);
 });
 document.addEventListener('change', async (e) => {
+  if (e.target.dataset?.receipt && e.target.files[0] && ui.draft) { scanFile(e.target.files[0]); return; }
   if (e.target.id === 'x-photo-file' && e.target.files[0]) {
     const d = ui.draft;
     try {
