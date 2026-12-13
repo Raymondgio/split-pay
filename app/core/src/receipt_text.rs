@@ -115,11 +115,15 @@ fn money(tok: &str, decimals: u32) -> Option<i64> {
     // A bare small number ("2", "10") is a quantity or a count, not money,
     // unless it has a separator ("2.000") or at least 3 digits ("500").
     let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
-    if !t.contains(['.', ',']) && digits < 3 {
+    if t.ends_with(['.', ',']) {
+        return None; // "9,": a cut-off number
+    }
+    let signed = tok.starts_with(['-', '(']);
+    if !signed && !t.contains(['.', ',']) && digits < 3 {
         return None;
     }
     // A long bare number is a phone number or an id, not a price: "081399408899".
-    if !t.contains(['.', ',']) && (digits >= 8 || (digits >= 6 && t.starts_with('0'))) {
+    if !t.contains(['.', ',']) && (digits >= 7 || (digits >= 6 && t.starts_with('0'))) {
         return None;
     }
     parse_amount(&t, decimals).ok()
@@ -144,8 +148,37 @@ struct Line {
     negative: bool,
 }
 
+/// "2x17,500" -> "2x", "17,500"; "0.232x79,900" (a weighed item) -> just "79,900"; ":" and barcodes dropped.
+fn tokens(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in raw.split_whitespace() {
+        let lower = t.to_lowercase();
+        if let Some(p) = lower.find('x') {
+            let (q, rest) = (&t[..p], &t[p + 1..]);
+            let qty_ok = !q.is_empty() && q.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',');
+            if qty_ok && rest.chars().next().is_some_and(|c| c.is_ascii_digit()) && rest.chars().any(|c| c == '.' || c == ',') {
+                if q.contains(['.', ',']) {
+                    // Weighed: "0.232x79,900 : 18,537". The amount at the end is the price of the line.
+                    out.push(rest.to_string());
+                } else {
+                    out.push(format!("{q}x"));
+                    out.push(rest.to_string());
+                }
+                continue;
+            }
+        }
+        out.push(t.to_string());
+    }
+    // A barcode or item code at the start of the line ("965614 2x 17,500 : 35,000") is not a name.
+    while out.len() > 1 && out[0].len() >= 6 && out[0].chars().all(|c| c.is_ascii_digit()) {
+        out.remove(0);
+    }
+    out
+}
+
 fn read_line(raw: &str, decimals: u32) -> Line {
-    let toks: Vec<&str> = raw.split_whitespace().collect();
+    let owned = tokens(raw);
+    let toks: Vec<&str> = owned.iter().map(String::as_str).collect();
     let mut end = toks.len();
     // Specks of dirt after the price ("23,000 H", "29,000 &") are not part of the line.
     while end >= 3 && toks[end - 1].chars().count() <= 2 && !toks[end - 1].chars().any(|c| c.is_ascii_digit()) && money(toks[end - 2], decimals).is_some() && !toks[end - 1].eq_ignore_ascii_case("rp") && toks[end - 1] != "x" && toks[end - 1] != "@" {
@@ -320,6 +353,10 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
                     (None, Some(q)) => (q, v),
                     (None, None) => (1, v),
                 };
+                if decimals == 0 && amt < 100 {
+                    unclear.push(raw.chars().take(80).collect()); // no price in rupiah is that small: misread
+                    continue;
+                }
                 if items.len() >= MAX_ITEMS {
                     return Err(format!("A receipt can have at most {MAX_ITEMS} items."));
                 }
@@ -665,5 +702,21 @@ mod tests {
         // No usual rate fits: left alone.
         let r = parse_text("1 Alpha 100,000\nSubtotal 100,000\nPB1 1\nTotal 123,457\n", 0).unwrap();
         assert_eq!((r.derived, r.receipt.tax), (false, 0));
+    }
+
+    #[test]
+    fn supermarket_two_line_items_with_barcodes_and_weights() {
+        let text = "SALES RECEIPT#: 9919.SI.26.012.054633\nMbr#: 800024000001\n\
+GOLD SWAN JELLY HIJAU DAUN 500GR/PCS\n905611                 2x17,500     :     35,000\n\
+CEDEA PREMIUM BAKSO KG/KG\n1740            0.232x79,900     :     18,537\n\
+TELUR BEBEK ASIN MENTAH PCS/PCS\n01123830101       8 x 4,500   :   36,000\n\
+SH GLUTINOUS RICE BALL SESAME 200GR/PCS\n8888003320026     1x34,900   :   34,900\n\
+TELUR AYAM NEGRI OMEGA3 KG/KG\n9541         0.930x29,900   :   27,807\n\
+SUBTOTAL SALES ................ :   152,244\nRounding :   -44\n=========\nTOTAL SALES .... Rp.   152,200\n#Ln: 5  #Qty: 11.2\nMANDIRI QR Rp.   152,200\nCHANGE ..... Rp. : 0\n";
+        let p = parse_text(text, 0).unwrap();
+        assert_eq!(names(&p), [("GOLD SWAN JELLY HIJAU DAUN 500GR/PCS", 2, 35_000), ("CEDEA PREMIUM BAKSO KG/KG", 1, 18_537),
+            ("TELUR BEBEK ASIN MENTAH PCS/PCS", 8, 36_000), ("SH GLUTINOUS RICE BALL SESAME 200GR/PCS", 1, 34_900), ("TELUR AYAM NEGRI OMEGA3 KG/KG", 1, 27_807)]);
+        assert_eq!((p.printed_subtotal, p.receipt.rounding, p.receipt.total), (Some(152_244), -44, 152_200));
+        assert_eq!(check(&p.receipt).unwrap().diff, 0);
     }
 }
