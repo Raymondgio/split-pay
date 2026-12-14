@@ -72,7 +72,7 @@ export function findPaper(img) {
       }
     }
     const score = area * (edge ? 0.2 : 1); // paper sits inside the picture; a white floor runs off its edge
-    if (!best || score > best.score) best = { score, area, x0, y0, x1, y1 };
+    if (!best || score > best.score) best = { score, area, x0, y0, x1, y1, seed: s0 };
   }
   if (!best || best.area < 12) return null;
   const bw = (best.x1 - best.x0 + 1) * 8, bh = (best.y1 - best.y0 + 1) * 8;

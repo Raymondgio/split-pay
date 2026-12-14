@@ -75,4 +75,15 @@ test('real receipt photo: phone, postcode and dirt ignored, digits repaired with
   // Five of seven prices are right; the Onion Rings 19,000 stays 13,000 (a 3 that could be a 9 in two items): the app flags it.
   assert.deepEqual(d.receipt.items.map((i) => i.amount), [13000, 59000, 33000, 32000, 39000, 33000, 29000]);
 });
+test('Korean BBQ bill: dot separators, 3-line name, Rp 0 item, 7 items', () => {
+  const text = ['MR. PARK LIVING PLAZA', 'Pax : 6', 'Banchan ID', '1x    @0                0', 'Promo Combo Samgyeopsal +', 'Dwaeji Galbi + Sundubu', 'Jjigae + Gyeran Jjim',
+    '1x    @450.000       450.000', 'Rice', '4x    @15.000         60.000', 'Jap chae', '1x    @165.000       165.000', '7 items', 'Subtotal :    675.000',
+    'Service Charge :', 'PB1 10% :', 'Grand Total :    794.475'].join('\n');
+  const d = core.parseReceiptText(text, 0).data;
+  assert.deepEqual(d.receipt.items.map((i) => [i.qty, i.amount]), [[1, 0], [1, 450000], [4, 60000], [1, 165000]]);
+  assert.equal(d.receipt.items[1].name, 'Promo Combo Samgyeopsal + Dwaeji Galbi + Sundubu Jjigae + Gyeran Jjim');
+  assert.equal(d.total_qty, 7);
+  assert.deepEqual([d.receipt.service, d.receipt.tax, d.receipt.total, d.derived], [47250, 72225, 794475, true]); // 7% service, 10% PB1 on subtotal + service
+  assert.equal(core.receiptCheck(d.receipt).data.diff, 0);
+});
 console.log(`${n} tests passed`);

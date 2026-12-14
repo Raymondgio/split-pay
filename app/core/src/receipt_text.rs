@@ -29,6 +29,9 @@ pub struct Parsed {
     pub corrected: usize,
     /// Service and tax were not readable and were worked out from the total and a usual rate (5% / 10%).
     pub derived: bool,
+    /// "7 items" printed on the receipt: the number of things ordered, to compare with the quantities found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_qty: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -119,6 +122,9 @@ fn money(tok: &str, decimals: u32) -> Option<i64> {
         return None; // "9,": a cut-off number
     }
     let signed = tok.starts_with(['-', '(']);
+    if t == "0" {
+        return Some(0); // an item at Rp 0 ("1x @0   0"): checked in the item code
+    }
     if !signed && !t.contains(['.', ',']) && digits < 3 {
         return None;
     }
@@ -152,6 +158,7 @@ struct Line {
 fn tokens(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for t in raw.split_whitespace() {
+        let t = if t.len() > 1 { t.trim_start_matches('@') } else { t };
         let lower = t.to_lowercase();
         if let Some(p) = lower.find('x') {
             let (q, rest) = (&t[..p], &t[p + 1..]);
@@ -261,6 +268,7 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
     let mut tax_label = String::new();
     let mut total: Option<i64> = None;
     let mut printed_subtotal = None;
+    let mut total_qty: Option<i64> = None;
     let mut in_items = true; // until the first subtotal/total/charge line
     let mut after_total = false;
     let mut pending_name: Option<String> = None;
@@ -278,12 +286,21 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
         if kind == Some(Kind::Discount) && !line.negative && kind_of(words(&line.label).first().map(String::as_str).unwrap_or("")) != Some(Kind::Discount) {
             kind = None;
         }
+        // "Promo Combo A +" with no amount is the start of an item name, not a discount line.
+        if kind == Some(Kind::Discount) && amount.is_none() {
+            kind = None;
+        }
 
         if let Some(k) = kind {
             pending_name = None;
             match (k, amount) {
                 (Kind::Payment, _) => after_total = total.is_some() || after_total,
-                (Kind::Skip, _) => {}
+                (Kind::Skip, _) => {
+                    let w = words(&line.label);
+                    if w.iter().any(|x| x == "ITEMS" || x == "ITEM") && !w.iter().any(|x| x == "QTY") {
+                        total_qty = raw.split_whitespace().find_map(small_int).or(total_qty);
+                    }
+                }
                 (_, None) => {}
                 (Kind::Subtotal, Some(v)) => {
                     printed_subtotal = Some(v);
@@ -321,17 +338,22 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
                 // A name alone: its price may come on the next line.
                 if is_modifier {
                     if let Some(last) = items.last_mut() {
-                        last.name = format!("{} {}", last.name, line.label).chars().take(60).collect();
+                        last.name = format!("{} {}", last.name, line.label).chars().take(100).collect();
                     }
                 } else if !line.label.is_empty() {
-                    pending_name = Some(line.label.clone());
+                    // A combo name can run over several lines: "Promo Combo A +" / "B + C" / "D".
+                    let joined = match &pending_name {
+                        Some(prev) if prev.contains('+') && prev.split_whitespace().count() < 20 => format!("{prev} {}", line.label),
+                        _ => line.label.clone(),
+                    };
+                    pending_name = Some(joined);
                 }
             }
             Some(v) => {
                 if is_modifier {
                     if let Some(last) = items.last_mut() {
                         last.amount = last.amount.saturating_add(v);
-                        last.name = format!("{} {}", last.name, line.label).chars().take(60).collect();
+                        last.name = format!("{} {}", last.name, line.label).chars().take(100).collect();
                         continue;
                     }
                 }
@@ -353,7 +375,7 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
                     (None, Some(q)) => (q, v),
                     (None, None) => (1, v),
                 };
-                if decimals == 0 && amt < 100 {
+                if decimals == 0 && amt < 100 && !(amt == 0 && (line.times.is_some() || line.qty.is_some())) {
                     unclear.push(raw.chars().take(80).collect()); // no price in rupiah is that small: misread
                     continue;
                 }
@@ -362,7 +384,7 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
                 }
                 items.push(ReceiptItem {
                     id: format!("i{}", items.len() + 1),
-                    name: name.chars().take(60).collect(),
+                    name: name.chars().take(100).collect(),
                     qty,
                     amount: amt,
                     who: vec![],
@@ -394,11 +416,12 @@ pub fn parse_text(text: &str, decimals: u32) -> Result<Parsed, String> {
         total_guessed,
         corrected,
         derived,
+        total_qty,
     })
 }
 
 /// When the service and tax lines were not read right, the total still tells what they must add up to.
-/// Accept only one pair of usual rates (service 0/5/10%, tax 0/10/11% on subtotal plus service) that matches
+/// Accept only one pair of usual rates (service 0/5/7/10%, tax 0/10/11% on subtotal plus service) that matches
 /// exactly, and only when the read values do not already add up.
 fn derive_charges(sub: i64, total: i64, discount: i64, rounding: i64, service: i64, tax: i64) -> Option<(i64, i64)> {
     let rest = total.checked_sub(sub)?.checked_add(discount)?.checked_sub(rounding)?;
@@ -407,7 +430,7 @@ fn derive_charges(sub: i64, total: i64, discount: i64, rounding: i64, service: i
     }
     let pct = |v: i64, r: i64| (v.saturating_mul(r) + 50) / 100;
     let mut found: Vec<(i64, i64)> = Vec::new();
-    for sr in [0, 5, 10] {
+    for sr in [0, 5, 7, 10] {
         let sv = pct(sub, sr);
         for tr in [0, 10, 11] {
             if sr == 0 && tr == 0 {
@@ -717,6 +740,38 @@ SUBTOTAL SALES ................ :   152,244\nRounding :   -44\n=========\nTOTAL 
         assert_eq!(names(&p), [("GOLD SWAN JELLY HIJAU DAUN 500GR/PCS", 2, 35_000), ("CEDEA PREMIUM BAKSO KG/KG", 1, 18_537),
             ("TELUR BEBEK ASIN MENTAH PCS/PCS", 8, 36_000), ("SH GLUTINOUS RICE BALL SESAME 200GR/PCS", 1, 34_900), ("TELUR AYAM NEGRI OMEGA3 KG/KG", 1, 27_807)]);
         assert_eq!((p.printed_subtotal, p.receipt.rounding, p.receipt.total), (Some(152_244), -44, 152_200));
+        assert_eq!(check(&p.receipt).unwrap().diff, 0);
+    }
+
+    const PARK: &str = "MR. PARK LIVING PLAZA\n--------------------\nDate        : 12-12-2026 21:00\nTime In     : 12-12-2026 19:08\nServer      : OKTA\nTable       : VIP 7\nPurpose     : DINE IN\nPax         : 6\nCashier     : SRI\n--------------------\n\
+Banchan ID\n1x    @0                              0\n\
+Promo Combo Samgyeopsal +\nDwaeji Galbi + Sundubu\nJjigae + Gyeran Jjim\n1x    @450.000                  450.000\n\
+Rice\n4x    @15.000                    60.000\n\
+Jap chae\n1x    @165.000                  165.000\n--------------------\n7 items\n\
+        Subtotal :        675.000\n  Service Charge :         47.250\n         PB1 10% :         72.225\n--------------------\n     Grand Total :        794.475\n\n--- NOT PAID ---\n";
+
+    #[test]
+    fn korean_bbq_bill_dots_multiline_name_and_zero_item() {
+        let p = parse_text(PARK, 0).unwrap();
+        assert_eq!(names(&p), [
+            ("Banchan ID", 1, 0),
+            ("Promo Combo Samgyeopsal + Dwaeji Galbi + Sundubu Jjigae + Gyeran Jjim", 1, 450_000),
+            ("Rice", 4, 60_000),
+            ("Jap chae", 1, 165_000),
+        ]);
+        assert_eq!((p.printed_subtotal, p.receipt.service, p.receipt.tax, p.receipt.total), (Some(675_000), 47_250, 72_225, 794_475));
+        assert_eq!(p.total_qty, Some(7));
+        assert_eq!(p.receipt.items.iter().map(|i| i.qty).sum::<i64>(), 7);
+        assert!(p.unclear.is_empty() && !p.derived && p.corrected == 0);
+        assert_eq!(check(&p.receipt).unwrap().diff, 0);
+    }
+
+    #[test]
+    fn service_rate_7_percent_and_tax_on_subtotal_plus_service() {
+        // Service and PB1 not readable: 675,000 + 7% = 47,250; 10% of 722,250 = 72,225; total 794,475.
+        let text = PARK.replace("Service Charge :         47.250", "Service Charge :").replace("PB1 10% :         72.225", "PB1 10% :");
+        let p = parse_text(&text, 0).unwrap();
+        assert_eq!((p.receipt.service, p.receipt.tax, p.derived), (47_250, 72_225, true));
         assert_eq!(check(&p.receipt).unwrap().diff, 0);
     }
 }

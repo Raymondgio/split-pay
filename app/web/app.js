@@ -711,7 +711,7 @@ function receiptErr(err, d) {
 function useReceipt(d, parsed) {
   const r = parsed.receipt;
   d.receipt = { ...emptyReceipt(), ...r, items: r.items.map((i) => ({ ...i, id: rItemId(), who: [] })), unclear: parsed.unclear || [],
-    guessed: !!parsed.total_guessed, printedSub: parsed.printed_subtotal ?? null, fixed: parsed.corrected || 0, derived: !!parsed.derived };
+    guessed: !!parsed.total_guessed, printedSub: parsed.printed_subtotal ?? null, fixed: parsed.corrected || 0, derived: !!parsed.derived, totalQty: parsed.total_qty ?? null };
 }
 function rBanner(d) {
   const r = d.receipt, c = receiptCheck(receiptDoc(r)).data, cur = d.currency;
@@ -719,7 +719,9 @@ function rBanner(d) {
   if (!r.items.length) return `<div class="banner warn">No items yet.${nUnclear || ' Add them with “+ Add item”.'}</div>`;
   // The reader can misread digits so that the sums still match: then the printed subtotal or a missing total gives it away.
   const derivedNote = r.derived ? ' Service and tax were worked out from the total: check them.' : '';
-  const fixedNote = (r.derived ? derivedNote : '') + (r.fixed ? ` ${r.fixed} price${r.fixed === 1 ? ' was' : 's were'} repaired using the receipt's subtotal: check them against the photo.` : '');
+  const qtySum = r.items.reduce((a, i) => a + (i.qty || 1), 0);
+  const qtyNote = r.totalQty != null && r.totalQty !== qtySum ? ` The receipt says ${r.totalQty} items, we found ${qtySum}.` : '';
+  const fixedNote = qtyNote + (r.derived ? derivedNote : '') + (r.fixed ? ` ${r.fixed} price${r.fixed === 1 ? ' was' : 's were'} repaired using the receipt's subtotal: check them against the photo.` : '');
   if (r.guessed) return `<div class="banner warn">Could not read the total. Check “Total on receipt” against the photo.${nUnclear}</div>`;
   if (c && r.printedSub != null && r.printedSub !== c.subtotal) return `<div class="banner warn">Items come to ${fmt(c.subtotal, cur)}, but the receipt says subtotal ${fmt(r.printedSub, cur)}. Check the items.${fixedNote}${nUnclear}</div>`;
   if (!c || c.diff === 0) return fixedNote ? `<div class="banner warn">Items add up, but${fixedNote}</div>` : `<div class="banner ok">Items add up to the receipt total. Tap an item to fix it.</div>`;
