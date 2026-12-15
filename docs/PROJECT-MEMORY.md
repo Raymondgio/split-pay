@@ -8,7 +8,7 @@ Newest state first. Update this file when a decision is made; keep it short. Cur
 - `C:\Claude\ai-export-2026-11-21\project-export\split-pay` is an old 21 Nov snapshot of some docs: outdated, don't use.
 - `_private\reference-screens\` (14 screenshots) exists on the PC only, never in git.
 
-## Current state (9 Dec 2026)
+## Current state (15 Dec 2026)
 - Live version **2.4.0**, offline cache `split-pay-v12`.
 - Open for Ray: publish the updated `firestore.rules` in the Firebase console (Firestore → Rules → paste whole file → Publish).
 
