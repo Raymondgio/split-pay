@@ -6,6 +6,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod receipt;
+pub mod receipt_text;
+
 // ---------------------------------------------------------------- splits
 
 #[derive(Deserialize)]
@@ -339,8 +342,18 @@ pub fn balances_converted(req: &ConvBalReq) -> Result<Vec<CurBal>, String> {
 
 // ------------------------------------------------------------- JSON API
 
+#[derive(Deserialize)]
+pub struct ParseReq {
+    pub text: String,
+    #[serde(default)]
+    pub decimals: u32,
+}
+
 /// op 1 = split, op 2 = balances, op 3 = convert one amount,
-/// op 4 = balances converted into one currency. Input and output are JSON text.
+/// op 4 = balances converted into one currency, op 5 = check a receipt,
+/// op 6 = split a receipt by item, op 7 = read an amount from text,
+/// op 8 = read a whole receipt from OCR text.
+/// Input and output are JSON text.
 pub fn call_json(op: u32, input: &str) -> String {
     fn wrap<T: Serialize>(r: Result<T, String>) -> String {
         match r {
@@ -353,6 +366,12 @@ pub fn call_json(op: u32, input: &str) -> String {
         2 => wrap(serde_json::from_str::<BalReq>(input).map_err(|e| e.to_string()).and_then(|r| balances(&r))),
         3 => wrap(serde_json::from_str::<ConvertReq>(input).map_err(|e| e.to_string()).and_then(|r| convert(r.amount, &r.from, &r.to, &r.fx))),
         4 => wrap(serde_json::from_str::<ConvBalReq>(input).map_err(|e| e.to_string()).and_then(|r| balances_converted(&r))),
+        5 => wrap(serde_json::from_str::<receipt::Receipt>(input).map_err(|e| e.to_string()).and_then(|r| receipt::check(&r))),
+        6 => wrap(serde_json::from_str::<receipt::Receipt>(input).map_err(|e| e.to_string()).and_then(|r| receipt::split(&r))),
+        7 => wrap(serde_json::from_str::<ParseReq>(input).map_err(|e| e.to_string()).and_then(|r| receipt::parse_amount(&r.text, r.decimals))),
+        8 => wrap(serde_json::from_str::<ParseReq>(input).map_err(|e| e.to_string()).and_then(|r| {
+            if r.decimals > 4 { Err("Unknown currency.".to_string()) } else { receipt_text::parse_text(&r.text, r.decimals) }
+        })),
         _ => wrap::<()>(Err("Unknown operation".into())),
     }
 }
@@ -626,5 +645,9 @@ mod tests {
         let out = call_json(1, r#"{"amount":100,"method":"equal","parts":[{"id":"a"},{"id":"b"},{"id":"c"}]}"#);
         assert_eq!(out, r#"{"data":[{"amount":34,"id":"a"},{"amount":33,"id":"b"},{"amount":33,"id":"c"}],"ok":true}"#);
         assert!(call_json(9, "{}").contains("\"ok\":false"));
+        let r = r#"{"items":[{"id":"i1","amount":30000,"who":["a","b"]}],"service":1500,"tax":3150,"total":34650}"#;
+        assert_eq!(call_json(5, r), r#"{"data":{"diff":0,"expected_total":34650,"subtotal":30000,"unassigned":[]},"ok":true}"#);
+        assert_eq!(call_json(6, r), r#"{"data":[{"amount":17325,"id":"a"},{"amount":17325,"id":"b"}],"ok":true}"#);
+        assert_eq!(call_json(7, r#"{"text":"Rp 45.000","decimals":0}"#), r#"{"data":45000,"ok":true}"#);
     }
 }

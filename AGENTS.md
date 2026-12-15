@@ -32,6 +32,7 @@ Data (2.0+): `groups2/{gid}` with sub-collections `items` and `photos`; every pe
 ## Build, test, run
 
 - Unit tests (JS model): `node app/dev/model.test.mjs`
+- Built core test (runs `app/web/core.wasm` through `core.js`): `node app/dev/core.test.mjs` (rebuild the wasm first after Rust changes)
 - Rust tests: `cargo test --manifest-path app/core/Cargo.toml`
 - After changing Rust: `app/build.ps1` (tests, then builds `wasm32-unknown-unknown` and copies to `app/web/core.wasm`)
 - Run locally: serve `app/` over HTTP, e.g. `python -m http.server 8767 --directory app`, then open `http://localhost:8767/web/?fake` to use the pretend Firebase. Two tabs = two phones. `fakeVerify('a@b.co')` marks an email as verified.

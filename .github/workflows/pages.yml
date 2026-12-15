@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Rust money tests
         run: cargo test --locked --manifest-path app/core/Cargo.toml
+      - name: JS tests (model + built core.wasm)
+        run: node app/dev/model.test.mjs && node app/dev/core.test.mjs
 
   deploy:
     needs: test
