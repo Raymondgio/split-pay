@@ -1,11 +1,10 @@
-# Split Pay: handoff (state on 11 Dec 2026)
+# Split Pay: handoff (state on 15 Dec 2026)
 
 Short summary for a new chat. Read this instead of the old conversation. Agent rules: [../AGENTS.md](../AGENTS.md). Saved decisions: [PROJECT-MEMORY.md](PROJECT-MEMORY.md).
 
 ## Where things are
 - Code: `C:\Claude\split-pay` (GitHub `Raymondgio/split-pay`, branch `main`). Live: https://raymondgio.github.io/split-pay/
-- Live version: **2.3.0** (offline cache `split-pay-v11`). Push = GitHub Actions `test` + `deploy`.
-- Ready, not on main: **2.4.0** receipt scan (PR #3, branch `claude/project-thread-fyia9a`, cache `split-pay-v12`). Waits for Raymond's go. Design: `docs/09-receipt-scan.md`.
+- Live version: **2.4.0** (offline cache `split-pay-v12`, receipt reader cache `split-pay-ocr-tess7.0.0`), merged 15 Dec (PR #3). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
 - Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Email/Password auth.
 - Main files: `app/web/app.js` (screens, actions), `sync.js` (Firestore), `model.js` (pure logic, tested), `media.js` (photos), `styles.css`, `sw.js`, `firestore.rules`.
 - Release notes: `docs/releases/"dd-Mmm vX.Y.Z.md"`, one per push. 2.0 design: `docs/08-central-db.md`.
@@ -19,7 +18,7 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 
 ## Open items
 - **Raymond must publish `firestore.rules`** (2.2: members may delete photos). Console → Firestore → Rules → paste whole file → Publish.
-- Receipt scan: test 15 real receipts on a phone before merging PR #3. Reader is swappable (Gemini/Claude via a Rust Worker later, only after Raymond says go).
+- Receipt scan accuracy: clean restaurant bills are near perfect; crumpled, small or blue-ink receipts need manual edits (3 real receipts tested 12-14 Dec). Next idea: Gemini as main reader through a Rust Worker (needs Google AI Pro + API key, only after Raymond says go); Tesseract stays as offline fallback. The reader is swappable.
 - Real-phone tests not done yet: verify email (spam?), mail app invite, Android contact picker, camera/gallery, WebP on iPhone, swipe, Share.
 - Known gaps: no "reset group link" (needs rules change); any member can delete a group; reloading on a group page goes to Groups; 12-month cleanup runs only when a member opens the group; photos open from the edit form, not the list.
 

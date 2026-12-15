@@ -1,6 +1,6 @@
 # Split Pay: scan a receipt and split it by item (proposal)
 
-Written 10 Dec 2026, updated 11 Dec. Status: **built as 2.4.0 in PR 3 (not on main yet)**: Rust parts, screens and Tesseract.js on the phone. Mockup: https://claude.ai/artifact/DNDWGLmHoaLErURjBFbnVc
+Written 10 Dec 2026, updated 11 Dec. Status: **live as 2.4.0 (PR 3 merged 15 Dec 2026)**: Rust parts, screens and Tesseract.js on the phone. Mockup: https://claude.ai/artifact/DNDWGLmHoaLErURjBFbnVc
 
 ## Decision (11 Dec 2026, Ray)
 

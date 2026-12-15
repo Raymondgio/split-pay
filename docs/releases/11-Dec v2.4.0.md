@@ -1,6 +1,6 @@
 # 11-Dec v2.4.0
 
-**Not on main yet** (PR #3, waiting for Raymond's go) · Scan a receipt and split it by item (mockup approved by Raymond on 11 Dec)
+Pushed to main on 15 Dec 2026 (PR #3, Raymond said go) · Scan a receipt and split it by item (mockup approved by Raymond on 11 Dec)
 
 ## What changed in the app
 
