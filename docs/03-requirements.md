@@ -56,4 +56,5 @@ Questions may be added or dropped depending on earlier answers (for example, que
 
 **D. Left out**
 1. In-app payments, payment card, bank import.
-2. Scanning a receipt and assigning items one by one.
+
+Update 15 Dec 2026: scanning a receipt and assigning items was first left out, then built in 2.4.0 ([09-receipt-scan.md](09-receipt-scan.md)).

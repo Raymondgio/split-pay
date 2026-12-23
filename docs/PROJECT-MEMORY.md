@@ -19,6 +19,7 @@ Newest state first. Update this file when a decision is made; keep it short. Cur
 - 9 Dec 2026, 2.3.0: "Adjust split" (`vSplit` in `app/web/app.js`) gets a tri-state Select all / Deselect all row; pending invite slots are not ticked by default on new expenses; own row reads "You (name)" and is first; Done is disabled when nobody is ticked; unticked rows show "–". Mockup approved by Ray before coding; merged as PR #1.
 - 8 Dec 2026, 2.2.0: up to 3 photos per expense or payment, 900 px WebP, deleted online when removed, with the item, or after 12 months.
 - 8 Dec 2026, 2.1.0: group = name + type only; join by one group link; email verification for new accounts.
+- 7 Dec 2026: stay on **Firebase**, not Supabase (free projects pause after a week idle, no offline write queue, a second rebuild). Revisit only if Ray wants SQL reports or will pay.
 - 7 Dec 2026, 2.0.0: Firestore is the only source of truth; accounts for everyone; invite links only (no search); fresh start (1.x data kept as an online backup); non-group expenses removed. Design: [08-central-db.md](08-central-db.md).
 - 17 Nov 2026: renamed from "Split Pro" to **Split Pay**; hosting on GitHub Pages.
 - 16 Nov 2026: design Style A (Ink & Lime), icon 1. 15 Nov 2026: requirements signed off ([03-requirements.md](03-requirements.md)).

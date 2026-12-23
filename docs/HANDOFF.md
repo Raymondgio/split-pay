@@ -27,7 +27,7 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 - Free-plan numbers: Firestore 1 GiB stored, 50k reads, 20k writes, 20k deletes a day. "800 MB for photos" is Claude's suggestion, not a Firebase limit.
 
 ## Testing on this PC
-- Preview `split-pay-dev` (port 8767) → `http://localhost:8767/web/?fake` = pretend Firebase in localStorage; two tabs = two phones.
+- `python -m http.server 8767 --bind 127.0.0.1 --directory C:\Claude\split-pay\app` → `http://localhost:8767/web/?fake` = pretend Firebase in localStorage; two tabs = two phones.
 - In test tabs: `document.startViewTransition = undefined; window.confirm = () => true;`. `fakeVerify('a@b.co')` marks an email verified.
-- Unit tests: `node app/dev/model.test.mjs` (13 tests), `node app/dev/core.test.mjs` (7, built wasm), `cargo test` in `app/core` (38). `gh` is not installed; check CI via the public GitHub API.
+- Unit tests: `node app/dev/model.test.mjs` (13 tests), `node app/dev/core.test.mjs` (9, built wasm), `cargo test` in `app/core` (44). `gh` is not installed; check CI via the public GitHub API.
 - PowerShell: use full paths with `[IO.File]` (a relative path once emptied `sw.js`); write commit messages to a file and use `git commit -F`.

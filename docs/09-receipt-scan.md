@@ -1,4 +1,4 @@
-# Split Pay: scan a receipt and split it by item (proposal)
+# Split Pay: scan a receipt and split it by item
 
 Written 10 Dec 2026, updated 11 Dec. Status: **live as 2.4.0 (PR 3 merged 15 Dec 2026)**: Rust parts, screens and Tesseract.js on the phone. Mockup: https://claude.ai/artifact/DNDWGLmHoaLErURjBFbnVc
 

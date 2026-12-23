@@ -1,5 +1,7 @@
 # Phase 7 — Sync with friends (plan)
 
+> **History.** This describes 1.x. Replaced by [08-central-db.md](08-central-db.md) in 2.0.
+
 Started 17 Nov 2026. Goal: friends add expenses to the same group from their own phones.
 
 ## Picture
