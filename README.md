@@ -6,11 +6,12 @@ This project is **separate from VION**. Nothing here reads from or writes to `C:
 
 ## Status
 
-Current: **version 2.4.0** (live since 15 Dec 2026). Details and open items: [docs/HANDOFF.md](docs/HANDOFF.md).
+Current: **version 2.4.1** (live since 23 Dec 2026). Details and open items: [docs/HANDOFF.md](docs/HANDOFF.md).
 
 - Firebase (Firestore) is the only source of truth: every person is an account and every phone sees the same data. Design: [docs/08-central-db.md](docs/08-central-db.md).
 - Groups with one invite link, email verification, five split methods, several payers, six currencies, balances, simplify debts, settle up, Friends and Activity.
 - Up to 3 photos on expenses and payments.
+- Tap an expense to see who paid and who is in the split, by name.
 - Scan a receipt on the phone and split it by item. Design: [docs/09-receipt-scan.md](docs/09-receipt-scan.md).
 
 Not built: notifications and comments. Not yet verified on real phones: see [docs/HANDOFF.md](docs/HANDOFF.md).

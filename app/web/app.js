@@ -5,7 +5,7 @@ import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signO
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS } from './model.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.4.1';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -18,6 +18,7 @@ const LOCK_AFTER_MS = 60_000;
 const I = {
   back: '<svg class="i" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>',
   close: '<svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  pencil: '<svg class="i" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
   gear: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>',
   plus: '<svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
   search: '<svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>',
@@ -318,7 +319,7 @@ function rowHtml(it, withGroup = false) {
       : diff < 0 ? `<div class="end neg">you borrowed<b>${fmt(diff, e.currency)}</b></div>` : `<div class="end mut">no balance</div>`;
   const who = e.payers.length === 1 ? `${nm(e.payers[0].id)} paid` : `${e.payers.length} people paid`;
   const marks = `${e.repeat !== 'none' ? ' · ↻' : ''}${photoMark(e)}`;
-  return `<button class="row" data-act="edit-expense" data-id="${e.id}">${date}<div class="tile">${e.category || '🧾'}</div>
+  return `<button class="row" data-act="view-expense" data-id="${e.id}">${date}<div class="tile">${e.category || '🧾'}</div>
     <div class="mid"><b>${esc(e.desc)}</b><small>${esc(who)} ${fmt(e.amount, e.currency)}${gname}${marks}</small></div>${end}</button>`;
 }
 const itemsOf = (filter) => [
@@ -645,6 +646,43 @@ function vExpense() {
     <div class="bottom"><button class="btn" data-act="save-expense">Save expense</button></div>
     ${ui.scan ? vScanning() : ui.scanSheet ? vScanSheet() : ''}</div>`;
 }
+/** The editable draft for an existing expense (shared by Edit and the receipt screens). */
+function expenseDraft(e) {
+  const input = structuredClone(e.input || {});
+  const withIds = {};
+  for (const a of [...e.payers, ...e.shares]) if (a.id !== S.me) withIds[a.id] = true;
+  return { type: 'expense', id: e.id, groupId: e.groupId, desc: e.desc, category: e.category, amountStr: toInput(e.amount, e.currency), currency: e.currency, date: e.date, note: e.note || '',
+    method: 'equal', inc: {}, vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, ...input, with: input.with || withIds,
+    repeat: e.repeat || 'none', photos: draftPhotos(e), keep: [...e.payers, ...e.shares].map((a) => a.id),
+    receipt: e.receipt ? { ...emptyReceipt(), ...structuredClone(e.receipt), unclear: [] } : null };
+}
+/** Read-only expense details: who paid, and who shares it (name + amount for every person). */
+function vExpenseView() {
+  const d = ui.draft, e = S.expenses.find((x) => x.id === d.id);
+  if (!e) return vExpense();
+  const cur = e.currency;
+  const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
+  const youFirst = (arr) => [...arr.filter((a) => a.id === S.me), ...arr.filter((a) => a.id !== S.me)];
+  const prow = (a) => `<div class="person">${av(a.id)}<div class="n">${who(a.id)}${tag(a.id)}</div><div class="amt">${fmt(a.amount, cur)}</div></div>`;
+  const method = METHODS.find((m) => m[0] === e.input?.method)?.[1] || (e.receipt ? 'Items' : 'Equal');
+  const date = new Date(e.date + 'T00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  const cutoff = photoCutoff();
+  const tiles = (d.photos || []).map((p, i) => {
+    const inner = p.data ? `<img src="${p.data}" alt="Photo ${i + 1}" data-act="view-photo" data-i="${i}">`
+      : !p.loaded ? '\u2026' : photoExpired(p, cutoff) ? 'Removed after 12 months' : 'Not on this phone yet';
+    return `<div class="ph-tile">${inner}</div>`;
+  }).join('');
+  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Expense</h1><button class="icon-btn" data-act="edit-expense" data-id="${e.id}" aria-label="Edit expense">${I.pencil}</button></div>
+    <div class="row" style="border-bottom:0"><div class="tile">${e.category || '🧾'}</div><div class="mid"><b>${esc(e.desc)}</b><small>${date} \u00b7 ${esc(catName(e.category))}</small></div></div>
+    <div class="hero"><span class="big">${fmt(e.amount, cur)}</span></div>
+    <div class="lbl">Paid by</div>${youFirst(e.payers).map(prow).join('')}
+    <div class="lbl">Split \u00b7 ${method}</div>${youFirst(e.shares).map(prow).join('')}
+    ${e.note ? `<div class="lbl">Note</div><div>${esc(e.note)}</div>` : ''}
+    ${e.repeat && e.repeat !== 'none' ? `<div class="lbl">Repeat</div><div>${REPEATS[e.repeat] || e.repeat}</div>` : ''}
+    ${tiles ? `<div class="lbl">Photos (${d.photos.length} of ${MAX_PHOTOS})</div><div class="ph-strip">${tiles}</div>` : ''}
+    ${e.receipt ? `<button class="boxrow" style="width:100%;margin-top:12px" data-act="view-receipt" data-id="${e.id}"><span>Receipt items (${e.receipt.items.length})</span><b class="pos">View</b></button>` : ''}
+  </div>`;
+}
 function vSplit() {
   const d = ui.draft, m = draftMembers(d);
   const ph = { exact: '0', percent: '%', shares: 'shares', adjust: '+ extra' }[d.method];
@@ -671,7 +709,7 @@ function vSplit() {
 }
 function refreshSplit() {
   const d = ui.draft;
-  if (!d || d.type !== 'expense' || !location.hash.startsWith('#/expense') || !group(d.groupId)) return;
+  if (!d || d.type !== 'expense' || !location.hash.startsWith('#/expense') || location.hash.includes('/view') || !group(d.groupId)) return;
   const c = draftCalc(d);
   document.querySelectorAll('[data-share]').forEach((el) => {
     const s = c.shares.find((x) => x.id === el.dataset.share);
@@ -1034,7 +1072,7 @@ function render() {
   const d = ui.draft;
   let html;
   if (parts[0] === 'expense' && d?.type === 'expense' && group(d.groupId)) {
-    html = parts[1] === 'split' ? vSplit() : parts[1] === 'receipt' && d.receipt ? (parts[2] === 'assign' ? vReceiptAssign() : vReceipt()) : vExpense();
+    html = parts[1] === 'split' ? vSplit() : parts[1] === 'view' && d.id ? vExpenseView() : parts[1] === 'receipt' && d.receipt ? (parts[2] === 'assign' ? vReceiptAssign() : vReceipt()) : vExpense();
   }
   else if (parts[0] === 'payment' && d?.type === 'payment' && group(d.groupId)) html = vPayment();
   else if (parts[0] === 'new-group' && d?.type === 'group') html = vNewGroup();
@@ -1232,18 +1270,27 @@ const actions = {
   },
   'new-expense': (d) => {
     if (!realGroups().length) return toast('Create a group first.');
+    ui.fromView = false;
     ui.draft = newExpenseDraft(d.gid);
     go('#/expense');
   },
+  'view-expense': (d) => {
+    const e = S.expenses.find((x) => x.id === d.id); if (!e) return;
+    ui.fromView = false;
+    ui.draft = { type: 'expense', id: e.id, groupId: e.groupId, photos: draftPhotos(e) };
+    go('#/expense/view');
+    loadDraftPhotos(e.groupId);
+  },
+  'view-receipt': (d) => {
+    const e = S.expenses.find((x) => x.id === d.id); if (!e) return;
+    ui.draft = expenseDraft(e);
+    go('#/expense/receipt');
+    loadDraftPhotos(e.groupId);
+  },
   'edit-expense': async (d) => {
     const e = S.expenses.find((x) => x.id === d.id); if (!e) return;
-    const input = structuredClone(e.input || {});
-    const withIds = {};
-    for (const a of [...e.payers, ...e.shares]) if (a.id !== S.me) withIds[a.id] = true;
-    ui.draft = { type: 'expense', id: e.id, groupId: e.groupId, desc: e.desc, category: e.category, amountStr: toInput(e.amount, e.currency), currency: e.currency, date: e.date, note: e.note || '',
-      method: 'equal', inc: {}, vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, ...input, with: input.with || withIds,
-      repeat: e.repeat || 'none', photos: draftPhotos(e), keep: [...e.payers, ...e.shares].map((a) => a.id),
-      receipt: e.receipt ? { ...emptyReceipt(), ...structuredClone(e.receipt), unclear: [] } : null };
+    ui.fromView = location.hash.includes('/view');
+    ui.draft = expenseDraft(e);
     go('#/expense');
     loadDraftPhotos(e.groupId);
   },
@@ -1362,11 +1409,12 @@ const actions = {
     if (d.id) { Object.assign(S.expenses.find((x) => x.id === d.id), rec); log(`You edited “${desc}” in “${groupTitle(g)}”.`); }
     else { S.expenses.push({ id: uid(), createdAt: nowIso(), ...rec }); log(`You added “${desc}” (${fmt(c.amount, d.currency)}) in “${groupTitle(g)}”.`); }
     const repeated = runRepeats();
-    ui.draft = null;
+    const toView = ui.fromView; ui.fromView = false;
+    if (!toView) ui.draft = null;
     await saveState();
     deletePhotos(g.id, removed);
     if (location.hash.includes('/split')) history.go(-2); else back();
-    setTimeout(() => { if (location.hash.startsWith('#/expense')) { history.replaceState(null, '', `#/g/${g.id}`); render(); } }, 150);
+    setTimeout(() => { if (location.hash.startsWith('#/expense') && !location.hash.includes('/view')) { history.replaceState(null, '', `#/g/${g.id}`); render(); } }, 150);
     toast(repeated ? `Saved, plus ${repeated} repeat${repeated === 1 ? '' : 's'} that were due` : d.id ? 'Expense updated' : 'Expense added');
   },
   'delete-expense': async () => {
@@ -1375,7 +1423,7 @@ const actions = {
     e.deleted = true; e.repeat = 'none'; e.updatedAt = nowIso();
     await dropPhotos(e);
     log(`You deleted “${e.desc}” in “${groupTitle(group(e.groupId) || {})}”.`);
-    ui.draft = null; await saveState(); back(); toast('Expense deleted');
+    ui.draft = null; ui.fromView = false; await saveState(); go('#/g/' + e.groupId); toast('Expense deleted');
   },
   'new-payment': (d) => {
     const g = group(d.gid);

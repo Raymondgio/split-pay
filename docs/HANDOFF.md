@@ -1,10 +1,10 @@
-# Split Pay: handoff (state on 15 Dec 2026)
+# Split Pay: handoff (state on 23 Dec 2026)
 
 Short summary for a new chat. Read this instead of the old conversation. Agent rules: [../AGENTS.md](../AGENTS.md). Saved decisions: [PROJECT-MEMORY.md](PROJECT-MEMORY.md).
 
 ## Where things are
 - Code: `C:\Claude\split-pay` (GitHub `Raymondgio/split-pay`, branch `main`). Live: https://raymondgio.github.io/split-pay/
-- Live version: **2.4.0** (offline cache `split-pay-v12`, receipt reader cache `split-pay-ocr-tess7.0.0`), merged 15 Dec (PR #3). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
+- Live version: **2.4.1** (offline cache `split-pay-v13`, receipt reader cache `split-pay-ocr-tess7.0.0`), merged 15 Dec (PR #3). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
 - Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Email/Password auth.
 - Main files: `app/web/app.js` (screens, actions), `sync.js` (Firestore), `model.js` (pure logic, tested), `media.js` (photos), `styles.css`, `sw.js`, `firestore.rules`.
 - Release notes: `docs/releases/"dd-Mmm vX.Y.Z.md"`, one per push. 2.0 design: `docs/08-central-db.md`.
@@ -15,12 +15,13 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 - 2.2.0: up to 3 photos on expenses and payments (`photos: [{id, at}]`, old `photoId` = photo 1); viewer with swipe and Share; 900 px WebP; photos deleted online when removed, when the item is deleted, and after 12 months.
 - 2.3.0 (9 Dec): Select all / Deselect all on Adjust split; pending invites not charged by default; "You (name)" first; Done disabled when nobody is ticked.
 - 2.4.0 (11 Dec, PR #3): Scan receipt (Tesseract.js on the phone + Rust text parser), check/edit items, who had what, split by receipt items; amounts like "45.000" read right.
+- 2.4.1 (23 Dec): expense view mode — tap an expense for read-only details with who paid and who shares it by name; the pencil opens the existing edit form; photos open from the view.
 
 ## Open items
 - **Raymond must publish `firestore.rules`** (2.2: members may delete photos). Console → Firestore → Rules → paste whole file → Publish.
 - Receipt scan accuracy: clean restaurant bills are near perfect; crumpled, small or blue-ink receipts need manual edits (3 real receipts tested 12-14 Dec). Next idea: Gemini as main reader through a Rust Worker (needs Google AI Pro + API key, only after Raymond says go); Tesseract stays as offline fallback. The reader is swappable.
 - Real-phone tests not done yet: verify email (spam?), mail app invite, Android contact picker, camera/gallery, WebP on iPhone, swipe, Share.
-- Known gaps: no "reset group link" (needs rules change); any member can delete a group; reloading on a group page goes to Groups; 12-month cleanup runs only when a member opens the group; photos open from the edit form, not the list.
+- Known gaps: no "reset group link" (needs rules change); any member can delete a group; reloading on a group page goes to Groups; 12-month cleanup runs only when a member opens the group.
 
 ## How we work (Raymond)
 - English replies. Ask questions one at a time with options and a recommendation. Show a wireframe before any change. Push only after Raymond says so. Never use his real account.

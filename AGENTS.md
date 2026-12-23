@@ -20,7 +20,7 @@ Owner: Raymond ("Ray"). Live at https://raymondgio.github.io/split-pay/ . Separa
 | `app/web/model.js` | Pure logic (no Firebase), unit tested |
 | `app/web/media.js` | On-device storage, photos (900 px WebP, up to 3 per item), share picture |
 | `app/web/core.js` + `core.wasm` | Loads the Rust core. `core.wasm` is built, never edit by hand |
-| `app/web/sw.js` | Service worker. `CACHE` name (e.g. `split-pay-v12`) must be bumped on every release |
+| `app/web/sw.js` | Service worker. `CACHE` name (e.g. `split-pay-v13`) must be bumped on every release |
 | `app/web/firebase-config.js` | Public Firebase web config (project `split-pay-5cf1a`, free Spark plan) |
 | `app/core/src/lib.rs` | Rust: splits, balances, simplify debts, currency conversion, plus tests |
 | `app/dev/` | `fake-firebase.js` (pretend Firebase in localStorage) and `model.test.mjs` |

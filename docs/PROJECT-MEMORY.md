@@ -8,11 +8,12 @@ Newest state first. Update this file when a decision is made; keep it short. Cur
 - `C:\Claude\ai-export-2026-11-21\project-export\split-pay` is an old 21 Nov snapshot of some docs: outdated, don't use.
 - `_private\reference-screens\` (14 screenshots) exists on the PC only, never in git.
 
-## Current state (15 Dec 2026)
-- Live version **2.4.0**, offline cache `split-pay-v12`.
+## Current state (23 Dec 2026)
+- Live version **2.4.1**, offline cache `split-pay-v13`.
 - Open for Ray: publish the updated `firestore.rules` in the Firebase console (Firestore → Rules → paste whole file → Publish).
 
 ## Decisions log
+- 23 Dec 2026, 2.4.1: expense view mode (tap expense = read-only details, payer and shares by name; pencil = existing edit form). Mockup approved by Ray; verified on fake Firebase with two accounts before push.
 - 11 Dec 2026, 2.4.0 (PR #3, merged to main 15 Dec 2026 on Ray's go; Gemini reader later): mockup approved ("lanjutkan"); screens built. Tesseract.js 7.0.0 self-hosted in `app/web/vendor/tesseract/` with its own SW cache that survives releases. Tax/service spread in proportion; receipt photo kept as photo 1. Amount input now parsed by Rust (`45.000` = 45,000).
 - 11 Dec 2026: receipt reader = **Tesseract.js on the phone** + Rust text parser (core op 8), free and offline. Must stay swappable: every reader returns the same `Receipt` JSON; a cloud reader (Gemini via Google AI Pro credits, or Claude) can be added later through a Rust Worker. Screens still wait for Ray's mockup approval.
 - 10 Dec 2026 (proposal): scan a receipt and split it by item. Plan in [09-receipt-scan.md](09-receipt-scan.md): phase 1 = split by receipt items in the Rust core (ops 5–7, offline, no cost); phase 2 = Claude vision through a small Rust service on Cloudflare Workers (API key only as a Worker secret, Firebase ID token check, 20 scans a day). Mockup: https://claude.ai/artifact/DNDWGLmHoaLErURjBFbnVc. Waiting for Ray: reader option, model, mockup approval. No accounts or keys until Ray says go.
