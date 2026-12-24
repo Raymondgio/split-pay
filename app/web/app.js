@@ -1064,7 +1064,7 @@ function render() {
   } else if (!sync.user) { $app.innerHTML = vGate(); return; }
   if (!S) { $app.innerHTML = '<div class="boot">Split Pay</div>'; return; }
   if (!S.named) {
-    if (sync.profile === undefined) { $app.innerHTML = '<div class="boot">Split Pay</div>'; return; }
+    if (sync.profile === undefined || (sync.profile && !sync.groupsReady)) { $app.innerHTML = '<div class="boot">Split Pay</div>'; return; }
     $app.innerHTML = vOnboard(); return;
   }
   if (ui.locked) { $app.innerHTML = vLock(); document.getElementById('lock-pin')?.focus(); return; }
@@ -1082,7 +1082,7 @@ function render() {
       : parts[2] === 'set' ? vGroupSettings(g) : parts[2] === 'add' ? vAddMembers(g) : parts[2] === 'wb' ? vWhiteboard(g) : vGroup(g);
   } else if (parts[0] === 'join' && parts[1] && parts[2]) html = vJoin(parts[1], parts[2]);
   else if (parts[0] === 'slot' && parts[1] && parts[2] && parts[3]) html = vJoin(parts[1], parts[3], parts[2]);
-  else if (parts[0] === 'g' && parts[1] === ui.expectGroup) html = '<div class="boot">Split Pay</div>'; // just created: Firestore shows it in a moment
+  else if (parts[0] === 'g' && parts[1] && (parts[1] === ui.expectGroup || (!sync.groupsReady && !sync.error))) html = '<div class="boot">Split Pay</div>'; // still loading groups, or just created
   else if (parts[0] === 'search') html = vSearch();
   else if (parts[0] === 'friends') html = vFriends();
   else if (parts[0] === 'activity') html = vActivity();

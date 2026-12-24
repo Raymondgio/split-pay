@@ -175,7 +175,7 @@ function rebuild() {
   rebuildQueued = true;
   queueMicrotask(() => {
     rebuildQueued = false;
-    if (!sync.user) return;
+    if (!sync.user || !sync.groupsReady) return;
     const next = derive(raw, sync.user.uid, hints);
     const fresh = sigs(next);
     overlay(next, H.getS(), mirror, drop); // keep changes made here that are not online yet
