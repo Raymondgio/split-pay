@@ -5,7 +5,7 @@ import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signO
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed } from './model.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '2.4.1';
+const APP_VERSION = '2.4.2';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
