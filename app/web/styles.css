@@ -113,7 +113,12 @@ select option { background: var(--surface); color: var(--text); }
 .empty b { display: block; color: var(--text); font-size: 17px; margin-bottom: 6px; }
 .toast { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 999px; font-size: 14px; font-weight: 600; z-index: 20; max-width: 90%; }
 .act-item { padding: 12px 0; border-bottom: 1px solid var(--line); }
-.act-item small { color: var(--muted); font-size: 12px; }
+.act-row { display: flex; align-items: flex-start; gap: 12px; width: 100%; text-align: left; }
+.act-body { flex: 1; min-width: 0; }
+.act-title { font-weight: 600; color: var(--text); }
+.act-detail { font-size: 13.5px; font-weight: 600; margin-top: 2px; }
+.act-item small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.act-item.is-del { opacity: .7; }
 .sum { margin: 12px 0 0; padding: 12px 14px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line); font-size: 14px; }
 .sum b { display: block; font-size: 16px; margin-bottom: 2px; }
 
@@ -167,10 +172,11 @@ textarea.wb { min-height: 52vh; margin-top: 12px; resize: vertical; line-height:
 
 /* ---- added in 1.2.1: motion ---- */
 /* Tap feedback: buttons shrink a little while pressed, list rows dim. */
-.btn, .chip, .fab, .icon-btn, .seg button, nav.tabs button, .check, button.row, button.setrow, button.person {
+.btn, .chip, .fab, .icon-btn, .seg button, nav.tabs button, .check, button.row, button.act-item, button.setrow, button.person {
   transition: transform .12s ease, opacity .12s ease, background-color .18s ease, color .18s ease, border-color .18s ease; }
 :is(.btn, .chip, .fab, .icon-btn, .seg button, nav.tabs button, .check):active { transform: scale(.94); }
-:is(button.row, button.setrow, button.person):active { opacity: .55; }
+:is(button.row, button.act-item, button.setrow, button.person):active { opacity: .55; }
+:is(button.row, button.act-item, .icon-btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
 .btn:disabled, .chip:disabled { opacity: .5; transform: none; }
 
 /* Screen changes (View Transitions; browsers without it just switch). The menu bar and + button stay still. */

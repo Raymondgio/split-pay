@@ -2,7 +2,7 @@ import { loadCore, split, balances, balancesConverted, receiptCheck, receiptSpli
 import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, compressImage, summaryImage, shareFile } from './media.js';
 import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
   createGroup, addFriend, revokeSlot, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos } from './sync.js';
-import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS } from './model.js';
+import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed } from './model.js';
 
 // ------------------------------------------------------------ constants
 const APP_VERSION = '2.4.1';
@@ -47,7 +47,7 @@ function softRender() {
   const h = location.hash;
   // Don't redraw under someone typing. A select that just changed doesn't count, so picks like "This is…" show at once.
   const typing = document.activeElement?.matches?.('textarea, input:not([type=checkbox]):not([type=radio])');
-  const busy = /^#\/(expense|payment|new-group)/.test(h) || /\/wb$/.test(h) || typing;
+  const busy = (/^#\/(expense|payment|new-group)/.test(h) && !/\/view$/.test(h)) || /\/wb$/.test(h) || typing;
   if (!busy) render();
 }
 
@@ -116,8 +116,8 @@ function toast(msg) {
   t.textContent = msg; t.hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
 }
-function log(text) {
-  S.activity.unshift({ id: uid(), ts: nowIso(), text });
+function log(text, kind = 'event') {
+  S.activity.unshift({ id: uid(), ts: nowIso(), kind, text });
   if (S.activity.length > 300) S.activity.length = 300;
 }
 const colorFor = (id) => COLORS[[...id].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % COLORS.length];
@@ -201,13 +201,13 @@ function runRepeats() {
     while (next <= t && n < 60) {
       const id = stableId(`${cur.id}|${next}`);
       if (S.expenses.some((x) => x.id === id)) { cur.repeat = 'none'; cur.updatedAt = nowIso(); break; }
-      const copy = { ...structuredClone(cur), id, date: next, createdAt: nowIso(), updatedAt: nowIso(), photos: [], createdBy: undefined };
+      const copy = { ...structuredClone(cur), id, date: next, createdAt: nowIso(), updatedAt: nowIso(), photos: [], createdBy: S.me, updatedBy: S.me };
       cur.repeat = 'none'; cur.updatedAt = nowIso();
       S.expenses.push(copy);
       cur = copy; n++;
       next = addInterval(cur.date, cur.repeat, cur.repeatDay);
     }
-    if (n) { made += n; log(`Repeating “${e.desc}” was added ${n === 1 ? 'again' : `${n} times`} in “${groupTitle(group(e.groupId) || {})}”.`); }
+    if (n) made += n;
   }
   return made;
 }
@@ -307,7 +307,7 @@ function rowHtml(it, withGroup = false) {
   const gname = withGroup ? ` · ${esc(groupTitle(group(it.groupId) || {}))}` : '';
   if (it.kind === 'p') {
     const p = it.p;
-    return `<button class="row pay" data-act="edit-payment" data-id="${p.id}">${date}<div class="tile">💸</div>
+    return `<button class="row pay" data-act="view-payment" data-id="${p.id}">${date}<div class="tile" aria-hidden="true">💸</div>
       <div class="mid"><b>${esc(nm(p.from))} paid ${esc(p.to === S.me ? 'you' : nm(p.to))}</b><small>Payment${gname}${photoMark(p)}</small></div><div class="end mut"><b>${fmt(p.amount, p.currency)}</b></div></button>`;
   }
   const e = it.e;
@@ -910,7 +910,7 @@ function photoStrip(d, help = '') {
 async function savePhotos(d, before) {
   const photos = [];
   for (const p of d.photos) {
-    if (p.isNew) { const id = uid(); await photoPut(id, p.data); photos.push({ id, at: p.at }); }
+    if (p.isNew) { const id = uid(); await photoPut(id, p.data); p.id = id; p.isNew = false; photos.push({ id, at: p.at }); }
     else photos.push({ id: p.id, at: p.at });
   }
   const removed = photoList(before || {}).filter((p) => !photos.some((x) => x.id === p.id)).map((p) => p.id);
@@ -932,10 +932,36 @@ const photoMark = (r) => {
 };
 
 // ------------------------------------------------------- payment form
+function paymentDraft(p) {
+  return { type: 'payment', id: p.id, groupId: p.groupId, from: p.from, to: p.to, amountStr: toInput(p.amount, p.currency), currency: p.currency, date: p.date, note: p.note || '', keep: [p.from, p.to], photos: draftPhotos(p) };
+}
+/** Read-only payment details: who paid whom, amount, note, and photos. */
+function vPaymentView() {
+  const d = ui.draft, p = S.payments.find((x) => x.id === d.id && !x.deleted);
+  if (!p) return vPayment();
+  const g = group(p.groupId);
+  const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
+  const prow = (id) => `<div class="person">${av(id)}<div class="n">${who(id)}${tag(id)}</div></div>`;
+  const date = new Date(p.date + 'T00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  const cutoff = photoCutoff();
+  const tiles = (d.photos || []).map((ph, i) => {
+    const inner = ph.data ? `<img src="${ph.data}" alt="Photo ${i + 1}" data-act="view-photo" data-i="${i}">`
+      : !ph.loaded ? '…' : photoExpired(ph, cutoff) ? 'Removed after 12 months' : 'Not on this phone yet';
+    return `<div class="ph-tile">${inner}</div>`;
+  }).join('');
+  return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Payment</h1><button type="button" class="icon-btn right" data-act="edit-payment" data-id="${p.id}" aria-label="Edit payment">${I.pencil}</button></div>
+    <div class="row" style="border-bottom:0"><div class="tile" aria-hidden="true">💸</div><div class="mid"><b>${esc(nm(p.from))} paid ${p.to === S.me ? 'you' : esc(nm(p.to))}</b><small>${date}${g ? ` · ${esc(groupTitle(g))}` : ''}</small></div></div>
+    <div class="hero"><span class="big">${fmt(p.amount, p.currency)}</span></div>
+    <div class="lbl">From</div>${prow(p.from)}
+    <div class="lbl">To</div>${prow(p.to)}
+    ${p.note ? `<div class="lbl">Note</div><div>${esc(p.note)}</div>` : ''}
+    ${tiles ? `<div class="lbl">Photos (${d.photos.length} of ${MAX_PHOTOS})</div><div class="ph-strip">${tiles}</div>` : ''}
+  </div>`;
+}
 function vPayment() {
   const d = ui.draft, g = group(d.groupId);
   const sel = (k, v) => `<select data-in="d" data-k="${k}" data-re="1">${draftMembers(d).map((id) => opt(id, nm(id), v)).join('')}</select>`;
-  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>Record a payment</h1><button class="act" data-act="save-payment">Save</button></div>
+  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit payment' : 'Record a payment'}</h1><button class="act" data-act="save-payment">Save</button></div>
     <div class="flow">${av(d.from, 'lg')}<div class="arrow">→</div>${av(d.to, 'lg')}</div>
     <div class="boxrow"><span class="mut">From</span>${sel('from', d.from)}</div>
     <div class="boxrow"><span class="mut">To</span>${sel('to', d.to)}</div>
@@ -989,8 +1015,46 @@ function vFriends() {
     ${rows ? '<p class="hint" style="margin-top:14px">Everyone who joined a group with you. Pending invites show only inside their group.</p>' : ''}
     </div>${realGroups().length ? fab() : ''}${tabs('friends')}`;
 }
+function actTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
 function vActivity() {
-  const rows = S.activity.map((a) => `<div class="act-item">${esc(a.text)}<br><small>${new Date(a.ts).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</small></div>`).join('');
+  const rows = activityFeed(S, S.me).map((a) => {
+    const when = actTime(a.ts);
+    if (a.kind === 'event') {
+      return `<div class="act-item act-row"><div class="tile" aria-hidden="true">👥</div><div class="act-body"><div class="act-title">${esc(a.text)}</div>${when ? `<small>${when}</small>` : ''}</div></div>`;
+    }
+    const gname = groupTitle(group(a.groupId) || {});
+    const actor = a.actor ? nm(a.actor) : 'Someone';
+    if (a.kind === 'expense') {
+      const e = a.item, im = a.impact;
+      const verb = a.action === 'deleted' ? 'deleted' : a.action === 'edited' ? 'updated' : 'added';
+      const title = `${esc(actor)} ${verb} “${esc(e.desc)}” in “${esc(gname)}”`;
+      const detail = im.kind === 'deleted' ? `Total ${fmt(im.total, im.currency)}`
+        : im.kind === 'lent' ? `You paid ${fmt(im.paid, im.currency)} · You get back ${fmt(im.diff, im.currency)}`
+          : im.kind === 'paid_owe' ? `You paid ${fmt(im.paid, im.currency)} · You owe ${fmt(-im.diff, im.currency)}`
+            : im.kind === 'owe' ? `Total ${fmt(im.total, im.currency)} · You owe ${fmt(-im.diff, im.currency)}`
+              : im.kind === 'even' ? `You paid ${fmt(im.paid, im.currency)} · No balance`
+                : `Total ${fmt(im.total, im.currency)} · Not involved`;
+      const inner = `<div class="tile" aria-hidden="true">${e.category || '🧾'}</div><div class="act-body"><div class="act-title">${title}</div><div class="act-detail ${im.tone}">${detail}</div>${when ? `<small>${when}</small>` : ''}</div>`;
+      return a.deleted ? `<div class="act-item act-row is-del">${inner}</div>`
+        : `<button type="button" class="act-item act-row" data-act="view-expense" data-id="${e.id}">${inner}</button>`;
+    }
+    const p = a.item, im = a.impact;
+    const fromL = nm(p.from), toL = p.to === S.me ? 'you' : nm(p.to);
+    const title = a.action === 'deleted' ? `${esc(actor)} deleted a payment (${esc(fromL)} → ${esc(toL)}) in “${esc(gname)}”`
+      : a.action === 'edited' ? `${esc(actor)} updated a payment (${esc(fromL)} → ${esc(toL)}) in “${esc(gname)}”`
+        : `${esc(fromL)} paid ${esc(toL)} in “${esc(gname)}”`;
+    const detail = im.kind === 'deleted' ? fmt(im.amount, im.currency)
+      : im.kind === 'paid' ? `You paid ${fmt(im.amount, im.currency)}`
+        : im.kind === 'received' ? `You received ${fmt(im.amount, im.currency)}`
+          : `${fmt(im.amount, im.currency)} · Not involved`;
+    const inner = `<div class="tile" aria-hidden="true">💸</div><div class="act-body"><div class="act-title">${title}</div><div class="act-detail ${im.tone}">${detail}</div>${when ? `<small>${when}</small>` : ''}</div>`;
+    return a.deleted ? `<div class="act-item act-row is-del">${inner}</div>`
+      : `<button type="button" class="act-item act-row" data-act="view-payment" data-id="${p.id}">${inner}</button>`;
+  }).join('');
   return `<div class="page"><div class="top"><h1>Recent activity</h1></div>${rows || `<div class="empty"><b>Nothing yet</b>Changes you make will show up here.</div>`}</div>${tabs('activity')}`;
 }
 function vAccount() {
@@ -1072,9 +1136,11 @@ function render() {
   const d = ui.draft;
   let html;
   if (parts[0] === 'expense' && d?.type === 'expense' && group(d.groupId)) {
-    html = parts[1] === 'split' ? vSplit() : parts[1] === 'view' && d.id ? vExpenseView() : parts[1] === 'receipt' && d.receipt ? (parts[2] === 'assign' ? vReceiptAssign() : vReceipt()) : vExpense();
+    html = parts[1] === 'split' ? vSplit() : parts[1] === 'view' && d.id && S.expenses.some((x) => x.id === d.id && !x.deleted) ? vExpenseView() : parts[1] === 'receipt' && d.receipt ? (parts[2] === 'assign' ? vReceiptAssign() : vReceipt()) : vExpense();
   }
-  else if (parts[0] === 'payment' && d?.type === 'payment' && group(d.groupId)) html = vPayment();
+  else if (parts[0] === 'payment' && d?.type === 'payment' && group(d.groupId)) {
+    html = parts[1] === 'view' && d.id && S.payments.some((x) => x.id === d.id && !x.deleted) ? vPaymentView() : vPayment();
+  }
   else if (parts[0] === 'new-group' && d?.type === 'group') html = vNewGroup();
   else if (parts[0] === 'g' && group(parts[1])) {
     const g = group(parts[1]);
@@ -1118,7 +1184,20 @@ function navKind(oldHash, newHash) {
   return db > da ? 'fwd' : db < da ? 'back' : 'fade';
 }
 window.addEventListener('hashchange', (ev) => {
-  const swap = () => { ui.viewer = null; ui.rs = null; ui.scanSheet = false; if (!/\/add$/.test(location.hash)) ui.amQ = ''; render(); window.scrollTo(0, 0); };
+  const swap = () => {
+    ui.viewer = null; ui.rs = null; ui.scanSheet = false;
+    if (!/\/add$/.test(location.hash)) ui.amQ = '';
+    if (ui.draft?.id && /^#\/(expense|payment)\/view$/.test(location.hash)) {
+      const list = location.hash.startsWith('#/payment/') ? S?.payments : S?.expenses;
+      const saved = list?.find((x) => x.id === ui.draft.id && !x.deleted);
+      if (saved) {
+        const curIds = (ui.draft.photos || []).map((x) => x.id).join('|');
+        const savedIds = photoList(saved).map((x) => x.id).join('|');
+        if (curIds !== savedIds) { ui.draft.photos = draftPhotos(saved); loadDraftPhotos(saved.groupId); }
+      }
+    }
+    render(); window.scrollTo(0, 0);
+  };
   // No animation when hidden: a background page would otherwise wait to draw the new screen.
   if (!document.startViewTransition || document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
   const root = document.documentElement, mine = ++navSeq;
@@ -1405,9 +1484,9 @@ const actions = {
     const date = d.date || today();
     const rec = { groupId: d.groupId, desc, category: d.category, amount: c.amount, currency: d.currency, date, note: d.note.trim(), payers: c.payers, shares: c.shares,
       repeat: d.repeat, repeatDay: Number(date.slice(8, 10)), photos, receipt: d.method === 'receipt' && d.receipt ? receiptDoc(d.receipt) : null,
-      input: { method: d.method, inc: d.inc, vals: d.vals, payerMode: d.payerMode, payerId: d.payerId, payAmts: d.payAmts, with: d.with }, updatedAt: nowIso(), deleted: false };
-    if (d.id) { Object.assign(S.expenses.find((x) => x.id === d.id), rec); log(`You edited “${desc}” in “${groupTitle(g)}”.`); }
-    else { S.expenses.push({ id: uid(), createdAt: nowIso(), ...rec }); log(`You added “${desc}” (${fmt(c.amount, d.currency)}) in “${groupTitle(g)}”.`); }
+      input: { method: d.method, inc: d.inc, vals: d.vals, payerMode: d.payerMode, payerId: d.payerId, payAmts: d.payAmts, with: d.with }, updatedAt: nowIso(), updatedBy: S.me, deleted: false };
+    if (d.id) Object.assign(S.expenses.find((x) => x.id === d.id), { ...rec, edited: true });
+    else S.expenses.push({ id: uid(), createdAt: nowIso(), createdBy: S.me, ...rec });
     const repeated = runRepeats();
     const toView = ui.fromView; ui.fromView = false;
     if (!toView) ui.draft = null;
@@ -1420,9 +1499,8 @@ const actions = {
   'delete-expense': async () => {
     const e = S.expenses.find((x) => x.id === ui.draft.id);
     if (!confirm(`Delete “${e.desc}”?`)) return;
-    e.deleted = true; e.repeat = 'none'; e.updatedAt = nowIso();
+    e.deleted = true; e.repeat = 'none'; e.updatedAt = nowIso(); e.updatedBy = S.me;
     await dropPhotos(e);
-    log(`You deleted “${e.desc}” in “${groupTitle(group(e.groupId) || {})}”.`);
     ui.draft = null; ui.fromView = false; await saveState(); go('#/g/' + e.groupId); toast('Expense deleted');
   },
   'new-payment': (d) => {
@@ -1430,12 +1508,21 @@ const actions = {
     const from = d.from || g.memberIds.find((id) => id !== S.me), to = d.to || S.me;
     if (!from) return toast('Add a friend first.');
     const cur = d.cur || S.settings.currency;
+    ui.fromView = false;
     ui.draft = { type: 'payment', id: null, groupId: g.id, from, to, amountStr: d.amount ? toInput(+d.amount, cur) : '', currency: cur, date: today(), note: '', photos: [] };
     go('#/payment');
   },
+  'view-payment': (d) => {
+    const p = S.payments.find((x) => x.id === d.id && !x.deleted); if (!p) return;
+    ui.fromView = false;
+    ui.draft = { type: 'payment', id: p.id, groupId: p.groupId, photos: draftPhotos(p) };
+    go('#/payment/view');
+    loadDraftPhotos(p.groupId);
+  },
   'edit-payment': (d) => {
-    const p = S.payments.find((x) => x.id === d.id); if (!p) return;
-    ui.draft = { type: 'payment', id: p.id, groupId: p.groupId, from: p.from, to: p.to, amountStr: toInput(p.amount, p.currency), currency: p.currency, date: p.date, note: p.note || '', keep: [p.from, p.to], photos: draftPhotos(p) };
+    const p = S.payments.find((x) => x.id === d.id && !x.deleted); if (!p) return;
+    ui.fromView = location.hash.includes('/view');
+    ui.draft = paymentDraft(p);
     go('#/payment');
     loadDraftPhotos(p.groupId);
   },
@@ -1444,19 +1531,21 @@ const actions = {
     if (d.from === d.to) return toast('Pick two different people.');
     if (!amount) return toast('Enter an amount.');
     const { photos, removed } = await savePhotos(d, d.id && S.payments.find((x) => x.id === d.id));
-    const rec = { groupId: d.groupId, from: d.from, to: d.to, amount, currency: d.currency, date: d.date || today(), note: d.note.trim(), photos, updatedAt: nowIso(), deleted: false };
-    if (d.id) Object.assign(S.payments.find((x) => x.id === d.id), rec);
-    else S.payments.push({ id: uid(), createdAt: nowIso(), ...rec });
-    log(`${nm(d.from)} paid ${d.to === S.me ? 'you' : nm(d.to)} ${fmt(amount, d.currency)} in “${groupTitle(group(d.groupId))}”.`);
-    ui.draft = null; await saveState(); deletePhotos(d.groupId, removed); back(); toast('Payment saved');
+    const rec = { groupId: d.groupId, from: d.from, to: d.to, amount, currency: d.currency, date: d.date || today(), note: d.note.trim(), photos, updatedAt: nowIso(), updatedBy: S.me, deleted: false };
+    if (d.id) Object.assign(S.payments.find((x) => x.id === d.id), { ...rec, edited: true });
+    else S.payments.push({ id: uid(), createdAt: nowIso(), createdBy: S.me, ...rec });
+    const toView = ui.fromView; ui.fromView = false;
+    if (!toView) ui.draft = null;
+    await saveState(); deletePhotos(d.groupId, removed); back();
+    setTimeout(() => { if (location.hash.startsWith('#/payment') && !location.hash.includes('/view')) { history.replaceState(null, '', `#/g/${d.groupId}`); render(); } }, 150);
+    toast(d.id ? 'Payment updated' : 'Payment saved');
   },
   'delete-payment': async () => {
     if (!confirm('Delete this payment?')) return;
     const p = S.payments.find((x) => x.id === ui.draft.id);
-    p.deleted = true; p.updatedAt = nowIso();
+    p.deleted = true; p.updatedAt = nowIso(); p.updatedBy = S.me;
     await dropPhotos(p);
-    log(`You deleted a payment of ${fmt(p.amount, p.currency)} in “${groupTitle(group(p.groupId) || {})}”.`);
-    ui.draft = null; await saveState(); back(); toast('Payment deleted');
+    ui.draft = null; ui.fromView = false; await saveState(); go('#/g/' + p.groupId); toast('Payment deleted');
   },
   'toggle-simplify': async (d) => { const g = group(d.gid); g.simplify = !g.simplify; g.updatedAt = nowIso(); await commit(); toast(g.simplify ? 'Simplify debts turned on' : 'Simplify debts turned off'); },
   'toggle-conv': (d) => { ui.conv[d.gid] = !ui.conv[d.gid]; render(); },

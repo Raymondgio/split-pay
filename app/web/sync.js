@@ -152,16 +152,11 @@ function watchItems(gid) {
   const { fs, db } = fb;
   subs.items.set(gid, fs.onSnapshot(fs.collection(db, G, gid, 'items'), (snap) => {
     const items = (raw.items[gid] ||= {});
-    const me = sync.user?.uid;
     for (const ch of snap.docChanges()) {
       if (ch.type === 'removed') { delete items[ch.doc.id]; continue; }
       const d = data(ch.doc);
       items[ch.doc.id] = d;
       for (const p of photoList(d)) fetchPhoto(gid, p.id); // keep a copy, so it also shows offline
-      if (itemsPrimed.has(gid) && !ch.doc.metadata.hasPendingWrites && d.updatedBy && d.updatedBy !== me) {
-        const what = d.kind === 'payment' ? `a payment of ${d.currency}` : `“${d.desc}”`;
-        H.log(`${H.nm(d.updatedBy)} ${d.deleted ? 'deleted' : ch.type === 'added' ? 'added' : 'edited'} ${what} in “${raw.groups[gid]?.name || 'a group'}”.`);
-      }
     }
     if (!itemsPrimed.has(gid)) setTimeout(() => cleanOldPhotos(gid), 5000); // once per start, after things settle
     itemsPrimed.add(gid);

@@ -210,3 +210,61 @@ export function groupPeople(g, rows) {
   }
   return ids;
 }
+
+// ---------------------------------------------------------------- activity
+const LEGACY_EVENT_RE = /^(You (created|left|deleted) the group|You joined a group|You are now in|You added .+ to “|Your data from Split Pay 1\.x)/;
+
+/** Your personal balance impact on one expense. */
+export function expenseImpact(e, me) {
+  const paid = (e.payers || []).filter((x) => x.id === me).reduce((s, x) => s + (x.amount || 0), 0);
+  const owed = (e.shares || []).filter((x) => x.id === me).reduce((s, x) => s + (x.amount || 0), 0);
+  const diff = paid - owed, total = e.amount || 0, currency = e.currency;
+  if (e.deleted) return { total, currency, paid, owed, diff, kind: 'deleted', tone: 'mut' };
+  if (paid > 0 && diff > 0) return { total, currency, paid, owed, diff, kind: 'lent', tone: 'pos' };
+  if (paid > 0 && diff < 0) return { total, currency, paid, owed, diff, kind: 'paid_owe', tone: 'neg' };
+  if (paid === 0 && diff < 0) return { total, currency, paid, owed, diff, kind: 'owe', tone: 'neg' };
+  if (paid > 0 && diff === 0) return { total, currency, paid, owed, diff, kind: 'even', tone: 'mut' };
+  return { total, currency, paid, owed, diff, kind: 'none', tone: 'mut' };
+}
+
+/** Your personal impact on one payment. */
+export function paymentImpact(p, me) {
+  const amount = p.amount || 0, currency = p.currency;
+  if (p.deleted) return { amount, currency, kind: 'deleted', tone: 'mut' };
+  if (p.from === me) return { amount, currency, kind: 'paid', tone: 'pos' };
+  if (p.to === me) return { amount, currency, kind: 'received', tone: 'pos' };
+  return { amount, currency, kind: 'none', tone: 'mut' };
+}
+
+/** Whether an expense or payment row looks added, edited, or deleted. */
+export function itemAction(row) {
+  if (row.deleted) return 'deleted';
+  if (row.edited === true) return 'edited';
+  if (row.updatedBy && row.createdBy && row.updatedBy !== row.createdBy) return 'edited';
+  if (row.createdAt && row.updatedAt && (Date.parse(row.updatedAt) - Date.parse(row.createdAt)) > 120_000) return 'edited';
+  return 'added';
+}
+
+/** Merged, newest-first Recent Activity feed from synced expenses/payments plus local group events. */
+export function activityFeed(state, me, limit = 150) {
+  const liveGroups = new Map((state.groups || []).filter((g) => !g.deleted).map((g) => [g.id, g]));
+  const out = [];
+  for (const e of state.expenses || []) {
+    if (!liveGroups.has(e.groupId)) continue;
+    const ts = e.updatedAt || e.createdAt || (e.date ? `${e.date}T00:00:00Z` : '');
+    const actor = e.updatedBy || e.createdBy || '';
+    out.push({ kind: 'expense', id: e.id, groupId: e.groupId, ts, actor, action: itemAction(e), deleted: !!e.deleted, item: e, impact: expenseImpact(e, me) });
+  }
+  for (const p of state.payments || []) {
+    if (!liveGroups.has(p.groupId)) continue;
+    const ts = p.updatedAt || p.createdAt || (p.date ? `${p.date}T00:00:00Z` : '');
+    const actor = p.updatedBy || p.createdBy || '';
+    out.push({ kind: 'payment', id: p.id, groupId: p.groupId, ts, actor, action: itemAction(p), deleted: !!p.deleted, item: p, impact: paymentImpact(p, me) });
+  }
+  for (const a of state.activity || []) {
+    if (a.kind === 'event' || (!a.kind && LEGACY_EVENT_RE.test(a.text || ''))) {
+      out.push({ kind: 'event', id: a.id, ts: a.ts || '', text: a.text });
+    }
+  }
+  return out.sort((a, b) => (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0, limit);
+}
