@@ -268,3 +268,22 @@ export function activityFeed(state, me, limit = 150) {
   }
   return out.sort((a, b) => (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0, limit);
 }
+
+// ---------------------------------------------------------------- screen safety
+/** Text from the shared database is written by other people: escape it before it goes into HTML. */
+export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+/** A photo may only be an embedded picture: never markup, never an outside address. */
+export const photoSrc = (s) => (typeof s === 'string' && s.startsWith('data:image/') ? esc(s) : '');
+export const safeCur = (c) => (/^[A-Z]{3}$/.test(c) ? c : '???');
+
+/** 'ok', 'deleted' (by anyone), or 'missing' (not loaded). */
+export function viewState(list, id) {
+  const row = (list || []).find((x) => x.id === id);
+  return !row ? 'missing' : row.deleted ? 'deleted' : 'ok';
+}
+
+/** The next copy of a repeating expense: a new item, so no photos and no "edited" mark. */
+export function repeatCopy(row, { id, date, now, me }) {
+  const { edited, ...rest } = structuredClone(row);
+  return { ...rest, id, date, createdAt: now, updatedAt: now, photos: [], createdBy: me, updatedBy: me };
+}

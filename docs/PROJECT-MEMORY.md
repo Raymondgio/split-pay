@@ -9,11 +9,12 @@ Newest state first. Update this file when a decision is made; keep it short. Cur
 - `_private\reference-screens\` (14 screenshots) exists on the PC only, never in git.
 
 ## Current state (24 Dec 2026)
-- Live version **2.4.2**, offline cache `split-pay-v14`.
+- Live version **2.4.3** once its PR is merged, offline cache `split-pay-v15`.
 - Open for Ray: publish the updated `firestore.rules` in the Firebase console (Firestore → Rules → paste whole file → Publish).
 
 ## Decisions log
 - 24 Dec 2026, 2.4.2: reload stays on group page until groups snapshot loads; payment view mode (`#/payment/view`, pencil opens Edit payment, save returns to view, delete returns to group); Recent Activity derived from synced expenses and payments plus local group events (Option 1), showing personal paid/owed/received amounts and tap-to-view.
+- 25 Dec 2026, 2.4.3: anything from Firestore goes into HTML only through `esc` / `photoSrc` (`model.js`); a test in `model.test.mjs` guards this. Next hardening idea: a Content-Security-Policy, to be tested with real log-in and receipt scan first.
 - 23 Dec 2026, 2.4.1: expense view mode (tap expense = read-only details, payer and shares by name; pencil = existing edit form). Mockup approved by Ray; verified on fake Firebase with two accounts before push.
 - 11 Dec 2026, 2.4.0 (PR #3, merged to main 15 Dec 2026 on Ray's go; Gemini reader later): mockup approved ("lanjutkan"); screens built. Tesseract.js 7.0.0 self-hosted in `app/web/vendor/tesseract/` with its own SW cache that survives releases. Tax/service spread in proportion; receipt photo kept as photo 1. Amount input now parsed by Rust (`45.000` = 45,000).
 - 11 Dec 2026: receipt reader = **Tesseract.js on the phone** + Rust text parser (core op 8), free and offline. Must stay swappable: every reader returns the same `Receipt` JSON; a cloud reader (Gemini via Google AI Pro credits, or Claude) can be added later through a Rust Worker. Screens still wait for Ray's mockup approval.

@@ -2,10 +2,11 @@ import { loadCore, split, balances, balancesConverted, receiptCheck, receiptSpli
 import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, compressImage, summaryImage, shareFile } from './media.js';
 import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
   createGroup, addFriend, revokeSlot, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos } from './sync.js';
-import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed } from './model.js';
+import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed,
+  esc, photoSrc, safeCur, viewState, repeatCopy } from './model.js';
 
 // ------------------------------------------------------------ constants
-const APP_VERSION = '2.4.2';
+const APP_VERSION = '2.4.3';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -73,7 +74,6 @@ const freshState = (uid, theme = 'dark') => migrate({ version: 3, me: uid, named
 const uid = () => crypto.randomUUID();
 const nowIso = () => new Date().toISOString();
 const today = () => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const person = (id) => S.people.find((p) => p.id === id) || { id, name: 'Someone', color: '#888' };
 const nm = (id) => (id === S.me ? 'You' : person(id).name);
 const group = (id) => S.groups.find((g) => g.id === id && !g.deleted);
@@ -93,7 +93,7 @@ const tag = (id) => { const p = person(id); return p.slot ? ` <span class="mut" 
 
 function fmt(amount, cur) {
   const d = CUR[cur] ?? 2;
-  return `${cur} ${(Math.abs(amount) / 10 ** d).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })}`;
+  return `${safeCur(cur)} ${(Math.abs(amount) / 10 ** d).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })}`;
 }
 const plain = (amount, cur) => (amount / 10 ** (CUR[cur] ?? 2)).toFixed(CUR[cur] ?? 2);
 /** "45.000", "45,000" and "Rp 45.000" are all 45000 rupiah (the Rust core reads thousands separators). */
@@ -201,7 +201,7 @@ function runRepeats() {
     while (next <= t && n < 60) {
       const id = stableId(`${cur.id}|${next}`);
       if (S.expenses.some((x) => x.id === id)) { cur.repeat = 'none'; cur.updatedAt = nowIso(); break; }
-      const copy = { ...structuredClone(cur), id, date: next, createdAt: nowIso(), updatedAt: nowIso(), photos: [], createdBy: S.me, updatedBy: S.me };
+      const copy = repeatCopy(cur, { id, date: next, now: nowIso(), me: S.me });
       cur.repeat = 'none'; cur.updatedAt = nowIso();
       S.expenses.push(copy);
       cur = copy; n++;
@@ -215,9 +215,9 @@ function runRepeats() {
 // ------------------------------------------------------------- screens
 function tabs(on) {
   const t = [['groups', 'Groups', '#/'], ['friends', 'Friends', '#/friends'], ['activity', 'Activity', '#/activity'], ['account', 'Account', '#/account']];
-  return `<nav class="tabs">${t.map(([k, label, h]) => `<button class="${k === on ? 'on' : ''}" data-act="go" data-to="${h}">${I[k]}${label}</button>`).join('')}</nav>`;
+  return `<nav class="tabs">${t.map(([k, label, h]) => `<button class="${k === on ? 'on' : ''}" data-act="go" data-to="${esc(h)}">${I[k]}${label}</button>`).join('')}</nav>`;
 }
-const fab = (gid = '') => `<button class="fab" data-act="new-expense" data-gid="${gid}" aria-label="Add expense">+</button>`;
+const fab = (gid = '') => `<button class="fab" data-act="new-expense" data-gid="${esc(gid)}" aria-label="Add expense">+</button>`;
 const topBack = (title, right = '<span style="width:28px"></span>', icon = I.back) =>
   `<div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${icon}</button><h1>${title}</h1>${right}</div>`;
 
@@ -280,7 +280,7 @@ function vGroups() {
   const add = (nets) => { for (const c in nets) total[c] = (total[c] || 0) + nets[c]; };
   const cards = gs.map((g) => {
     const nets = myNets(groupBal(g)); add(nets);
-    return `<button class="row" data-act="go" data-to="#/g/${g.id}"><div class="tile">${TYPES[g.type] || '👥'}</div>
+    return `<button class="row" data-act="go" data-to="#/g/${esc(g.id)}"><div class="tile">${TYPES[g.type] || '👥'}</div>
       <div class="mid"><b>${esc(g.name)}</b><small>${peopleCount(g.memberIds.length)} · ${esc(g.type)}${tripText(g)}</small></div>${netsHtml(nets, 'settled up')}</button>`;
   }).join('');
   const keys = Object.keys(total).filter((c) => total[c] !== 0).sort((a, b) => Math.abs(total[b]) - Math.abs(total[a]));
@@ -307,7 +307,7 @@ function rowHtml(it, withGroup = false) {
   const gname = withGroup ? ` · ${esc(groupTitle(group(it.groupId) || {}))}` : '';
   if (it.kind === 'p') {
     const p = it.p;
-    return `<button class="row pay" data-act="view-payment" data-id="${p.id}">${date}<div class="tile" aria-hidden="true">💸</div>
+    return `<button class="row pay" data-act="view-payment" data-id="${esc(p.id)}">${date}<div class="tile" aria-hidden="true">💸</div>
       <div class="mid"><b>${esc(nm(p.from))} paid ${esc(p.to === S.me ? 'you' : nm(p.to))}</b><small>Payment${gname}${photoMark(p)}</small></div><div class="end mut"><b>${fmt(p.amount, p.currency)}</b></div></button>`;
   }
   const e = it.e;
@@ -319,7 +319,7 @@ function rowHtml(it, withGroup = false) {
       : diff < 0 ? `<div class="end neg">you borrowed<b>${fmt(diff, e.currency)}</b></div>` : `<div class="end mut">no balance</div>`;
   const who = e.payers.length === 1 ? `${nm(e.payers[0].id)} paid` : `${e.payers.length} people paid`;
   const marks = `${e.repeat !== 'none' ? ' · ↻' : ''}${photoMark(e)}`;
-  return `<button class="row" data-act="view-expense" data-id="${e.id}">${date}<div class="tile">${e.category || '🧾'}</div>
+  return `<button class="row" data-act="view-expense" data-id="${esc(e.id)}">${date}<div class="tile">${esc(e.category || '🧾')}</div>
     <div class="mid"><b>${esc(e.desc)}</b><small>${esc(who)} ${fmt(e.amount, e.currency)}${gname}${marks}</small></div>${end}</button>`;
 }
 const itemsOf = (filter) => [
@@ -346,19 +346,19 @@ function vGroup(g) {
   const pend = g.memberIds.filter((id) => person(id).slot).length;
   const sub = `${peopleCount(g.memberIds.length)}${pend ? ` (${pend} pending)` : ''} · ${esc(g.type)}${tripText(g)}`;
   return `<div class="page"><div class="top"><button class="icon-btn" data-act="go" data-to="#/" aria-label="Back">${I.back}</button><span></span>
-      <button class="icon-btn right" data-act="go" data-to="#/g/${g.id}/set" aria-label="Group settings">${I.gear}</button></div>
+      <button class="icon-btn right" data-act="go" data-to="#/g/${esc(g.id)}/set" aria-label="Group settings">${I.gear}</button></div>
     <h2 class="title">${esc(groupTitle(g))}</h2><div class="mut">${sub}</div>
     ${verifyBanner()}
     ${g.memberUids.length === 1 ? `<div class="card center" style="margin-top:12px"><b>You're the only one here!</b>
-      <button class="btn" style="margin-top:12px" data-act="go" data-to="#/g/${g.id}/add">+ Add group members</button>
-      <button class="btn ghost" style="margin-top:10px" data-act="send-invite" data-gid="${g.id}">Share group link</button></div>` : ''}
+      <button class="btn" style="margin-top:12px" data-act="go" data-to="#/g/${esc(g.id)}/add">+ Add group members</button>
+      <button class="btn ghost" style="margin-top:10px" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button></div>` : ''}
     ${sum}
-    <div class="chips"><button class="chip pri" data-act="go" data-to="#/g/${g.id}/bal">Settle up</button>
-      <button class="chip" data-act="go" data-to="#/g/${g.id}/bal">Balances</button>
-      <button class="chip" data-act="go" data-to="#/g/${g.id}/totals">Totals</button>
-      <button class="chip" data-act="go" data-to="#/g/${g.id}/wb">Whiteboard</button>
-      <button class="chip" data-act="share-summary" data-gid="${g.id}">Share</button>
-      <button class="chip" data-act="export-csv" data-gid="${g.id}">Export</button></div>
+    <div class="chips"><button class="chip pri" data-act="go" data-to="#/g/${esc(g.id)}/bal">Settle up</button>
+      <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/bal">Balances</button>
+      <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/totals">Totals</button>
+      <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/wb">Whiteboard</button>
+      <button class="chip" data-act="share-summary" data-gid="${esc(g.id)}">Share</button>
+      <button class="chip" data-act="export-csv" data-gid="${esc(g.id)}">Export</button></div>
     ${list || `<div class="empty"><b>No expenses yet</b>Tap + to add the first one.</div>`}
     </div>${fab(g.id)}${tabs('groups')}`;
 }
@@ -380,19 +380,19 @@ function vBalances(g) {
       : `<span class="mut">${id === S.me ? 'are' : 'is'} settled up</span>`;
     const debts = bal.flatMap((c) => c.debts.filter((d) => d.from === id || d.to === id).map((d) => ({ ...d, cur: c.currency })));
     const lines = debts.map((d) => `<div class="lines">${debtText(d.from, d.to, d.amount, d.cur)}</div>${showConv ? '' : `
-      <div class="acts"><button class="chip" data-act="remind" data-gid="${g.id}" data-from="${d.from}" data-to="${d.to}" data-amount="${d.amount}" data-cur="${d.cur}">Remind</button>
-      <button class="chip pri" data-act="new-payment" data-gid="${g.id}" data-from="${d.from}" data-to="${d.to}" data-amount="${d.amount}" data-cur="${d.cur}">Settle up</button></div>`}`).join('');
+      <div class="acts"><button class="chip" data-act="remind" data-gid="${esc(g.id)}" data-from="${esc(d.from)}" data-to="${esc(d.to)}" data-amount="${esc(d.amount)}" data-cur="${esc(d.cur)}">Remind</button>
+      <button class="chip pri" data-act="new-payment" data-gid="${esc(g.id)}" data-from="${esc(d.from)}" data-to="${esc(d.to)}" data-amount="${esc(d.amount)}" data-cur="${esc(d.cur)}">Settle up</button></div>`}`).join('');
     return `<div class="card"><div class="head">${av(id)}<div><b>${esc(nm(id))}</b>${tag(id)} ${title}</div></div>${lines}</div>`;
   }).join('');
   const multiCur = groupBal(g).length > 1;
   return `<div class="page sheet">${topBack('Balances')}
     <div class="mut center" style="font-size:13px">${esc(groupTitle(g))}</div>
-    ${multiCur || conv ? `<button class="setrow" data-act="toggle-conv" data-gid="${g.id}"><div><b>Show all in ${S.settings.currency}</b><small>${showConv ? 'Converted with your exchange rates. Turn off to settle up.' : 'Uses the rates in Account → Exchange rates'}</small></div><div class="switch ${conv ? 'on' : ''}"></div></button>` : ''}
+    ${multiCur || conv ? `<button class="setrow" data-act="toggle-conv" data-gid="${esc(g.id)}"><div><b>Show all in ${S.settings.currency}</b><small>${showConv ? 'Converted with your exchange rates. Turn off to settle up.' : 'Uses the rates in Account → Exchange rates'}</small></div><div class="switch ${conv ? 'on' : ''}"></div></button>` : ''}
     ${convErr ? `<div class="hint err" style="margin-top:8px">${esc(convErr)}</div>` : ''}
     ${cards}
-    <button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${g.id}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>
-    <button class="btn ghost" style="margin-top:14px" data-act="new-payment" data-gid="${g.id}">Record a payment</button>
-    <div class="bottom two"><button class="btn ghost" data-act="share-image" data-gid="${g.id}">As picture</button><button class="btn" data-act="share-summary" data-gid="${g.id}">Share to WhatsApp</button></div></div>`;
+    <button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${esc(g.id)}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>
+    <button class="btn ghost" style="margin-top:14px" data-act="new-payment" data-gid="${esc(g.id)}">Record a payment</button>
+    <div class="bottom two"><button class="btn ghost" data-act="share-image" data-gid="${esc(g.id)}">As picture</button><button class="btn" data-act="share-summary" data-gid="${esc(g.id)}">Share to WhatsApp</button></div></div>`;
 }
 
 function vGroupSettings(g) {
@@ -406,25 +406,25 @@ function vGroupSettings(g) {
     }
     const canManage = g.slots[id]?.createdBy === S.me || owner;
     return `<div class="card" style="padding:10px 12px"><div class="person" style="padding:0">${av(id)}<div class="n">${esc(p.name)}${tag(id)}<small>${p.hint ? 'Only you see this name' : 'Waiting for this person to join'}${used.has(id) ? ' · has expenses' : ''}</small></div></div>
-      <div class="acts" style="margin-top:8px"><button class="chip pri" data-act="send-slot" data-gid="${g.id}" data-id="${id}">Send their link</button>
-      ${canManage && accounts.length ? `<select class="chip" data-in="slot-link" data-gid="${g.id}" data-id="${id}" aria-label="This is"><option value="">This is…</option>${accounts.map((u) => opt(u, person(u).name, '')).join('')}</select>` : ''}
-      ${canManage && !used.has(id) ? `<button class="chip" data-act="slot-revoke" data-gid="${g.id}" data-id="${id}">Remove</button>` : ''}</div></div>`;
+      <div class="acts" style="margin-top:8px"><button class="chip pri" data-act="send-slot" data-gid="${esc(g.id)}" data-id="${esc(id)}">Send their link</button>
+      ${canManage && accounts.length ? `<select class="chip" data-in="slot-link" data-gid="${esc(g.id)}" data-id="${esc(id)}" aria-label="This is"><option value="">This is…</option>${accounts.map((u) => opt(u, person(u).name, '')).join('')}</select>` : ''}
+      ${canManage && !used.has(id) ? `<button class="chip" data-act="slot-revoke" data-gid="${esc(g.id)}" data-id="${esc(id)}">Remove</button>` : ''}</div></div>`;
   };
   return `<div class="page sheet">${topBack('Group settings')}
-    <div class="lbl">Name</div><input class="input" data-in="g-name" data-gid="${g.id}" value="${esc(g.name)}" maxlength="30">
-    <div class="lbl">Type</div><select class="input" data-in="g-type" data-gid="${g.id}">${Object.keys(TYPES).map((t) => opt(t, `${TYPES[t]}  ${t}`, g.type)).join('')}</select>
+    <div class="lbl">Name</div><input class="input" data-in="g-name" data-gid="${esc(g.id)}" value="${esc(g.name)}" maxlength="30">
+    <div class="lbl">Type</div><select class="input" data-in="g-type" data-gid="${esc(g.id)}">${Object.keys(TYPES).map((t) => opt(t, `${TYPES[t]}  ${t}`, g.type)).join('')}</select>
     <div class="lbl">Dates (optional)</div>
-    <div class="tools" style="margin-top:0"><label>From<input type="date" data-in="g-date" data-k="tripStart" data-gid="${g.id}" value="${esc(g.tripStart)}"></label>
-      <label>To<input type="date" data-in="g-date" data-k="tripEnd" data-gid="${g.id}" value="${esc(g.tripEnd)}"></label></div>
+    <div class="tools" style="margin-top:0"><label>From<input type="date" data-in="g-date" data-k="tripStart" data-gid="${esc(g.id)}" value="${esc(g.tripStart)}"></label>
+      <label>To<input type="date" data-in="g-date" data-k="tripEnd" data-gid="${esc(g.id)}" value="${esc(g.tripEnd)}"></label></div>
     <div class="lbl">Members</div>
     ${g.memberIds.map(memberRow).join('')}
-    <button class="btn ghost" style="margin-top:10px" data-act="go" data-to="#/g/${g.id}/add">+ Add group members</button>
+    <button class="btn ghost" style="margin-top:10px" data-act="go" data-to="#/g/${esc(g.id)}/add">+ Add group members</button>
     <div class="lbl">Group link</div>
     <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">Anyone with this link can join this group.</p>
-      <button class="btn ghost" data-act="send-invite" data-gid="${g.id}">Share group link</button></div>
-    <button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${g.id}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>
-    ${owner ? `<button class="btn danger" style="margin-top:22px" data-act="g-delete" data-gid="${g.id}">Delete group</button>`
-      : `<button class="btn danger" style="margin-top:22px" data-act="g-leave" data-gid="${g.id}">Leave group</button>`}</div>`;
+      <button class="btn ghost" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button></div>
+    <button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${esc(g.id)}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>
+    ${owner ? `<button class="btn danger" style="margin-top:22px" data-act="g-delete" data-gid="${esc(g.id)}">Delete group</button>`
+      : `<button class="btn danger" style="margin-top:22px" data-act="g-leave" data-gid="${esc(g.id)}">Leave group</button>`}</div>`;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -433,21 +433,21 @@ function vAddMembers(g) {
   const contacts = 'contacts' in navigator && typeof navigator.contacts?.select === 'function';
   return `<div class="page sheet">${topBack('Add group members')}
     <div class="mut center" style="font-size:13px">${esc(groupTitle(g))}</div>
-    <input class="input" style="margin-top:12px" id="am-q" data-in="am-q" data-gid="${g.id}" value="${esc(ui.amQ)}" placeholder="Name or email" inputmode="email" autocapitalize="off" autocomplete="off">
+    <input class="input" style="margin-top:12px" id="am-q" data-in="am-q" data-gid="${esc(g.id)}" value="${esc(ui.amQ)}" placeholder="Name or email" inputmode="email" autocapitalize="off" autocomplete="off">
     <div id="am-mail">${mailRow(g)}</div>
-    ${contacts ? `<button class="setrow" style="margin-top:10px" data-act="am-contacts" data-gid="${g.id}"><div><b>Pick from contacts</b><small>Choose people, then send the email</small></div><span class="mut">›</span></button>` : ''}
-    <button class="setrow" style="margin-top:10px" data-act="send-invite" data-gid="${g.id}"><div><b>Share group link</b><small>WhatsApp, Telegram, or copy the link</small></div><span class="mut">›</span></button>
+    ${contacts ? `<button class="setrow" style="margin-top:10px" data-act="am-contacts" data-gid="${esc(g.id)}"><div><b>Pick from contacts</b><small>Choose people, then send the email</small></div><span class="mut">›</span></button>` : ''}
+    <button class="setrow" style="margin-top:10px" data-act="send-invite" data-gid="${esc(g.id)}"><div><b>Share group link</b><small>WhatsApp, Telegram, or copy the link</small></div><span class="mut">›</span></button>
     <div id="am-results">${addResults(g)}</div>
     <p class="hint" style="margin-top:16px">Anyone with the group link can join. Their name shows here once they join.</p></div>`;
 }
 function mailRow(g) {
   const q = ui.amQ.trim();
-  return EMAIL_RE.test(q) ? `<button class="setrow" style="margin-top:10px" data-act="am-email" data-gid="${g.id}" data-email="${esc(q)}"><div><b>Invite ${esc(q)} by email</b><small>Opens your mail app with the group link</small></div><span class="mut">›</span></button>` : '';
+  return EMAIL_RE.test(q) ? `<button class="setrow" style="margin-top:10px" data-act="am-email" data-gid="${esc(g.id)}" data-email="${esc(q)}"><div><b>Invite ${esc(q)} by email</b><small>Opens your mail app with the group link</small></div><span class="mut">›</span></button>` : '';
 }
 function addResults(g) {
   const q = ui.amQ.trim(), ql = q.toLowerCase(), isEmail = EMAIL_RE.test(q);
   const fr = friends().filter((p) => !g.memberUids.includes(p.id) && (!ql || isEmail || p.name.toLowerCase().includes(ql)));
-  const list = fr.map((p) => `<div class="person">${av(p.id)}<div class="n">${esc(p.name)}</div><button class="chip pri" data-act="am-add" data-gid="${g.id}" data-id="${p.id}">Add</button></div>`).join('');
+  const list = fr.map((p) => `<div class="person">${av(p.id)}<div class="n">${esc(p.name)}</div><button class="chip pri" data-act="am-add" data-gid="${esc(g.id)}" data-id="${esc(p.id)}">Add</button></div>`).join('');
   const none = q && !isEmail && !fr.length ? `<p class="hint" style="text-align:left;margin-top:10px">No friend called “${esc(q)}”. Type their full email to invite them.</p>` : '';
   return (fr.length ? `<div class="lbl">Friends from your groups</div>${list}` : '') + none;
 }
@@ -512,7 +512,7 @@ function syncErrorText(code) {
 function vWhiteboard(g) {
   return `<div class="page sheet">${topBack('Whiteboard')}
     <div class="mut center" style="font-size:13px">${esc(g.name)}</div>
-    <textarea class="input wb" data-in="wb" data-gid="${g.id}" placeholder="Notes for this group: addresses, booking codes, Wi-Fi passwords, who brings what…">${esc(g.whiteboard)}</textarea>
+    <textarea class="input wb" data-in="wb" data-gid="${esc(g.id)}" placeholder="Notes for this group: addresses, booking codes, Wi-Fi passwords, who brings what…">${esc(g.whiteboard)}</textarea>
     <div class="hint">Saved automatically.</div></div>`;
 }
 
@@ -555,8 +555,8 @@ function vTotals(g) {
   const sel = months[t.sel] || months[5];
   return `<div class="page sheet">${topBack('Totals')}
     <div class="mut center" style="font-size:13px">${esc(groupTitle(g))}</div>
-    <div class="seg" style="margin-top:12px">${periods.map(([k, l]) => `<button class="${t.period === k ? 'on' : ''}" data-act="tot-period" data-gid="${g.id}" data-p="${k}">${l}</button>`).join('')}</div>
-    ${curs.length > 1 ? `<div class="chips">${curs.map((c) => `<button class="chip ${c === t.cur ? 'pri' : ''}" data-act="tot-cur" data-gid="${g.id}" data-c="${c}">${c}</button>`).join('')}</div>` : ''}
+    <div class="seg" style="margin-top:12px">${periods.map(([k, l]) => `<button class="${t.period === k ? 'on' : ''}" data-act="tot-period" data-gid="${esc(g.id)}" data-p="${k}">${l}</button>`).join('')}</div>
+    ${curs.length > 1 ? `<div class="chips">${curs.map((c) => `<button class="chip ${c === t.cur ? 'pri' : ''}" data-act="tot-cur" data-gid="${esc(g.id)}" data-c="${esc(c)}">${c}</button>`).join('')}</div>` : ''}
     <div class="stats">
       <div class="stat"><small>Group spending</small><b>${fmt(spent, t.cur)}</b></div>
       <div class="stat"><small>Your share</small><b>${fmt(share, t.cur)}</b></div>
@@ -564,11 +564,11 @@ function vTotals(g) {
       <div class="stat"><small>Expenses</small><b>${list.length}</b></div>
     </div>
     <div class="lbl">By category</div>
-    ${cats.length ? cats.map(([c, v]) => `<div class="hbar"><div class="hbar-top"><span>${c} ${esc(catName(c))}</span><b>${fmt(v, t.cur)}</b></div><div class="track"><span style="width:${Math.max(2, (v / catMax) * 100)}%"></span></div></div>`).join('')
+    ${cats.length ? cats.map(([c, v]) => `<div class="hbar"><div class="hbar-top"><span>${esc(c)} ${esc(catName(c))}</span><b>${fmt(v, t.cur)}</b></div><div class="track"><span style="width:${Math.max(2, (v / catMax) * 100)}%"></span></div></div>`).join('')
       : '<div class="hint" style="text-align:left">No expenses in this period.</div>'}
     <div class="lbl">Group spending by month</div>
     <div class="readout"><span class="mut">${new Date(sel.k + '-01T00:00').toLocaleString('en-US', { month: 'long', year: 'numeric' })}</span><b>${fmt(sel.v, t.cur)}</b></div>
-    <div class="bars" role="img" aria-label="Group spending for the last six months">${months.map((m, i) => `<button class="bar ${m === sel ? 'on' : ''}" data-act="tot-month" data-gid="${g.id}" data-i="${i}" aria-label="${m.label}: ${fmt(m.v, t.cur)}"><div class="col"><span style="height:${m.v ? Math.max(3, (m.v / mMax) * 100) : 0}%"></span></div><small>${m.label}</small></button>`).join('')}</div>
+    <div class="bars" role="img" aria-label="Group spending for the last six months">${months.map((m, i) => `<button class="bar ${m === sel ? 'on' : ''}" data-act="tot-month" data-gid="${esc(g.id)}" data-i="${i}" aria-label="${m.label}: ${fmt(m.v, t.cur)}"><div class="col"><span style="height:${m.v ? Math.max(3, (m.v / mMax) * 100) : 0}%"></span></div><small>${m.label}</small></button>`).join('')}</div>
     <div class="hint" style="margin-top:6px">Tap a month to see its total. All periods count only ${t.cur} expenses.</div></div>`;
 }
 
@@ -628,16 +628,16 @@ function vExpense() {
   const withRow = '';
   const rcp = d.method === 'receipt' && d.receipt;
   const scanCard = !d.id && !d.receipt ? `<button class="scan-card" data-act="scan-open"><span style="font-size:24px" aria-hidden="true">🧾</span><span class="mid"><b>Scan receipt</b><small>Photo of the bill. We list the items for you.</small></span><span aria-hidden="true">›</span></button>` : '';
-  const rRow = d.receipt ? `<button class="boxrow" style="width:100%;margin-top:12px" data-act="go" data-to="#/expense/receipt"><span>Receipt items (${d.receipt.items.length})${rcp ? '' : ' <span class="mut">not used: pick “Items” in the split</span>'}</span><b class="pos">Edit</b></button>` : '';
+  const rRow = d.receipt ? `<button class="boxrow" style="width:100%;margin-top:12px" data-act="go" data-to="#/expense/receipt"><span>Receipt items (${esc(d.receipt.items.length)})${rcp ? '' : ' <span class="mut">not used: pick “Items” in the split</span>'}</span><b class="pos">Edit</b></button>` : '';
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit expense' : 'Add expense'}</h1><button class="act" data-act="save-expense">Save</button></div>
     ${scanCard}<div class="boxrow" style="margin-top:4px"><span class="mut">With you and</span>${d.id || choices.length < 2 ? `<b>${esc(label(g))}</b>`
       : `<select data-in="x-group">${choices.map((x) => opt(x.id, label(x), d.groupId)).join('')}</select>`}</div>
     ${withRow}
-    <div class="field" style="margin-top:10px"><div class="tile pick"><span>${d.category}</span><select data-in="d" data-k="category" data-re="1" aria-label="Category">${cats.map((c) => opt(c.e, `${c.e} ${c.n}`, d.category)).join('')}</select></div>
+    <div class="field" style="margin-top:10px"><div class="tile pick"><span>${esc(d.category)}</span><select data-in="d" data-k="category" data-re="1" aria-label="Category">${cats.map((c) => opt(c.e, `${c.e} ${c.n}`, d.category)).join('')}</select></div>
       <input data-in="d" data-k="desc" value="${esc(d.desc)}" placeholder="What was it for?" maxlength="60" autocomplete="off"></div>
     <div class="field"><div class="tile cur"><select data-in="x-cur" aria-label="Currency">${curOpts(d.currency)}</select></div>
       ${rcp ? `<input class="big" value="${esc(toInput(d.receipt.total, d.currency))}" readonly aria-label="Amount from the receipt">` : `<input class="big" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off">`}</div>
-    <div class="sentence">Paid by <button class="chip pri" data-act="go" data-to="#/expense/split">${esc(payer)}</button> and split <button class="chip pri" data-act="go" data-to="${rcp ? '#/expense/receipt/assign' : '#/expense/split'}">${METHODS.find((x) => x[0] === d.method)[2]}</button></div>
+    <div class="sentence">Paid by <button class="chip pri" data-act="go" data-to="#/expense/split">${esc(payer)}</button> and split <button class="chip pri" data-act="go" data-to="${esc(rcp ? '#/expense/receipt/assign' : '#/expense/split')}">${METHODS.find((x) => x[0] === d.method)[2]}</button></div>
     <div class="hint ${h.err ? 'err' : ''}" id="x-hint">${esc(h.text)}</div>${rRow}
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
     <div class="tools" style="margin-top:8px"><label>↻<select data-in="d" data-k="repeat">${Object.entries(REPEATS).map(([k, v]) => opt(k, v, d.repeat)).join('')}</select></label></div>
@@ -668,19 +668,19 @@ function vExpenseView() {
   const date = new Date(e.date + 'T00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
   const cutoff = photoCutoff();
   const tiles = (d.photos || []).map((p, i) => {
-    const inner = p.data ? `<img src="${p.data}" alt="Photo ${i + 1}" data-act="view-photo" data-i="${i}">`
+    const inner = p.data ? `<img src="${photoSrc(p.data)}" alt="Photo ${i + 1}" data-act="view-photo" data-i="${i}">`
       : !p.loaded ? '\u2026' : photoExpired(p, cutoff) ? 'Removed after 12 months' : 'Not on this phone yet';
     return `<div class="ph-tile">${inner}</div>`;
   }).join('');
-  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Expense</h1><button class="icon-btn" data-act="edit-expense" data-id="${e.id}" aria-label="Edit expense">${I.pencil}</button></div>
-    <div class="row" style="border-bottom:0"><div class="tile">${e.category || '🧾'}</div><div class="mid"><b>${esc(e.desc)}</b><small>${date} \u00b7 ${esc(catName(e.category))}</small></div></div>
+  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Expense</h1><button class="icon-btn" data-act="edit-expense" data-id="${esc(e.id)}" aria-label="Edit expense">${I.pencil}</button></div>
+    <div class="row" style="border-bottom:0"><div class="tile">${esc(e.category || '🧾')}</div><div class="mid"><b>${esc(e.desc)}</b><small>${date} \u00b7 ${esc(catName(e.category))}</small></div></div>
     <div class="hero"><span class="big">${fmt(e.amount, cur)}</span></div>
     <div class="lbl">Paid by</div>${youFirst(e.payers).map(prow).join('')}
     <div class="lbl">Split \u00b7 ${method}</div>${youFirst(e.shares).map(prow).join('')}
     ${e.note ? `<div class="lbl">Note</div><div>${esc(e.note)}</div>` : ''}
-    ${e.repeat && e.repeat !== 'none' ? `<div class="lbl">Repeat</div><div>${REPEATS[e.repeat] || e.repeat}</div>` : ''}
+    ${e.repeat && e.repeat !== 'none' ? `<div class="lbl">Repeat</div><div>${esc(REPEATS[e.repeat] || e.repeat)}</div>` : ''}
     ${tiles ? `<div class="lbl">Photos (${d.photos.length} of ${MAX_PHOTOS})</div><div class="ph-strip">${tiles}</div>` : ''}
-    ${e.receipt ? `<button class="boxrow" style="width:100%;margin-top:12px" data-act="view-receipt" data-id="${e.id}"><span>Receipt items (${e.receipt.items.length})</span><b class="pos">View</b></button>` : ''}
+    ${e.receipt ? `<button class="boxrow" style="width:100%;margin-top:12px" data-act="view-receipt" data-id="${esc(e.id)}"><span>Receipt items (${esc(e.receipt.items.length)})</span><b class="pos">View</b></button>` : ''}
   </div>`;
 }
 function vSplit() {
@@ -693,11 +693,11 @@ function vSplit() {
   const equal = d.method === 'equal';
   const master = equal ? `<button class="person master" data-act="x-all"><div class="n mut">${ticked} of ${m.length} ticked</div><span class="pick">${all ? 'Deselect all' : 'Select all'}</span><div class="check ${all ? 'on' : none ? '' : 'some'}">${all ? '✓' : none ? '' : '–'}</div></button>` : '';
   const people = list.map((id) => equal
-    ? `<button class="person" data-act="x-inc" data-id="${id}">${av(id)}<div class="n">${who(id)}${tag(id)}</div><div class="amt" data-share="${id}"></div><div class="check ${d.inc[id] !== false ? 'on' : ''}">✓</div></button>`
-    : `<label class="person">${av(id)}<div class="n">${who(id)}${tag(id)}<small data-share="${id}"></small></div><input class="num" data-in="x-val" data-id="${id}" value="${esc(d.vals[id] ?? '')}" placeholder="${ph}" inputmode="decimal" autocomplete="off"></label>`).join('');
-  const multi = d.payerMode === 'multi' ? m.map((id) => `<label class="person">${av(id)}<div class="n">${esc(nm(id))}</div><input class="num" data-in="x-pay" data-id="${id}" value="${esc(d.payAmts[id] ?? '')}" placeholder="0" inputmode="decimal" autocomplete="off"></label>`).join('') : '';
+    ? `<button class="person" data-act="x-inc" data-id="${esc(id)}">${av(id)}<div class="n">${who(id)}${tag(id)}</div><div class="amt" data-share="${esc(id)}"></div><div class="check ${d.inc[id] !== false ? 'on' : ''}">✓</div></button>`
+    : `<label class="person">${av(id)}<div class="n">${who(id)}${tag(id)}<small data-share="${esc(id)}"></small></div><input class="num" data-in="x-val" data-id="${esc(id)}" value="${esc(d.vals[id] ?? '')}" placeholder="${ph}" inputmode="decimal" autocomplete="off"></label>`).join('');
+  const multi = d.payerMode === 'multi' ? m.map((id) => `<label class="person">${av(id)}<div class="n">${esc(nm(id))}</div><input class="num" data-in="x-pay" data-id="${esc(id)}" value="${esc(d.payAmts[id] ?? '')}" placeholder="0" inputmode="decimal" autocomplete="off"></label>`).join('') : '';
   const help = { equal: 'Tick who shares this cost.', exact: 'Type how much each person owes.', percent: 'Type each person’s percentage. Must total 100.', shares: 'Type shares, e.g. 2 nights = 2 shares.', adjust: 'Type who owes extra. The rest is split equally.' }[d.method];
-  const presets = d.method === 'equal' ? `<div class="chips wrap">${S.settings.presets.map((p) => `<button class="chip" data-act="x-preset" data-id="${p.id}">${esc(p.name)}</button>`).join('')}
+  const presets = d.method === 'equal' ? `<div class="chips wrap">${S.settings.presets.map((p) => `<button class="chip" data-act="x-preset" data-id="${esc(p.id)}">${esc(p.name)}</button>`).join('')}
       <button class="chip" data-act="x-preset-save">+ Save as preset</button></div>` : '';
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button class="act" data-act="back" ${equal && none ? 'disabled' : ''}>Done</button></div>
     <div class="boxrow"><span class="mut">Paid by</span><select data-in="x-payer">${m.map((id) => opt(id, nm(id), d.payerMode === 'single' ? d.payerId : '')).join('')}${opt('*', 'Multiple people', d.payerMode === 'multi' ? '*' : '')}</select></div>
@@ -832,7 +832,7 @@ function vReceiptAssign() {
   const rows = r.items.map((i, k) => {
     const all = list.every((id) => i.who.includes(id));
     return `<div class="rassign"><div class="rhead"><b>${esc(i.name)}${i.qty > 1 ? ` ×${i.qty}` : ''}</b><b>${fmt(i.amount, cur)}</b></div><div class="chips wrap" style="margin:6px 0 0">
-      ${list.map((id) => `<button class="chip pchip ${i.who.includes(id) ? 'on' : ''}" aria-pressed="${i.who.includes(id)}" data-act="r-who" data-i="${k}" data-id="${id}">${short(id)}</button>`).join('')}
+      ${list.map((id) => `<button class="chip pchip ${i.who.includes(id) ? 'on' : ''}" aria-pressed="${i.who.includes(id)}" data-act="r-who" data-i="${k}" data-id="${esc(id)}">${short(id)}</button>`).join('')}
       <button class="chip pchip ${all ? 'on' : ''}" aria-pressed="${all}" data-act="r-who-all" data-i="${k}">All</button>
       ${i.who.length > 1 ? '<span class="mut" style="font-size:12px;align-self:center">shared</span>' : ''}</div></div>`;
   }).join('');
@@ -896,7 +896,7 @@ async function loadDraftPhotos(gid) {
 function photoStrip(d, help = '') {
   const cutoff = photoCutoff();
   const tiles = d.photos.map((p, i) => {
-    const inner = p.data ? `<img src="${p.data}" alt="Photo ${i + 1}" data-act="view-photo" data-i="${i}">`
+    const inner = p.data ? `<img src="${photoSrc(p.data)}" alt="Photo ${i + 1}" data-act="view-photo" data-i="${i}">`
       : !p.loaded ? '…' : photoExpired(p, cutoff) ? 'Removed after 12 months' : 'Not on this phone yet';
     return `<div class="ph-tile">${inner}<button class="ph-x" data-act="photo-remove" data-i="${i}" aria-label="Remove photo ${i + 1}">×</button></div>`;
   }).join('');
@@ -945,11 +945,11 @@ function vPaymentView() {
   const date = new Date(p.date + 'T00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
   const cutoff = photoCutoff();
   const tiles = (d.photos || []).map((ph, i) => {
-    const inner = ph.data ? `<img src="${ph.data}" alt="Photo ${i + 1}" data-act="view-photo" data-i="${i}">`
+    const inner = ph.data ? `<img src="${photoSrc(ph.data)}" alt="Photo ${i + 1}" data-act="view-photo" data-i="${i}">`
       : !ph.loaded ? '…' : photoExpired(ph, cutoff) ? 'Removed after 12 months' : 'Not on this phone yet';
     return `<div class="ph-tile">${inner}</div>`;
   }).join('');
-  return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Payment</h1><button type="button" class="icon-btn right" data-act="edit-payment" data-id="${p.id}" aria-label="Edit payment">${I.pencil}</button></div>
+  return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Payment</h1><button type="button" class="icon-btn right" data-act="edit-payment" data-id="${esc(p.id)}" aria-label="Edit payment">${I.pencil}</button></div>
     <div class="row" style="border-bottom:0"><div class="tile" aria-hidden="true">💸</div><div class="mid"><b>${esc(nm(p.from))} paid ${p.to === S.me ? 'you' : esc(nm(p.to))}</b><small>${date}${g ? ` · ${esc(groupTitle(g))}` : ''}</small></div></div>
     <div class="hero"><span class="big">${fmt(p.amount, p.currency)}</span></div>
     <div class="lbl">From</div>${prow(p.from)}
@@ -1038,9 +1038,9 @@ function vActivity() {
             : im.kind === 'owe' ? `Total ${fmt(im.total, im.currency)} · You owe ${fmt(-im.diff, im.currency)}`
               : im.kind === 'even' ? `You paid ${fmt(im.paid, im.currency)} · No balance`
                 : `Total ${fmt(im.total, im.currency)} · Not involved`;
-      const inner = `<div class="tile" aria-hidden="true">${e.category || '🧾'}</div><div class="act-body"><div class="act-title">${title}</div><div class="act-detail ${im.tone}">${detail}</div>${when ? `<small>${when}</small>` : ''}</div>`;
+      const inner = `<div class="tile" aria-hidden="true">${esc(e.category || '🧾')}</div><div class="act-body"><div class="act-title">${title}</div><div class="act-detail ${im.tone}">${detail}</div>${when ? `<small>${when}</small>` : ''}</div>`;
       return a.deleted ? `<div class="act-item act-row is-del">${inner}</div>`
-        : `<button type="button" class="act-item act-row" data-act="view-expense" data-id="${e.id}">${inner}</button>`;
+        : `<button type="button" class="act-item act-row" data-act="view-expense" data-id="${esc(e.id)}">${inner}</button>`;
     }
     const p = a.item, im = a.impact;
     const fromL = nm(p.from), toL = p.to === S.me ? 'you' : nm(p.to);
@@ -1053,7 +1053,7 @@ function vActivity() {
           : `${fmt(im.amount, im.currency)} · Not involved`;
     const inner = `<div class="tile" aria-hidden="true">💸</div><div class="act-body"><div class="act-title">${title}</div><div class="act-detail ${im.tone}">${detail}</div>${when ? `<small>${when}</small>` : ''}</div>`;
     return a.deleted ? `<div class="act-item act-row is-del">${inner}</div>`
-      : `<button type="button" class="act-item act-row" data-act="view-payment" data-id="${p.id}">${inner}</button>`;
+      : `<button type="button" class="act-item act-row" data-act="view-payment" data-id="${esc(p.id)}">${inner}</button>`;
   }).join('');
   return `<div class="page"><div class="top"><h1>Recent activity</h1></div>${rows || `<div class="empty"><b>Nothing yet</b>Changes you make will show up here.</div>`}</div>${tabs('activity')}`;
 }
@@ -1082,13 +1082,13 @@ function vAccount() {
 function vRates() {
   return `<div class="page sheet">${topBack('Exchange rates')}
     <p class="hint" style="text-align:left;margin:6px 0 10px">Type today’s rate for each currency you use. Split Pay does not fetch rates from the internet, so update them when they change.</p>
-    ${Object.keys(CUR).filter((c) => c !== BASE).map((c) => `<label class="setrow"><div><b>1 ${c}</b><small>= how many ${BASE}?</small></div><input class="num" style="width:140px" data-in="rate" data-c="${c}" value="${esc(S.settings.rates[c] ?? '')}" placeholder="${BASE}" inputmode="decimal" autocomplete="off"></label>`).join('')}
+    ${Object.keys(CUR).filter((c) => c !== BASE).map((c) => `<label class="setrow"><div><b>1 ${c}</b><small>= how many ${BASE}?</small></div><input class="num" style="width:140px" data-in="rate" data-c="${esc(c)}" value="${esc(S.settings.rates[c] ?? '')}" placeholder="${BASE}" inputmode="decimal" autocomplete="off"></label>`).join('')}
     <div class="hint" style="margin-top:12px">Used by “Show all in ${S.settings.currency}” on the Balances screen.</div></div>`;
 }
 function vCategories() {
   const cats = S.settings.categories;
   return `<div class="page sheet">${topBack('Categories')}
-    ${cats.map((c, i) => `<div class="person"><div class="tile">${c.e}</div><div class="n">${esc(c.n)}</div>${cats.length > 1 ? `<button class="chip" data-act="cat-del" data-i="${i}">Remove</button>` : ''}</div>`).join('')}
+    ${cats.map((c, i) => `<div class="person"><div class="tile">${esc(c.e)}</div><div class="n">${esc(c.n)}</div>${cats.length > 1 ? `<button class="chip" data-act="cat-del" data-i="${i}">Remove</button>` : ''}</div>`).join('')}
     <div class="lbl">Add a category</div>
     <div class="inline"><input class="input emoji" id="cat-e" placeholder="🎤" maxlength="4" autocomplete="off"><input class="input" id="cat-n" placeholder="Name, e.g. Karaoke" maxlength="20"><button class="chip pri" data-act="cat-add">Add</button></div>
     <div class="hint" style="margin-top:10px">Removing a category does not change old expenses.</div></div>`;
@@ -1096,7 +1096,7 @@ function vCategories() {
 function vPresets() {
   const ps = S.settings.presets;
   return `<div class="page sheet">${topBack('People presets')}
-    ${ps.map((p) => `<div class="person"><div class="n">${esc(p.name)}<small>${p.ids.map((id) => esc(nm(id))).join(', ')}</small></div><button class="chip" data-act="preset-del" data-id="${p.id}">Remove</button></div>`).join('')
+    ${ps.map((p) => `<div class="person"><div class="n">${esc(p.name)}<small>${p.ids.map((id) => esc(nm(id))).join(', ')}</small></div><button class="chip" data-act="preset-del" data-id="${esc(p.id)}">Remove</button></div>`).join('')
       || '<div class="empty"><b>No presets yet</b>In “Adjust split”, tick the usual people and tap “Save as preset”.</div>'}</div>`;
 }
 function vLockSetup() {
@@ -1118,6 +1118,13 @@ function vLockSetup() {
 }
 
 // ---------------------------------------------------------------- router
+/** The open expense or payment was deleted elsewhere: close it and say so. */
+function leaveDeleted(d) {
+  ui.draft = null; ui.fromView = false; ui.viewer = null;
+  history.replaceState(null, '', `#/g/${d.groupId}`);
+  render();
+  toast(d.type === 'payment' ? 'This payment was deleted.' : 'This expense was deleted.');
+}
 function render() {
   document.documentElement.dataset.theme = S?.settings?.theme || 'dark';
   document.querySelector('meta[name=theme-color]').content = S?.settings?.theme === 'light' ? '#F6F7F2' : '#0E0F11';
@@ -1134,12 +1141,17 @@ function render() {
   if (ui.locked) { $app.innerHTML = vLock(); document.getElementById('lock-pin')?.focus(); return; }
   const parts = location.hash.replace(/^#\/?/, '').split('/');
   const d = ui.draft;
+  // Someone deleted the item you are looking at: back to its group, not an empty edit form.
+  const viewing = parts[1] === 'view' && d?.id && d.type === parts[0]
+    ? viewState(d.type === 'payment' ? S.payments : S.expenses, d.id) : '';
+  if (viewing === 'deleted') { leaveDeleted(d); return; }
   let html;
-  if (parts[0] === 'expense' && d?.type === 'expense' && group(d.groupId)) {
-    html = parts[1] === 'split' ? vSplit() : parts[1] === 'view' && d.id && S.expenses.some((x) => x.id === d.id && !x.deleted) ? vExpenseView() : parts[1] === 'receipt' && d.receipt ? (parts[2] === 'assign' ? vReceiptAssign() : vReceipt()) : vExpense();
+  if (viewing === 'missing') html = '<div class="boot">Split Pay</div>'; // still loading
+  else if (parts[0] === 'expense' && d?.type === 'expense' && group(d.groupId)) {
+    html = parts[1] === 'split' ? vSplit() : parts[1] === 'view' && d.id ? vExpenseView() : parts[1] === 'receipt' && d.receipt ? (parts[2] === 'assign' ? vReceiptAssign() : vReceipt()) : vExpense();
   }
   else if (parts[0] === 'payment' && d?.type === 'payment' && group(d.groupId)) {
-    html = parts[1] === 'view' && d.id && S.payments.some((x) => x.id === d.id && !x.deleted) ? vPaymentView() : vPayment();
+    html = parts[1] === 'view' && d.id ? vPaymentView() : vPayment();
   }
   else if (parts[0] === 'new-group' && d?.type === 'group') html = vNewGroup();
   else if (parts[0] === 'g' && group(parts[1])) {
@@ -1160,7 +1172,7 @@ function render() {
   }
   if (ui.viewer) {
     const v = ui.viewer, n = v.list.length;
-    html += `<div class="viewer" data-act="close-viewer"><img src="${v.list[v.i]}" alt="Photo ${v.i + 1} of ${n}">
+    html += `<div class="viewer" data-act="close-viewer"><img src="${photoSrc(v.list[v.i])}" alt="Photo ${v.i + 1} of ${n}">
       <div class="vbar">${n > 1 ? `<button data-act="viewer-step" data-d="-1" aria-label="Previous photo">‹</button><b>${v.i + 1} of ${n}</b><button data-act="viewer-step" data-d="1" aria-label="Next photo">›</button>` : ''}
         <button data-act="viewer-share">Share</button></div>
       <span>${n > 1 ? 'Swipe for the next photo · ' : ''}Tap the photo to close</span></div>`;
@@ -1480,6 +1492,7 @@ const actions = {
     if (c.payErr) return toast(c.payErr);
     const g = group(d.groupId);
     // A new photo always gets a new ID, so shared groups upload it once.
+    if (d.id && viewState(S.expenses, d.id) !== 'ok') return leaveDeleted(d);
     const { photos, removed } = await savePhotos(d, d.id && S.expenses.find((x) => x.id === d.id));
     const date = d.date || today();
     const rec = { groupId: d.groupId, desc, category: d.category, amount: c.amount, currency: d.currency, date, note: d.note.trim(), payers: c.payers, shares: c.shares,
@@ -1530,6 +1543,7 @@ const actions = {
     const d = ui.draft, amount = parseAmt(d.amountStr, d.currency);
     if (d.from === d.to) return toast('Pick two different people.');
     if (!amount) return toast('Enter an amount.');
+    if (d.id && viewState(S.payments, d.id) !== 'ok') return leaveDeleted(d);
     const { photos, removed } = await savePhotos(d, d.id && S.payments.find((x) => x.id === d.id));
     const rec = { groupId: d.groupId, from: d.from, to: d.to, amount, currency: d.currency, date: d.date || today(), note: d.note.trim(), photos, updatedAt: nowIso(), updatedBy: S.me, deleted: false };
     if (d.id) Object.assign(S.payments.find((x) => x.id === d.id), { ...rec, edited: true });

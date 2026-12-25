@@ -1,10 +1,10 @@
-# Split Pay: handoff (state on 24 Dec 2026)
+# Split Pay: handoff (state on 25 Dec 2026)
 
 Short summary for a new chat. Read this instead of the old conversation. Agent rules: [../AGENTS.md](../AGENTS.md). Saved decisions: [PROJECT-MEMORY.md](PROJECT-MEMORY.md).
 
 ## Where things are
 - Code: `C:\Claude\split-pay` (GitHub `Raymondgio/split-pay`, branch `main`). Live: https://raymondgio.github.io/split-pay/
-- Live version: **2.4.2** (offline cache `split-pay-v14`, receipt reader cache `split-pay-ocr-tess7.0.0`), merged 15 Dec (PR #3). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
+- Live version: **2.4.3** once its PR is merged (offline cache `split-pay-v15`, receipt reader cache `split-pay-ocr-tess7.0.0`). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
 - Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Email/Password auth.
 - Main files: `app/web/app.js` (screens, actions), `sync.js` (Firestore), `model.js` (pure logic, tested), `media.js` (photos), `styles.css`, `sw.js`, `firestore.rules`.
 - Release notes: `docs/releases/"dd-Mmm vX.Y.Z.md"`, one per push. 2.0 design: `docs/08-central-db.md`.
@@ -17,6 +17,7 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 - 2.4.0 (11 Dec, PR #3): Scan receipt (Tesseract.js on the phone + Rust text parser), check/edit items, who had what, split by receipt items; amounts like "45.000" read right.
 - 2.4.1 (23 Dec): expense view mode — tap an expense for read-only details with who paid and who shares it by name; the pencil opens the existing edit form; photos open from the view.
 - 2.4.2 (24 Dec): stay on group page on reload; payment view mode (tap a payment for read-only details, pencil opens Edit payment); detailed Recent Activity built from synced expenses and payments plus local group events, showing personal paid/owed/received amounts and tap-to-view.
+- 2.4.3 (25 Dec): shared text is always shown as plain text (`esc`, `photoSrc` in `model.js`); items deleted while open send you back to the group; repeat copies show as added.
 
 ## Open items
 - **Raymond must publish `firestore.rules`** (2.2: members may delete photos). Console → Firestore → Rules → paste whole file → Publish.
