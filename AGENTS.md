@@ -36,7 +36,8 @@ Data (2.0+): `groups2/{gid}` with sub-collections `items` and `photos`; every pe
 - Rust tests: `cargo test --manifest-path app/core/Cargo.toml`
 - After changing Rust: `app/build.ps1` (tests, then builds `wasm32-unknown-unknown` and copies to `app/web/core.wasm`)
 - Run locally: serve `app/` over HTTP, e.g. `python -m http.server 8767 --directory app`, then open `http://localhost:8767/web/?fake` to use the pretend Firebase. Two tabs = two phones. `fakeVerify('a@b.co')` marks an email as verified.
-- Deploy: every push to `main` runs `.github/workflows/pages.yml` (Rust tests, then publish `app/web` to GitHub Pages). A failed test keeps the old live app.
+- CI: every pull request runs `.github/workflows/test.yml` (JS syntax check, Rust and JS tests). Merge only when it is green.
+- Deploy: every push to `main` runs `.github/workflows/pages.yml` (the same tests, then publish `app/web` to GitHub Pages). A failed test keeps the old live app.
 
 ## Release checklist (one per push to main)
 
