@@ -1,6 +1,6 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
-import { derive, sigs, overlay, pending, itemDoc, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expenseImpact, paymentImpact, itemAction, activityFeed } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -172,6 +172,95 @@ test('group people include past members still named in expenses', () => {
   const v = derive(rawData(), A, {});
   const g = { ...v.groups[0], memberIds: [A] };
   assert.deepEqual(groupPeople(g, [...v.expenses, ...v.payments]), [A, B, S2]);
+});
+
+test('expenseImpact covers all states and claimed invite slots', () => {
+  assert.deepEqual(
+    expenseImpact({ amount: 300, currency: 'IDR', payers: [{ id: A, amount: 300 }], shares: [{ id: A, amount: 100 }, { id: B, amount: 200 }] }, A),
+    { total: 300, currency: 'IDR', paid: 300, owed: 100, diff: 200, kind: 'lent', tone: 'pos' }
+  );
+  assert.deepEqual(
+    expenseImpact({ amount: 300, currency: 'IDR', payers: [{ id: A, amount: 50 }, { id: B, amount: 250 }], shares: [{ id: A, amount: 150 }, { id: B, amount: 150 }] }, A),
+    { total: 300, currency: 'IDR', paid: 50, owed: 150, diff: -100, kind: 'paid_owe', tone: 'neg' }
+  );
+  assert.deepEqual(
+    expenseImpact({ amount: 200, currency: 'IDR', payers: [{ id: B, amount: 200 }], shares: [{ id: A, amount: 80 }, { id: B, amount: 120 }] }, A),
+    { total: 200, currency: 'IDR', paid: 0, owed: 80, diff: -80, kind: 'owe', tone: 'neg' }
+  );
+  assert.deepEqual(
+    expenseImpact({ amount: 100, currency: 'IDR', payers: [{ id: A, amount: 100 }], shares: [{ id: A, amount: 100 }] }, A),
+    { total: 100, currency: 'IDR', paid: 100, owed: 100, diff: 0, kind: 'even', tone: 'mut' }
+  );
+  assert.deepEqual(
+    expenseImpact({ amount: 100, currency: 'IDR', payers: [{ id: B, amount: 100 }], shares: [{ id: C, amount: 100 }] }, A),
+    { total: 100, currency: 'IDR', paid: 0, owed: 0, diff: 0, kind: 'none', tone: 'mut' }
+  );
+  assert.deepEqual(
+    expenseImpact({ amount: 100, currency: 'IDR', deleted: true, payers: [{ id: A, amount: 100 }], shares: [{ id: B, amount: 100 }] }, A),
+    { total: 100, currency: 'IDR', paid: 100, owed: 0, diff: 100, kind: 'deleted', tone: 'mut' }
+  );
+  // Claimed slot resolves to account B before computing impact.
+  const v = derive(rawData(), B, {});
+  assert.equal(expenseImpact(v.expenses[0], B).kind, 'owe');
+  assert.equal(expenseImpact(v.expenses[0], B).diff, -100);
+});
+
+test('paymentImpact covers all states and claimed invite slots', () => {
+  assert.deepEqual(
+    paymentImpact({ from: A, to: B, amount: 50000, currency: 'IDR' }, A),
+    { amount: 50000, currency: 'IDR', kind: 'paid', tone: 'pos' }
+  );
+  assert.deepEqual(
+    paymentImpact({ from: B, to: A, amount: 50000, currency: 'IDR' }, A),
+    { amount: 50000, currency: 'IDR', kind: 'received', tone: 'pos' }
+  );
+  assert.deepEqual(
+    paymentImpact({ from: B, to: C, amount: 50000, currency: 'IDR' }, A),
+    { amount: 50000, currency: 'IDR', kind: 'none', tone: 'mut' }
+  );
+  assert.deepEqual(
+    paymentImpact({ from: A, to: B, amount: 50000, currency: 'IDR', deleted: true }, A),
+    { amount: 50000, currency: 'IDR', kind: 'deleted', tone: 'mut' }
+  );
+  // Claimed slot S1 resolves to B before computing impact.
+  const v = derive(rawData(), B, {});
+  assert.equal(paymentImpact(v.payments[0], B).kind, 'paid');
+  assert.equal(paymentImpact(v.payments[0], A).kind, 'received');
+});
+
+test('activityFeed merges, sorts, detects edits/deletes, filters groups and legacy item logs, and respects limit', () => {
+  assert.equal(itemAction({ deleted: true, createdAt: '2026-12-07T09:00:00Z', updatedAt: '2026-12-07T09:01:00Z' }), 'deleted');
+  assert.equal(itemAction({ edited: true, createdBy: A, updatedBy: A }), 'edited');
+  assert.equal(itemAction({ createdBy: A, updatedBy: B }), 'edited');
+  assert.equal(itemAction({ createdAt: '2026-12-07T09:00:00Z', updatedAt: '2026-12-07T09:05:00Z' }), 'edited');
+  assert.equal(itemAction({ createdBy: A, updatedBy: A, createdAt: '2026-12-07T09:00:00Z', updatedAt: '2026-12-07T09:00:30Z' }), 'added');
+
+  const state = {
+    groups: [{ id: 'g1', name: 'Bali', deleted: false }, { id: 'g2', name: 'Old', deleted: true }],
+    expenses: [
+      { id: 'e1', groupId: 'g1', desc: 'Dinner', amount: 300, currency: 'IDR', payers: [{ id: A, amount: 300 }], shares: [{ id: A, amount: 100 }, { id: B, amount: 200 }], createdBy: A, updatedBy: A, createdAt: '2026-12-07T10:00:00Z', updatedAt: '2026-12-07T10:00:10Z' },
+      { id: 'e2', groupId: 'g1', desc: 'Deleted', amount: 50, currency: 'IDR', deleted: true, payers: [{ id: A, amount: 50 }], shares: [{ id: B, amount: 50 }], createdBy: A, updatedBy: B, updatedAt: '2026-12-07T12:00:00Z' },
+      { id: 'e3', groupId: 'g2', desc: 'Hidden', amount: 10, currency: 'IDR', payers: [{ id: A, amount: 10 }], shares: [{ id: A, amount: 10 }], updatedAt: '2026-12-07T15:00:00Z' },
+    ],
+    payments: [
+      { id: 'p1', groupId: 'g1', from: B, to: A, amount: 100, currency: 'IDR', createdBy: B, updatedBy: B, edited: true, createdAt: '2026-12-07T11:00:00Z', updatedAt: '2026-12-07T11:00:05Z' },
+    ],
+    activity: [
+      { id: 'ev1', kind: 'event', ts: '2026-12-07T13:00:00Z', text: 'You joined a group.' },
+      { id: 'ev2', ts: '2026-12-07T09:00:00Z', text: 'You created the group “Bali”.' },
+      { id: 'ev3', ts: '2026-12-07T09:30:00Z', text: 'You added Nico to “Bali”.' },
+      { id: 'ev4', ts: '2026-12-07T10:01:00Z', text: 'You added “Dinner” (IDR 300) in “Bali”.' },
+      { id: 'ev5', ts: '2026-12-07T11:01:00Z', text: 'Juju added a payment of IDR in “Bali”.' },
+    ],
+  };
+  const feed = activityFeed(state, A);
+  assert.deepEqual(feed.map((x) => x.id), ['ev1', 'e2', 'p1', 'e1', 'ev3', 'ev2']);
+  assert.equal(feed[1].action, 'deleted');
+  assert.equal(feed[2].action, 'edited');
+  assert.equal(feed[2].impact.kind, 'received');
+  assert.equal(feed[3].action, 'added');
+  assert.equal(feed[3].impact.kind, 'lent');
+  assert.equal(activityFeed(state, A, 2).length, 2);
 });
 
 console.log(`\n${n} tests passed`);

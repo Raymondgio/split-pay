@@ -1,10 +1,10 @@
-# Split Pay: handoff (state on 23 Dec 2026)
+# Split Pay: handoff (state on 24 Dec 2026)
 
 Short summary for a new chat. Read this instead of the old conversation. Agent rules: [../AGENTS.md](../AGENTS.md). Saved decisions: [PROJECT-MEMORY.md](PROJECT-MEMORY.md).
 
 ## Where things are
 - Code: `C:\Claude\split-pay` (GitHub `Raymondgio/split-pay`, branch `main`). Live: https://raymondgio.github.io/split-pay/
-- Live version: **2.4.1** (offline cache `split-pay-v13`, receipt reader cache `split-pay-ocr-tess7.0.0`), merged 15 Dec (PR #3). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
+- Live version: **2.4.2** (offline cache `split-pay-v14`, receipt reader cache `split-pay-ocr-tess7.0.0`), merged 15 Dec (PR #3). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
 - Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Email/Password auth.
 - Main files: `app/web/app.js` (screens, actions), `sync.js` (Firestore), `model.js` (pure logic, tested), `media.js` (photos), `styles.css`, `sw.js`, `firestore.rules`.
 - Release notes: `docs/releases/"dd-Mmm vX.Y.Z.md"`, one per push. 2.0 design: `docs/08-central-db.md`.
@@ -16,12 +16,13 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 - 2.3.0 (9 Dec): Select all / Deselect all on Adjust split; pending invites not charged by default; "You (name)" first; Done disabled when nobody is ticked.
 - 2.4.0 (11 Dec, PR #3): Scan receipt (Tesseract.js on the phone + Rust text parser), check/edit items, who had what, split by receipt items; amounts like "45.000" read right.
 - 2.4.1 (23 Dec): expense view mode — tap an expense for read-only details with who paid and who shares it by name; the pencil opens the existing edit form; photos open from the view.
+- 2.4.2 (24 Dec): stay on group page on reload; payment view mode (tap a payment for read-only details, pencil opens Edit payment); detailed Recent Activity built from synced expenses and payments plus local group events, showing personal paid/owed/received amounts and tap-to-view.
 
 ## Open items
 - **Raymond must publish `firestore.rules`** (2.2: members may delete photos). Console → Firestore → Rules → paste whole file → Publish.
 - Receipt scan accuracy: clean restaurant bills are near perfect; crumpled, small or blue-ink receipts need manual edits (3 real receipts tested 12-14 Dec). Next idea: Gemini as main reader through a Rust Worker (needs Google AI Pro + API key, only after Raymond says go); Tesseract stays as offline fallback. The reader is swappable.
 - Real-phone tests not done yet: verify email (spam?), mail app invite, Android contact picker, camera/gallery, WebP on iPhone, swipe, Share.
-- Known gaps: no "reset group link" (needs rules change); any member can delete a group; reloading on a group page goes to Groups; 12-month cleanup runs only when a member opens the group.
+- Known gaps: no "reset group link" (needs rules change); any member can delete a group; 12-month cleanup runs only when a member opens the group.
 
 ## How we work (Raymond)
 - English replies. Ask questions one at a time with options and a recommendation. Show a wireframe before any change. Push only after Raymond says so. Never use his real account.
@@ -30,5 +31,5 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 ## Testing on this PC
 - `python -m http.server 8767 --bind 127.0.0.1 --directory C:\Claude\split-pay\app` → `http://localhost:8767/web/?fake` = pretend Firebase in localStorage; two tabs = two phones.
 - In test tabs: `document.startViewTransition = undefined; window.confirm = () => true;`. `fakeVerify('a@b.co')` marks an email verified.
-- Unit tests: `node app/dev/model.test.mjs` (13 tests), `node app/dev/core.test.mjs` (9, built wasm), `cargo test` in `app/core` (44). `gh` is not installed; check CI via the public GitHub API.
+- Unit tests: `node app/dev/model.test.mjs` (16 tests), `node app/dev/core.test.mjs` (9, built wasm), `cargo test` in `app/core` (44). `gh` is not installed; check CI via the public GitHub API.
 - PowerShell: use full paths with `[IO.File]` (a relative path once emptied `sw.js`); write commit messages to a file and use `git commit -F`.
