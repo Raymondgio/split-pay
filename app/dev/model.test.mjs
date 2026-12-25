@@ -1,6 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
-import { derive, sigs, overlay, pending, itemDoc, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expenseImpact, paymentImpact, itemAction, activityFeed } from '../web/model.js';
+import { readFileSync } from 'node:fs';
+import { derive, sigs, overlay, pending, itemDoc, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -261,6 +262,42 @@ test('activityFeed merges, sorts, detects edits/deletes, filters groups and lega
   assert.equal(feed[3].action, 'added');
   assert.equal(feed[3].impact.kind, 'lent');
   assert.equal(activityFeed(state, A, 2).length, 2);
+});
+
+test('shared text cannot become HTML', () => {
+  assert.equal(esc('<img src=x onerror="a()">\''), '&lt;img src=x onerror=&quot;a()&quot;&gt;&#39;');
+  assert.equal(photoSrc('data:image/webp;base64,AAAA'), 'data:image/webp;base64,AAAA');
+  assert.equal(photoSrc('data:image/png,"><script>'), 'data:image/png,&quot;&gt;&lt;script&gt;');
+  assert.equal(photoSrc('x" onerror="a()'), '');
+  assert.equal(photoSrc('https://tracker.example/p.png'), '');
+  assert.equal(safeCur('IDR'), 'IDR');
+  assert.equal(safeCur('<b>'), '???');
+});
+
+test('app.js never puts an ID, category or photo into HTML unescaped', () => {
+  const src = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const raw = [
+    ...(src.match(/data-(id|gid|from|to|cur|amount|c|share)="[^"\n]*?\$\{(?!esc\()[\w.]*(id|from|to|cur|amount|c)\}/g) || []),
+    ...(src.match(/src="\$\{(?!photoSrc\()/g) || []),
+    ...(src.match(/>\$\{(e|d|c)\.(category|e)\b[^}]*\}</g) || []),
+  ];
+  assert.deepEqual(raw, []);
+});
+
+test('deleted items are told apart from items not loaded yet', () => {
+  const list = [{ id: 'a' }, { id: 'b', deleted: true }];
+  assert.equal(viewState(list, 'a'), 'ok');
+  assert.equal(viewState(list, 'b'), 'deleted');
+  assert.equal(viewState(list, 'z'), 'missing');
+});
+
+test('a repeat copy of an edited expense counts as added', () => {
+  const old = { id: 'e1', date: '2026-11-25', edited: true, repeat: 'monthly', photos: [{ id: 'p' }], createdBy: B, updatedBy: B, payers: [{ id: A, amount: 1 }] };
+  const now = '2026-12-25T00:00:00Z';
+  const copy = repeatCopy(old, { id: 'r2', date: '2026-12-25', now, me: A });
+  assert.equal(itemAction(copy), 'added');
+  assert.deepEqual([copy.id, copy.date, copy.repeat, copy.photos, copy.createdBy, 'edited' in copy], ['r2', '2026-12-25', 'monthly', [], A, false]);
+  assert.notEqual(copy.payers, old.payers);
 });
 
 console.log(`\n${n} tests passed`);
