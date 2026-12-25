@@ -86,4 +86,23 @@ test('Korean BBQ bill: dot separators, 3-line name, Rp 0 item, 7 items', () => {
   assert.deepEqual([d.receipt.service, d.receipt.tax, d.receipt.total, d.derived], [47250, 72225, 794475, true]); // 7% service, 10% PB1 on subtotal + service
   assert.equal(core.receiptCheck(d.receipt).data.diff, 0);
 });
+test('rejects negative/overflow balances, unbalanced converted, bad receipt, and handles Unicode/DP OCR inputs', () => {
+  const half = 4611686018427387904; // 2^62, exact in float64
+  assert.equal(core.balances({ expenses: [{ currency: 'IDR', payers: [{ id: 'a', amount: -50 }, { id: 'b', amount: 50 }], shares: [] }] }).ok, false);
+  assert.equal(core.balances({ expenses: [{ currency: 'IDR', payers: [{ id: 'a', amount: half }, { id: 'b', amount: half }], shares: [{ id: 'a', amount: half }, { id: 'b', amount: half }] }] }).ok, false);
+  assert.equal(core.balancesConverted({
+    expenses: [{ currency: 'SGD', payers: [{ id: 'a', amount: 100 }], shares: [{ id: 'b', amount: 200 }] }],
+    fx: { target: 'IDR', rates: { IDR: 1000000, SGD: 12000000000 }, decimals: { IDR: 0, SGD: 2 } },
+  }).ok, false);
+  assert.equal(core.balancesConverted({
+    expenses: [{ currency: 'SGD', payers: [{ id: 'a', amount: 1e15 }], shares: [{ id: 'b', amount: 1e15 }] }],
+    fx: { target: 'IDR', rates: { IDR: 1000000, SGD: 1e15 }, decimals: { IDR: 0, SGD: 2 } },
+  }).ok, false);
+  assert.equal(core.receiptCheck({ ...bill, rounding: -9223372036854775808 }).ok, false);
+  const bigWho = Array.from({ length: 51 }, (_, i) => `p${i}`);
+  assert.equal(core.receiptCheck({ ...bill, items: [{ id: 'i1', amount: 100, who: bigWho }] }).ok, false);
+  const ocr = core.parseReceiptText('İx\n1.333.333\n1.333.333\n1.333.333\nSubtotal 1.000', 0);
+  assert.equal(ocr.ok, true);
+  assert.equal(ocr.data.corrected, 0);
+});
 console.log(`${n} tests passed`);

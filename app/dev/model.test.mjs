@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -80,7 +80,7 @@ test('a local edit is pending once, and survives a rebuild until Firestore has i
   view.groups[0].name = 'Bali 2026';
   view.expenses.push({ id: 'e2', groupId: 'g1', desc: 'Taxi', amount: 50, currency: 'IDR', payers: [{ id: A, amount: 50 }], shares: [{ id: A, amount: 50 }], deleted: false });
   let p = pending(view, mirror, sent, new Set(['g1']));
-  assert.deepEqual(p.items.map((x) => x.key).sort(), ['e1', 'e2']);
+  assert.deepEqual(p.items.map((x) => x.key).sort(), [itemKey('g1', 'e1'), itemKey('g1', 'e2')].sort());
   assert.equal(p.groups.length, 1);
   for (const x of [...p.items, ...p.groups]) sent[x.key] = x.sig;
   assert.equal(pending(view, mirror, sent, new Set(['g1'])).items.length, 0, 'not sent twice');
@@ -127,7 +127,7 @@ test('a refused change is dropped: the online version shows again', () => {
   const mirror = sigs(view);
   view.expenses[0].amount = 999;
   const next = derive(raw, A, {});
-  overlay(next, view, mirror, new Set(['e1']));
+  overlay(next, view, mirror, new Set([itemKey('g1', 'e1')]));
   assert.equal(next.expenses[0].amount, 300);
 });
 
@@ -266,8 +266,13 @@ test('activityFeed merges, sorts, detects edits/deletes, filters groups and lega
 
 test('shared text cannot become HTML', () => {
   assert.equal(esc('<img src=x onerror="a()">\''), '&lt;img src=x onerror=&quot;a()&quot;&gt;&#39;');
+  assert.equal(esc({ toString: null, valueOf: null }), '');
   assert.equal(photoSrc('data:image/webp;base64,AAAA'), 'data:image/webp;base64,AAAA');
-  assert.equal(photoSrc('data:image/png,"><script>'), 'data:image/png,&quot;&gt;&lt;script&gt;');
+  assert.equal(photoSrc('data:image/jpeg;base64,AAAA'), 'data:image/jpeg;base64,AAAA');
+  assert.equal(photoSrc('data:image/png;base64,AAAA'), 'data:image/png;base64,AAAA');
+  assert.equal(photoSrc('data:image/png,"><script>'), '');
+  assert.equal(photoSrc('data:image/svg+xml;base64,AAAA'), '');
+  assert.equal(isSafePhotoData('data:image/webp;base64,' + 'A'.repeat(250_000)), false);
   assert.equal(photoSrc('x" onerror="a()'), '');
   assert.equal(photoSrc('https://tracker.example/p.png'), '');
   assert.equal(safeCur('IDR'), 'IDR');
@@ -298,6 +303,171 @@ test('a repeat copy of an edited expense counts as added', () => {
   assert.equal(itemAction(copy), 'added');
   assert.deepEqual([copy.id, copy.date, copy.repeat, copy.photos, copy.createdBy, 'edited' in copy], ['r2', '2026-12-25', 'monthly', [], A, false]);
   assert.notEqual(copy.payers, old.payers);
+});
+
+test('cross-group colliding item IDs and g:<gid> IDs stay isolated in sigs, overlay, pending, and drop', () => {
+  const raw = rawData();
+  raw.groups.g2 = { ...raw.groups.g1, name: 'Second', slots: {}, claims: {} };
+  raw.items.g2 = {
+    e1: { ...raw.items.g1.e1, desc: 'Other group dinner' },
+    'g:g1': { ...raw.items.g1.e1, desc: 'Looks like group key' },
+  };
+  const v = derive(raw, A, {});
+  const m = sigs(v);
+  assert.notEqual(itemKey('g1', 'e1'), itemKey('g2', 'e1'));
+  assert.notEqual(groupKey('g1'), itemKey('g2', 'g:g1'));
+  assert.equal(pending(v, m, Object.create(null), new Set(['g1', 'g2'])).items.length, 0);
+  // Changing e1 in g2 keeps g1/e1 untouched on overlay and drop.
+  const prev = derive(raw, A, {});
+  prev.expenses.find((e) => e.groupId === 'g2' && e.id === 'e1').desc = 'Edited in g2';
+  const next = derive(raw, A, {});
+  overlay(next, prev, m, new Set([itemKey('g1', 'e1')]));
+  assert.equal(next.expenses.find((e) => e.groupId === 'g1' && e.id === 'e1').desc, 'Dinner');
+  assert.equal(next.expenses.find((e) => e.groupId === 'g2' && e.id === 'e1').desc, 'Edited in g2');
+  const p = pending(next, m, Object.create(null), new Set(['g1', 'g2']));
+  assert.deepEqual(p.items.map((x) => x.key), [itemKey('g2', 'e1')]);
+});
+
+test('derive resists constructor gid collision and isolates malformed group/item shapes', () => {
+  const raw = rawData();
+  raw.groups.constructor = { name: 'Trap', ownerUid: A, memberUids: [A], pastUids: [], slots: { bad: null }, claims: {} };
+  raw.items = { g1: raw.items.g1 }; // no own property 'constructor'
+  const origEntries = Object.entries;
+  const v1 = derive(raw, A, {});
+  assert.equal(Object.entries, origEntries);
+  assert.ok(v1.groups.some((g) => g.id === 'constructor'));
+  // Poisoned items: bad shapes, { toString: null, valueOf: null }, slash photoId, non-cloneable fn.
+  const evilObj = { toString: null, valueOf: null };
+  raw.items.g1.bad1 = { kind: 'expense', desc: 'Bad arrays', amount: 10, currency: 'IDR', payers: 'oops', shares: [null, { id: A, amount: 10 }], deleted: false };
+  raw.items.g1.bad2 = { kind: 'expense', desc: 'Bad photo at', amount: 10, currency: 'IDR', payers: [], shares: [], photos: [{ id: 'p1', at: evilObj }], deleted: false };
+  raw.items.g1.bad3 = { kind: 'expense', desc: 'Slash photo', amount: 10, currency: 'IDR', payers: [], shares: [], photoId: 'a/b', createdAt: evilObj, deleted: false };
+  raw.items.g1.bad4 = { kind: 'expense', desc: 'Fn field', amount: 10, currency: 'IDR', payers: [], shares: [], extra: { fn: () => {} }, deleted: false };
+  raw.items.g1.bad5 = null;
+  const v2 = derive(raw, A, {});
+  const e1 = v2.expenses.find((e) => e.id === 'bad1');
+  assert.deepEqual(e1.payers, []);
+  assert.deepEqual(e1.shares, [{ id: A, amount: 10 }]);
+  assert.deepEqual(v2.expenses.find((e) => e.id === 'bad2').photos, [{ id: 'p1', at: '' }]);
+  assert.deepEqual(v2.expenses.find((e) => e.id === 'bad3').photos, []);
+  assert.ok(v2.expenses.find((e) => e.id === 'bad4'));
+  assert.equal(v2.expenses.find((e) => e.id === 'bad5'), undefined);
+});
+
+test('addInterval and expandRepeats enforce ownership, live groups, valid dates, and total caps', () => {
+  assert.equal(addInterval('2026-02-30', 'weekly', 30), null);
+  assert.equal(addInterval('1900-01-01', 'weekly', 1), null);
+  assert.equal(addInterval('999999-01-01', 'weekly', 1), null);
+  assert.equal(addInterval('2026-12-01', 'hourly', 1), null);
+  assert.equal(addInterval(null, 'weekly', 1), null);
+  assert.equal(addInterval('2026-01-31', 'monthly', 31), '2026-02-28');
+
+  let seq = 0;
+  const makeId = () => `r_${++seq}`;
+  const state = {
+    groups: [{ id: 'g1', deleted: false }, { id: 'g2', deleted: true }],
+    expenses: [
+      { id: 'ok', groupId: 'g1', date: '2026-12-11', repeat: 'weekly', repeatDay: 11, createdBy: A, payers: [{ id: A, amount: 10 }], shares: [{ id: A, amount: 10 }], deleted: false },
+      { id: 'other', groupId: 'g1', date: '2026-12-01', repeat: 'weekly', createdBy: B, payers: [], shares: [], deleted: false },
+      { id: 'delg', groupId: 'g2', date: '2026-12-01', repeat: 'weekly', createdBy: A, payers: [], shares: [], deleted: false },
+      { id: 'badrep', groupId: 'g1', date: '2026-12-01', repeat: 'bogus', createdBy: A, payers: [], shares: [], deleted: false },
+      { id: 'baddate', groupId: 'g1', date: '999999-01-01', repeat: 'weekly', createdBy: A, payers: [], shares: [], deleted: false },
+      { id: 'old', groupId: 'g1', date: '1900-01-01', repeat: 'weekly', createdBy: A, payers: [], shares: [], deleted: false },
+      { id: 'far', groupId: 'g1', date: '0100-01-01', repeat: 'weekly', createdBy: A, payers: [], shares: [], deleted: false },
+      { id: 'nullDate', groupId: 'g1', date: null, repeat: 'weekly', createdBy: A, payers: [], shares: [], deleted: false },
+    ],
+  };
+  const made1 = expandRepeats(state, { me: A, today: '2026-12-25', now: () => '2026-12-25T00:00:00Z', makeId });
+  assert.equal(made1, 2);
+  assert.equal(state.expenses.find((e) => e.id === 'ok').repeat, 'none');
+  assert.equal(state.expenses.find((e) => e.id === 'other').repeat, 'weekly');
+
+  // 60-week backdated series stops at MAX_REPEAT_COPIES and clears repeat on the last copy so echoes cannot chain.
+  const back = {
+    groups: [{ id: 'g1', deleted: false }],
+    expenses: [{ id: 's1', groupId: 'g1', date: '2025-10-01', repeat: 'weekly', repeatDay: 1, createdBy: A, payers: [{ id: A, amount: 1 }], shares: [{ id: A, amount: 1 }], deleted: false }],
+  };
+  const made2 = expandRepeats(back, { me: A, today: '2026-12-25', now: () => '2026-12-25T00:00:00Z', makeId });
+  assert.equal(made2, MAX_REPEAT_COPIES);
+  assert.equal(back.expenses.at(-1).repeat, 'none');
+  assert.equal(expandRepeats(back, { me: A, today: '2026-12-25', now: () => '2026-12-25T00:00:00Z', makeId }), 0);
+
+  // Duplicate check is scoped by (groupId, id).
+  const dup = {
+    groups: [{ id: 'g1', deleted: false }, { id: 'g2', deleted: false }],
+    expenses: [
+      { id: 'x', groupId: 'g1', date: '2026-12-18', repeat: 'weekly', createdBy: A, payers: [], shares: [], deleted: false },
+      { id: 'fixed', groupId: 'g2', date: '2026-12-25', repeat: 'none', createdBy: A, payers: [], shares: [], deleted: false },
+    ],
+  };
+  assert.equal(expandRepeats(dup, { me: A, today: '2026-12-25', now: () => '2026-12-25T00:00:00Z', makeId: () => 'fixed' }), 1);
+});
+
+test('itemDocValid enforces basic itemOk rules and viewState scopes by groupId', () => {
+  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 100, currency: 'IDR', ids: [A] }), true);
+  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 100, currency: 'IDR', ids: [] }), false);
+  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 100, currency: 'IDR', ids: Array.from({ length: 51 }, (_, i) => 'u' + i) }), false);
+  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 0, currency: 'IDR', ids: [A] }), false);
+  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 1e16, currency: 'IDR', ids: [A] }), false);
+  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 100, currency: 'usd', ids: [A] }), false);
+
+  const list = [{ id: 'same', groupId: 'g1', deleted: true }, { id: 'same', groupId: 'g2', deleted: false }];
+  assert.equal(viewState(list, 'same', 'g1'), 'deleted');
+  assert.equal(viewState(list, 'same', 'g2'), 'ok');
+  assert.equal(viewState(list, 'same', 'g3'), 'missing');
+});
+
+test('csvCell neutralizes spreadsheet formulas for text cells while preserving numeric values', () => {
+  assert.equal(csvCell('=CMD("calc")'), '"\'=CMD(""calc"")"');
+  assert.equal(csvCell('+1+2'), "'+1+2");
+  assert.equal(csvCell('-100'), "'-100");
+  assert.equal(csvCell('@SUM(A1)'), "'@SUM(A1)");
+  assert.equal(csvCell('\t=1'), "'\t=1");
+  assert.equal(csvCell('\r=1'), '"\'\r=1"');
+  assert.equal(csvCell('  =1'), "'  =1");
+  assert.equal(csvCell({ toString: null, valueOf: null }), '');
+  assert.equal(csvCell('-50.00', { numeric: true }), '-50.00');
+  assert.equal(csvCell('Coffee, "hot"'), '"Coffee, ""hot"""');
+});
+
+test('mergeAmts, sumFor, expenseImpact, itemAction, activityFeed, photo helpers, and groupPeople handle hostile shapes', () => {
+  // mergeAmts avoids silent float64 rounding past MAX_SAFE_INTEGER.
+  const row = {
+    payers: [{ id: S1, amount: 4503599627370496 }, { id: A, amount: 4503599627370497 }],
+    shares: [{ id: A, amount: 10 }, { id: A, amount: 20 }],
+  };
+  renameInRow(row, S1, A);
+  assert.equal(Number.isNaN(row.payers[0].amount), true);
+  assert.equal(sumFor([{ id: A, amount: 10 }, null, { id: A, amount: 25 }], A), 35);
+  assert.equal(sumFor('bad', A), 0);
+
+  // expenseImpact rejects negative/unbalanced entries and activityFeed survives bad createdAt/payers.
+  assert.equal(expenseImpact({ amount: 1, currency: 'IDR', payers: [{ id: A, amount: -500 }, { id: B, amount: 500 }], shares: [] }, A).kind, 'invalid');
+  assert.equal(expenseImpact({ amount: 100, currency: 'IDR', payers: [{ id: A, amount: 100 }], shares: [{ id: A, amount: 50 }] }, A).kind, 'invalid');
+  assert.equal(expenseImpact({ amount: 100, currency: 'IDR', payers: 'oops', shares: [null] }, A).kind, 'invalid');
+  const evil = { toString: null, valueOf: null };
+  assert.equal(itemAction({ deleted: false, edited: false, createdBy: A, updatedBy: A, createdAt: evil, updatedAt: '2026-12-01T00:00:00Z' }), 'added');
+  const feed = activityFeed({
+    groups: [{ id: 'g1', deleted: false }],
+    expenses: [{ id: 'bad', groupId: 'g1', amount: 10, currency: 'IDR', payers: {}, shares: [null], createdAt: evil, deleted: false }],
+    payments: [],
+    activity: [],
+  }, A);
+  assert.equal(feed.length, 1);
+  assert.equal(feed[0].impact.kind, 'invalid');
+
+  // photoList rejects slash/oversized IDs and photoExpired rejects non-ISO timestamps.
+  assert.deepEqual(photoList({ photos: [{ id: 'a/b', at: '' }, { id: 'x'.repeat(65), at: '' }, { id: 'ok_1-2', at: '2025-01-01T00:00:00Z' }] }), [{ id: 'ok_1-2', at: '2025-01-01T00:00:00Z' }]);
+  assert.deepEqual(photoList({ photoId: 'bad/id' }), []);
+  assert.equal(photoExpired({ id: 'p1', at: '0' }, '2025-12-01T00:00:00Z'), false);
+  assert.equal(photoExpired({ id: 'p1', at: '2024-01-01T00:00:00Z' }, '2025-12-01T00:00:00Z'), true);
+  assert.deepEqual(groupPeople({ memberIds: [A] }, [{ payers: 'bad', shares: [null, { id: B, amount: 1 }] }, null]), [A, B]);
+});
+
+test('vJoin requires explicit confirmation and exposes join-go and join-cancel actions', () => {
+  const src = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  assert.equal(/setTimeout\([^)]*join-go/.test(src), false);
+  assert.equal(src.includes('data-act="join-go"'), true);
+  assert.equal(src.includes('data-act="join-cancel"'), true);
 });
 
 console.log(`\n${n} tests passed`);

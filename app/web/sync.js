@@ -2,21 +2,38 @@
 // This file listens to Firestore, builds the app's view with model.js, and writes changes back.
 // Firestore keeps its own offline cache, so the app works without signal and uploads later.
 import { firebaseConfig } from './firebase-config.js';
-import { derive, overlay, sigs, pending, itemDoc, groupEdit, inviteCode, newSlotId, isSlot, photoList, photoCutoff, photoExpired } from './model.js';
+import { derive, overlay, sigs, pending, itemDoc, itemDocValid, groupEdit, inviteCode, newSlotId, isSlot, itemKey, rowSig, photoList, photoCutoff, photoExpired, isSafePhotoId, isSafePhotoData } from './model.js';
 import { photoGet, photoPut, shrinkDataUrl } from './media.js';
 
 const CDN = 'https://www.gstatic.com/firebasejs/10.14.1';
 const G = 'groups2';
 let fb = null, loading = null, H = null;
+const dict = () => Object.create(null);
+const hasOwn = (o, k) => !!o && Object.hasOwn(o, k);
 
 /** Live status, read by the screens. profile: undefined = still loading, null = this account has no name yet. */
-export const sync = { user: null, ready: false, error: '', busy: '', profile: undefined, groupsReady: false };
+export const sync = { user: null, ready: false, error: '', busy: '', profile: undefined, groupsReady: false, groupState: dict() };
 
-/** hooks: getS(), setView(view), onUser(uid), saveQuiet(), rerender(soft), toast(msg), log(text), nm(id) */
+/** hooks: getS(), setView(view), onUser(uid), onRemoteSignOut(), saveQuiet(), rerender(soft), toast(msg), log(text), nm(id) */
 export function initSync(hooks) { H = hooks; }
 
 // Local test double (never on the real site): http://localhost…/web/?fake loads ../dev/fake-firebase.js.
 const FAKE = ['localhost', '127.0.0.1'].includes(location.hostname) && new URLSearchParams(location.search).has('fake');
+const authChannel = !FAKE && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('split-pay-auth') : null;
+if (authChannel) {
+  authChannel.onmessage = (ev) => {
+    if (ev.data?.type !== 'signout') return;
+    stopAll();
+    clearLocalSyncStorage();
+    closeDb().then(() => H?.onRemoteSignOut?.());
+  };
+}
+
+async function closeDb() {
+  const cur = fb;
+  fb = null; loading = null;
+  if (cur?.fs?.terminate && cur.db) { try { await cur.fs.terminate(cur.db); } catch {} }
+}
 
 async function load() {
   if (fb) return fb;
@@ -65,33 +82,82 @@ export async function recheckVerified() {
   return v;
 }
 export async function resetPassword(email) { const { auth, au } = await load(); await auth.sendPasswordResetEmail(au, cleanEmail(email)); }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Log out and wipe Firestore's copy on this phone, so the next person can't read it offline. */
 export async function signOut() {
   const { auth, au, fs, db } = await load();
   stopAll();
+  clearLocalSyncStorage();
+  authChannel?.postMessage({ type: 'signout' });
   await auth.signOut(au);
-  try { await fs.terminate(db); await fs.clearIndexedDbPersistence(db); } catch { /* another tab still has it open */ }
+  if (authChannel) await sleep(250);
+  let cacheCleared = false;
+  try { await fs.terminate(db); } catch {}
+  try { await fs.clearIndexedDbPersistence(db); cacheCleared = true; } catch {
+    await sleep(300);
+    try { await fs.clearIndexedDbPersistence(db); cacheCleared = true; } catch { cacheCleared = false; }
+  }
+  fb = null; loading = null;
+  return { cacheCleared };
 }
 
 // ------------------------------------------------------------- listening
-const raw = { groups: {}, items: {}, profiles: {} };
-let hints = {};
-let mirror = {};          // fingerprints of the last view built from Firestore
-const sent = {};          // fingerprints already written (waiting for Firestore to echo them)
-const drop = new Set();   // keys Firebase refused: show the online version again
+const MAX_WRITES_PER_MIN = 80;
+const MAX_AUTO_DELETES = 30;
+const MISSING_TTL_MS = 5 * 60_000;
+const raw = { groups: dict(), items: dict(), profiles: dict() };
+let hints = dict();
+let mirror = dict();        // fingerprints of the last view built from Firestore
+let sent = dict();          // fingerprints already written (waiting for Firestore to echo them)
+const drop = new Set();     // keys Firebase refused: show the online version again
+const refusedSigs = new Map(); // key -> { sig, until, count } to stop infinite rejected retries
+const writeTimes = [];
+let rateWarned = false;
+let anyNonPending = false;
+let sessionGen = 0;
+let sessionDeletes = 0;
+const cleanTimers = new Map();
+const missingPhotos = new Map();
+const deleteFailed = new Set();
 const subs = { groups: null, hints: null, items: new Map(), profiles: new Map() };
 let groupsPrimed = false;
 const itemsPrimed = new Set();
 
+function isSuppressed(key, sig) {
+  const r = refusedSigs.get(key);
+  return !!(r && r.sig === sig && Date.now() < r.until);
+}
+function canWrite() {
+  const cutoff = Date.now() - 60_000;
+  while (writeTimes.length && writeTimes[0] < cutoff) writeTimes.shift();
+  if (writeTimes.length >= MAX_WRITES_PER_MIN) return false;
+  writeTimes.push(Date.now());
+  return true;
+}
+
+function clearCleanTimer(id) {
+  const t = cleanTimers.get(id);
+  if (t) { clearTimeout(t); cleanTimers.delete(id); }
+}
+
 function stopAll() {
+  sessionGen++;
   subs.groups?.(); subs.hints?.();
   subs.groups = subs.hints = null;
   for (const u of subs.items.values()) u();
   for (const u of subs.profiles.values()) u();
+  for (const t of cleanTimers.values()) clearTimeout(t);
+  cleanTimers.clear();
+  fetching.clear(); missingPhotos.clear(); deleteFailed.clear();
+  sessionDeletes = 0;
   subs.items.clear(); subs.profiles.clear(); itemsPrimed.clear();
-  raw.groups = {}; raw.items = {}; raw.profiles = {}; hints = {};
+  raw.groups = dict(); raw.items = dict(); raw.profiles = dict(); hints = dict();
+  mirror = dict(); sent = dict();
+  drop.clear(); refusedSigs.clear(); writeTimes.length = 0;
+  rateWarned = false; anyNonPending = false;
   groupsPrimed = false;
   sync.groupsReady = false;
+  sync.groupState = dict();
   sync.profile = undefined;
 }
 
@@ -102,42 +168,56 @@ function onUser() {
   sync.error = '';
   if (!sync.user) { H.rerender(); return; }
   const me = sync.user.uid;
+  const gen = sessionGen;
   H.onUser(me);
   const S = H.getS();
-  mirror = S ? sigs(S) : {}; // what this phone saved last time counts as already online
+  mirror = S ? sigs(S) : dict(); // what this phone saved last time counts as already online
   const { fs, db } = fb;
   watchProfile(me);
   subs.hints = fs.onSnapshot(fs.collection(db, 'users', me, 'hints'), (snap) => {
-    hints = Object.fromEntries(snap.docs.map((d) => [d.id, d.data().text || '']));
+    if (gen !== sessionGen) return;
+    const nextHints = dict();
+    for (const d of snap.docs) nextHints[d.id] = d.data().text || '';
+    hints = nextHints;
     rebuild();
   }, () => {});
   const q = fs.query(fs.collection(db, G), fs.where('memberUids', 'array-contains', me));
   subs.groups = fs.onSnapshot(q, (snap) => {
+    if (gen !== sessionGen) return;
+    const hasPending = !!(snap.metadata?.hasPendingWrites || snap.docChanges().some((c) => c.doc.metadata?.hasPendingWrites));
     for (const ch of snap.docChanges()) {
       const id = ch.doc.id;
       if (ch.type === 'removed') {
-        delete raw.groups[id]; delete raw.items[id];
+        delete raw.groups[id]; delete raw.items[id]; delete sync.groupState[id];
+        clearCleanTimer(id);
         subs.items.get(id)?.(); subs.items.delete(id); itemsPrimed.delete(id);
         continue;
       }
       const d = data(ch.doc);
       if (ch.type === 'added' && groupsPrimed && !ch.doc.metadata.hasPendingWrites && d.ownerUid !== me) H.log(`You are now in “${d.name}”.`);
       raw.groups[id] = d;
+      if (d.deleted) {
+        clearCleanTimer(id); delete sync.groupState[id];
+        subs.items.get(id)?.(); subs.items.delete(id); itemsPrimed.delete(id); delete raw.items[id];
+        continue;
+      }
       if (!subs.items.has(id)) watchItems(id);
       for (const u of [...(d.memberUids || []), ...(d.pastUids || []), ...Object.values(d.claims || {})]) watchProfile(u);
     }
     groupsPrimed = true;
     sync.groupsReady = true;
     sync.error = '';
-    rebuild();
-  }, (err) => { sync.error = err.code || String(err); H.rerender(true); });
+    rebuild(hasPending);
+  }, (err) => { if (gen === sessionGen) { sync.error = err.code || String(err); H.rerender(true); } });
   H.rerender(true);
 }
 
 function watchProfile(uid) {
   if (!uid || subs.profiles.has(uid)) return;
   const { fs, db } = fb;
+  const gen = sessionGen;
   subs.profiles.set(uid, fs.onSnapshot(fs.doc(db, 'profiles', uid), (snap) => {
+    if (gen !== sessionGen) return;
     if (snap.exists()) raw.profiles[uid] = snap.data();
     else delete raw.profiles[uid];
     if (uid === sync.user?.uid) {
@@ -150,33 +230,70 @@ function watchProfile(uid) {
 
 function watchItems(gid) {
   const { fs, db } = fb;
+  const gen = sessionGen;
+  sync.groupState[gid] = 'loading';
   subs.items.set(gid, fs.onSnapshot(fs.collection(db, G, gid, 'items'), (snap) => {
-    const items = (raw.items[gid] ||= {});
+    if (gen !== sessionGen) return;
+    const items = (raw.items[gid] ||= dict());
+    const cutoff = photoCutoff();
+    const hasPending = !!(snap.metadata?.hasPendingWrites || snap.docChanges().some((c) => c.doc.metadata?.hasPendingWrites));
     for (const ch of snap.docChanges()) {
       if (ch.type === 'removed') { delete items[ch.doc.id]; continue; }
       const d = data(ch.doc);
       items[ch.doc.id] = d;
-      for (const p of photoList(d)) fetchPhoto(gid, p.id); // keep a copy, so it also shows offline
+      if (!d.deleted) {
+        for (const p of photoList(d)) if (!photoExpired(p, cutoff)) fetchPhoto(gid, p.id); // keep a copy, so it also shows offline
+      }
     }
-    if (!itemsPrimed.has(gid)) setTimeout(() => cleanOldPhotos(gid), 5000); // once per start, after things settle
+    if (!itemsPrimed.has(gid)) {
+      clearCleanTimer(gid);
+      cleanTimers.set(gid, setTimeout(() => { cleanTimers.delete(gid); cleanOldPhotos(gid, gen); }, 5000)); // once per start, after things settle
+    }
+    sync.groupState[gid] = 'ready';
     itemsPrimed.add(gid);
-    rebuild();
-  }, (err) => { sync.error = err.code || String(err); }));
+    rebuild(hasPending);
+  }, (err) => {
+    if (gen !== sessionGen) return;
+    sync.groupState[gid] = 'error';
+    sync.error = err.code || String(err);
+    H.rerender(true);
+  }));
 }
 
 let rebuildQueued = false;
-function rebuild() {
+function rebuild(fromPending = false) {
+  if (!fromPending) anyNonPending = true;
   if (rebuildQueued) return;
   rebuildQueued = true;
   queueMicrotask(() => {
     rebuildQueued = false;
+    const fromPendingEcho = !anyNonPending;
+    anyNonPending = false;
     if (!sync.user || !sync.groupsReady) return;
+    const prev = H.getS();
     const next = derive(raw, sync.user.uid, hints);
     const fresh = sigs(next);
-    overlay(next, H.getS(), mirror, drop); // keep changes made here that are not online yet
+    // Keep previously synced cached items for live groups whose items listener is still loading or errored.
+    if (prev) {
+      for (const g of next.groups) {
+        if (g.deleted || itemsPrimed.has(g.id)) continue;
+        for (const [list, nlist] of [[prev.expenses || [], next.expenses], [prev.payments || [], next.payments]]) {
+          for (const r of list) {
+            if (r.groupId !== g.id) continue;
+            const key = itemKey(r.groupId, r.id);
+            if (!hasOwn(mirror, key) || mirror[key] !== rowSig(r)) continue;
+            if (!nlist.some((x) => x.groupId === r.groupId && x.id === r.id)) {
+              nlist.push(r);
+              fresh[key] = mirror[key];
+            }
+          }
+        }
+      }
+    }
+    overlay(next, prev, mirror, drop); // keep changes made here that are not online yet
     drop.clear();
     mirror = fresh;
-    H.setView(next);
+    H.setView(next, { fromPendingEcho });
     push();
   });
 }
@@ -189,19 +306,41 @@ export function push() {
   const me = sync.user.uid, { fs, db } = fb;
   const { groups, items } = pending(S, mirror, sent, new Set(Object.keys(raw.groups)));
   for (const { key, sig, g } of groups) {
+    if (isSuppressed(key, sig)) continue;
+    if (!canWrite()) {
+      sync.error = 'rate-limited';
+      if (!rateWarned) { rateWarned = true; H.toast('Too many changes at once. Paused syncing for a minute.'); }
+      return;
+    }
     sent[key] = sig;
-    fs.updateDoc(fs.doc(db, G, g.id), { ...groupEdit(g), updatedAt: fs.serverTimestamp(), updatedBy: me }).catch((e) => refused(key, e));
+    fs.updateDoc(fs.doc(db, G, g.id), { ...groupEdit(g), updatedAt: fs.serverTimestamp(), updatedBy: me }).catch((e) => refused(key, sig, e));
   }
   for (const { key, sig, kind, row } of items) {
+    if (isSuppressed(key, sig)) continue;
+    const docData = itemDoc(row, kind, me);
+    if (!itemDocValid(docData)) {
+      refusedSigs.set(key, { sig, until: Infinity, count: 99 });
+      continue;
+    }
+    if (!canWrite()) {
+      sync.error = 'rate-limited';
+      if (!rateWarned) { rateWarned = true; H.toast('Too many changes at once. Paused syncing for a minute.'); }
+      return;
+    }
     sent[key] = sig;
-    fs.setDoc(fs.doc(db, G, row.groupId, 'items', row.id), { ...itemDoc(row, kind, me), updatedAt: fs.serverTimestamp() }).catch((e) => refused(key, e));
+    fs.setDoc(fs.doc(db, G, row.groupId, 'items', row.id), { ...docData, updatedAt: fs.serverTimestamp() }).catch((e) => refused(key, sig, e));
   }
   pushPhotos();
 }
-function refused(key, err) {
+function refused(key, sig, err) {
   delete sent[key];
   drop.add(key);
-  rebuild();
+  const code = err?.code || '';
+  const prev = refusedSigs.get(key);
+  const count = prev && prev.sig === sig ? prev.count + 1 : 1;
+  const perm = code === 'permission-denied' || code === 'invalid-argument' || count >= 3;
+  refusedSigs.set(key, { sig, count, until: perm ? Infinity : Date.now() + 2000 * (2 ** count) });
+  rebuild(true);
   fail(err);
 }
 function fail(err) {
@@ -240,7 +379,7 @@ export function createGroup({ name, type, friendUids = [], hintsList = [] }) {
 
 /** A group you share with this friend, needed as proof to add them elsewhere. */
 function sharedGroupWith(uid, notGid) {
-  return Object.entries(raw.groups).find(([id, d]) => id !== notGid && (d.memberUids || []).includes(me()) && (d.memberUids || []).includes(uid))?.[0];
+  return Object.entries(raw.groups).find(([id, d]) => id !== notGid && !d?.deleted && (d.memberUids || []).includes(me()) && (d.memberUids || []).includes(uid))?.[0];
 }
 export function addFriend(gid, uid) {
   const via = sharedGroupWith(uid, gid);
@@ -299,71 +438,140 @@ export { isSlot };
 // A photo lives at groups2/{gid}/photos/{photoId} as a small WebP/JPEG; an item lists up to 3 as
 // photos: [{ id, at }]. A photo is uploaded once and never edited. It is deleted online when it is
 // removed from its item, when the item is deleted, or 12 months after it was added (free-plan space).
-async function pushPhotos() {
-  const S = H.getS();
-  const { fs, db } = fb;
-  S.sync ||= { pushed: {} };
-  for (const r of [...S.expenses, ...S.payments]) {
-    if (r.deleted || !raw.groups[r.groupId]) continue;
-    for (const p of r.photos || []) {
-      if (S.sync.pushed['ph:' + p.id]) continue;
-      S.sync.pushed['ph:' + p.id] = true;
-      const data = await photoGet(p.id);
-      if (!data) { delete S.sync.pushed['ph:' + p.id]; continue; } // the photo lives on another phone
-      const small = await shrinkDataUrl(data);
-      if (!small) continue;
-      fs.setDoc(fs.doc(db, G, r.groupId, 'photos', p.id), { data: small, itemId: r.id, by: me(), updatedAt: new Date().toISOString() })
-        .catch((err) => { delete S.sync.pushed['ph:' + p.id]; fail(err); });
-    }
-  }
-  await H.saveQuiet();
+const LOCAL_PHOTOS_KEY = 'split-pay:local-photos';
+const localPhotos = new Set((() => { try { return JSON.parse(localStorage.getItem(LOCAL_PHOTOS_KEY)) || []; } catch { return []; } })());
+function saveLocalPhotos() { try { localStorage.setItem(LOCAL_PHOTOS_KEY, JSON.stringify([...localPhotos].slice(-500))); } catch { /* harmless */ } }
+const localPhotoKey = (uid, gid, photoId) => `${uid}:${gid}:${photoId}`;
+export function markLocalPhoto(gid, photoId) {
+  if (!sync.user || !gid || !isSafePhotoId(photoId)) return;
+  localPhotos.add(localPhotoKey(sync.user.uid, gid, photoId));
+  saveLocalPhotos();
 }
-/** Remove photos online (queued by Firestore when offline). Copies already on phones stay there. */
-export function deletePhotos(gid, ids) {
-  if (!fb || !ids.length) return;
-  const { fs, db } = fb;
-  for (const id of ids) {
-    gone.add(id);
-    // Forget it on failure (e.g. rules not published yet), so a later start tries again.
-    fs.deleteDoc(fs.doc(db, G, gid, 'photos', id)).catch(() => { gone.delete(id); saveGone(); });
-  }
-  saveGone();
+const isLocalPhoto = (uid, gid, photoId) => localPhotos.has(localPhotoKey(uid, gid, photoId));
+function unmarkLocalPhoto(uid, gid, photoId) {
+  if (localPhotos.delete(localPhotoKey(uid, gid, photoId))) saveLocalPhotos();
 }
-/** Photos older than 12 months: removed online by whichever member's app opens the group first. */
-function cleanOldPhotos(gid) {
-  const cutoff = photoCutoff();
-  const old = [];
-  for (const d of Object.values(raw.items[gid] || {})) {
-    for (const p of photoList(d)) if (photoExpired(p, cutoff) && !gone.has(p.id)) old.push(p.id);
-  }
-  // Deleted items' photos too, in case the phone that deleted the item was offline or on 2.1.
-  for (const d of Object.values(raw.items[gid] || {})) if (d.deleted) for (const p of photoList(d)) if (!gone.has(p.id)) old.push(p.id);
-  deletePhotos(gid, [...new Set(old)]);
-}
+
 /** Photo IDs this phone removed online, kept between starts so each is deleted (and never fetched) once. */
 const GONE_KEY = 'split-pay:photos-gone';
 const gone = new Set((() => { try { return JSON.parse(localStorage.getItem(GONE_KEY)) || []; } catch { return []; } })());
 function saveGone() { try { localStorage.setItem(GONE_KEY, JSON.stringify([...gone].slice(-5000))); } catch { /* storage full: harmless */ } }
 const fetching = new Map();
+
+export function clearLocalSyncStorage() {
+  gone.clear();
+  localPhotos.clear();
+  missingPhotos.clear();
+  deleteFailed.clear();
+  try { localStorage.removeItem(GONE_KEY); } catch {}
+  try { localStorage.removeItem(LOCAL_PHOTOS_KEY); } catch {}
+}
+
+async function pushPhotos() {
+  const S = H.getS();
+  if (!fb || !sync.user || !S) return;
+  const { fs, db } = fb;
+  const gen = sessionGen, uid = sync.user.uid, cutoff = photoCutoff();
+  S.sync ||= { pushed: {} };
+  for (const r of [...S.expenses, ...S.payments]) {
+    if (r.deleted || !hasOwn(raw.groups, r.groupId) || raw.groups[r.groupId]?.deleted) continue;
+    for (const p of r.photos || []) {
+      if (!isSafePhotoId(p.id) || !isLocalPhoto(uid, r.groupId, p.id) || gone.has(p.id) || photoExpired(p, cutoff)) continue;
+      if (S.sync.pushed['ph:' + p.id]) continue;
+      S.sync.pushed['ph:' + p.id] = true;
+      const data = await photoGet(p.id);
+      if (gen !== sessionGen || !fb || !sync.user || sync.user.uid !== uid) return;
+      if (!data) { delete S.sync.pushed['ph:' + p.id]; continue; } // the photo lives on another phone
+      const small = await shrinkDataUrl(data);
+      if (gen !== sessionGen || !fb || !sync.user || sync.user.uid !== uid) return;
+      if (!small || !isSafePhotoData(small, 200_000)) continue;
+      fs.setDoc(fs.doc(db, G, r.groupId, 'photos', p.id), { data: small, itemId: r.id, by: uid, updatedAt: new Date().toISOString() })
+        .then(() => { if (gen === sessionGen) unmarkLocalPhoto(uid, r.groupId, p.id); })
+        .catch((err) => { if (gen === sessionGen) { delete S.sync.pushed['ph:' + p.id]; fail(err); } });
+    }
+  }
+  if (gen === sessionGen) await H.saveQuiet();
+}
+/** Remove photos online (queued by Firestore when offline). Copies already on phones stay there. */
+export function deletePhotos(gid, ids) {
+  if (!fb || !Array.isArray(ids) || !ids.length) return;
+  const safeIds = ids.filter((id) => isSafePhotoId(id) && !deleteFailed.has(id));
+  if (!safeIds.length) return;
+  const { fs, db } = fb;
+  const gen = sessionGen;
+  for (const id of safeIds) {
+    gone.add(id);
+    // Remember failures for this session only (e.g. rules not published yet) so we do not retry-loop.
+    fs.deleteDoc(fs.doc(db, G, gid, 'photos', id)).catch(() => {
+      if (gen !== sessionGen) return;
+      gone.delete(id);
+      deleteFailed.add(id);
+      saveGone();
+    });
+  }
+  saveGone();
+}
+/** Photos older than 12 months: removed online by whichever member's app opens the group first. */
+function cleanOldPhotos(gid, gen = sessionGen) {
+  if (gen !== sessionGen || !hasOwn(raw.groups, gid) || raw.groups[gid]?.deleted || !hasOwn(raw.items, gid)) return;
+  const remaining = MAX_AUTO_DELETES - sessionDeletes;
+  if (remaining <= 0) return;
+  const cutoff = photoCutoff();
+  const activeRefs = new Set();
+  const allItems = Object.values(raw.items[gid]);
+  for (const d of allItems) {
+    if (d?.deleted) continue;
+    for (const p of photoList(d)) if (!photoExpired(p, cutoff)) activeRefs.add(p.id);
+  }
+  const old = [];
+  for (const d of allItems) {
+    for (const p of photoList(d)) {
+      if (activeRefs.has(p.id) || gone.has(p.id) || deleteFailed.has(p.id)) continue;
+      if (d?.deleted || photoExpired(p, cutoff)) old.push(p.id);
+    }
+  }
+  const batch = [...new Set(old)].slice(0, remaining);
+  if (!batch.length) return;
+  sessionDeletes += batch.length;
+  deletePhotos(gid, batch);
+}
 /** Get a receipt photo from Firebase and keep it on this phone. Returns the picture or null. */
 export function fetchPhoto(gid, photoId) {
-  if (!fb || !photoId) return Promise.resolve(null);
+  if (!fb || !sync.user || !isSafePhotoId(photoId)) return Promise.resolve(null);
+  const missUntil = missingPhotos.get(photoId);
+  if (missUntil && missUntil > Date.now()) return Promise.resolve(null);
   if (fetching.has(photoId)) return fetching.get(photoId);
+  const gen = sessionGen;
   const p = (async () => {
     const have = await photoGet(photoId);
-    if (have || gone.has(photoId)) return have || null; // gone: this app removed it online
-    // A missing photo may simply not be uploaded yet by the other phone: no mark, try again next time.
+    if (gen !== sessionGen) return null;
+    if (have) {
+      if (!isSafePhotoData(have)) return null;
+      const S = H.getS();
+      if (S) {
+        S.sync ||= { pushed: {} };
+        if (!S.sync.pushed['ph:' + photoId]) { S.sync.pushed['ph:' + photoId] = true; await H.saveQuiet(); }
+      }
+      return have;
+    }
+    if (gone.has(photoId)) return null; // gone: this app removed it online
+    // A missing photo may simply not be uploaded yet by the other phone: cache briefly to avoid read storms.
     const { fs, db } = fb;
     const snap = await fs.getDoc(fs.doc(db, G, gid, 'photos', photoId));
-    const d = snap.exists() ? snap.data().data : null;
-    if (d) {
-      await photoPut(photoId, d);
-      const S = H.getS();
-      if (S) { S.sync ||= { pushed: {} }; S.sync.pushed['ph:' + photoId] = true; await H.saveQuiet(); }
-      H.rerender(true);
+    if (gen !== sessionGen) return null;
+    if (!snap.exists()) {
+      missingPhotos.set(photoId, Date.now() + MISSING_TTL_MS);
+      return null;
     }
+    const d = snap.data()?.data;
+    if (!isSafePhotoData(d)) return null;
+    await photoPut(photoId, d);
+    if (gen !== sessionGen) return null;
+    const S = H.getS();
+    if (S) { S.sync ||= { pushed: {} }; S.sync.pushed['ph:' + photoId] = true; await H.saveQuiet(); }
+    H.rerender(true);
     return d;
-  })().catch(() => null).finally(() => fetching.delete(photoId));
+  })().catch(() => null).finally(() => { if (gen === sessionGen) fetching.delete(photoId); });
   fetching.set(photoId, p);
   return p;
 }
