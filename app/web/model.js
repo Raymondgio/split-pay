@@ -13,6 +13,29 @@ export const GROUP_EDIT = ['name', 'type', 'simplify', 'whiteboard', 'tripStart'
 const ROW_META = ['updatedAt', 'updatedBy', 'createdBy', 'ids', 'kind'];
 
 export const isSlot = (id) => typeof id === 'string' && id.startsWith('s_');
+const dict = () => Object.create(null);
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const str = (v) => (typeof v === 'string' ? v : '');
+const hasOwn = (o, k) => !!o && Object.hasOwn(o, k);
+
+function cloneSafe(v, depth = 0) {
+  if (depth > 20 || v === null || typeof v === 'function' || typeof v === 'symbol') return null;
+  if (typeof v !== 'object') return v;
+  if (typeof v.toDate === 'function') { try { return v.toDate().toISOString(); } catch { return ''; } }
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? '' : v.toISOString();
+  if (Array.isArray(v)) return v.map((x) => cloneSafe(x, depth + 1));
+  const out = {};
+  for (const k of Object.keys(v)) {
+    if (k === '__proto__') continue;
+    const val = v[k];
+    if (typeof val === 'function' || typeof val === 'symbol' || val === undefined) continue;
+    out[k] = cloneSafe(val, depth + 1);
+  }
+  return out;
+}
+function deepCopy(v) {
+  try { return structuredClone(v); } catch { return cloneSafe(v); }
+}
 
 const pickRandom = (alphabet, n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => alphabet[b % alphabet.length]).join('');
 /** 20 characters, no look-alikes; used for group and slot links. */
@@ -36,30 +59,36 @@ export function stable(v) {
 
 // ------------------------------------------------------------- slot aliases
 function mergeAmts(list, sw) {
+  if (!Array.isArray(list)) return [];
   const out = [];
-  for (const a of list || []) {
+  for (const a of list) {
+    if (!isObj(a)) continue;
     const id = sw(a.id), hit = out.find((x) => x.id === id);
     if (hit) hit.amount += a.amount; else out.push({ ...a, id });
   }
   return out;
 }
 function renameKeys(obj, from, to) {
-  if (!obj || typeof obj !== 'object' || !(from in obj)) return obj;
+  if (!isObj(obj) || !hasOwn(obj, from)) return obj;
   const out = { ...obj };
-  if (!(to in out)) out[to] = out[from];
+  if (!hasOwn(out, to)) out[to] = out[from];
   delete out[from];
   return out;
 }
 export function rowHas(row, pid) {
-  if (row.payers) return [...row.payers, ...row.shares].some((a) => a.id === pid) || row.input?.payerId === pid;
+  if (!isObj(row)) return false;
+  if (Array.isArray(row.payers) || Array.isArray(row.shares)) {
+    const items = [...(Array.isArray(row.payers) ? row.payers : []), ...(Array.isArray(row.shares) ? row.shares : [])];
+    return items.some((a) => isObj(a) && a.id === pid) || (isObj(row.input) && row.input.payerId === pid);
+  }
   return row.from === pid || row.to === pid;
 }
 export function renameInRow(row, from, to) {
   const sw = (id) => (id === from ? to : id);
-  if (row.payers) {
+  if (Array.isArray(row.payers) || Array.isArray(row.shares)) {
     row.payers = mergeAmts(row.payers, sw);
     row.shares = mergeAmts(row.shares, sw);
-    if (row.input) {
+    if (isObj(row.input)) {
       const i = row.input;
       i.payerId = sw(i.payerId);
       for (const k of ['inc', 'vals', 'payAmts', 'with']) i[k] = renameKeys(i[k], from, to);
@@ -83,8 +112,9 @@ export const PHOTO_KEEP_MONTHS = 12;
  * one `photoId`; it reads as one photo added when the expense was created.
  */
 export function photoList(row) {
-  if (Array.isArray(row.photos)) return row.photos.filter((p) => p && typeof p.id === 'string').slice(0, MAX_PHOTOS).map((p) => ({ id: p.id, at: String(p.at || '') }));
-  return row.photoId ? [{ id: row.photoId, at: String(row.createdAt || row.updatedAt || '') }] : [];
+  if (!isObj(row)) return [];
+  if (Array.isArray(row.photos)) return row.photos.filter((p) => isObj(p) && typeof p.id === 'string' && p.id && !p.id.includes('/')).slice(0, MAX_PHOTOS).map((p) => ({ id: p.id, at: str(p.at) }));
+  return typeof row.photoId === 'string' && row.photoId && !row.photoId.includes('/') ? [{ id: row.photoId, at: str(row.createdAt) || str(row.updatedAt) }] : [];
 }
 /** Start of the window: photos added before this are removed online. */
 export function photoCutoff(now = new Date()) {
@@ -96,40 +126,68 @@ export const photoExpired = (p, cutoff) => !!p.at && p.at < cutoff;
 export function derive(raw, me, hints = {}) {
   const groups = [], expenses = [], payments = [];
   const people = new Map();
+  const rawProfiles = isObj(raw?.profiles) ? raw.profiles : dict();
+  const rawGroups = isObj(raw?.groups) ? raw.groups : dict();
+  const rawItems = isObj(raw?.items) ? raw.items : dict();
+  const safeHints = isObj(hints) ? hints : dict();
   const profile = (u) => {
-    const p = raw.profiles[u];
+    const p = hasOwn(rawProfiles, u) && isObj(rawProfiles[u]) ? rawProfiles[u] : null;
     return p ? { id: u, name: p.name || 'Someone', color: p.color || '#888' } : { id: u, name: '…', color: '#888', loading: true };
   };
   people.set(me, profile(me));
-  for (const [gid, r] of Object.entries(raw.groups)) {
-    const slots = r.slots || {}, claims = r.claims || {};
-    const memberUids = r.memberUids || [], pastUids = r.pastUids || [];
-    const open = Object.keys(slots).filter((s) => !slots[s].revoked && !claims[s]).sort((a, b) => (slots[a].n || 0) - (slots[b].n || 0));
-    const g = { id: gid, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt), ownerUid: r.ownerUid || '', inviteCode: r.inviteCode || '',
-      slots, claims, memberUids, pastUids, memberIds: [...memberUids, ...open], shared: true };
-    for (const k of GROUP_EDIT) g[k] = r[k] ?? GROUP_DEFAULTS[k];
-    groups.push(g);
-    for (const u of [...memberUids, ...pastUids, ...Object.values(claims)]) if (!people.has(u)) people.set(u, profile(u));
-    for (const s of Object.keys(slots)) {
-      if (claims[s] || people.has(s)) continue;
-      people.set(s, { id: s, name: hints[s] || `Invite ${slots[s].n || '?'}`, color: '#5B6170', slot: true, pending: !slots[s].revoked, revoked: !!slots[s].revoked, hint: !!hints[s] });
-    }
-    for (const [id, d] of Object.entries(raw.items[gid] || {})) {
-      const { updatedAt, kind, ids, ...rest } = d; // a Timestamp can't be copied with structuredClone
-      const row = structuredClone(rest);
-      row.id = id; row.groupId = gid;
-      row.updatedAt = toIso(updatedAt);
-      row.updatedBy = d.updatedBy || '';
-      row.photos = photoList(row);
-      delete row.photoId;
-      for (const [from, to] of Object.entries(claims)) if (rowHas(row, from)) renameInRow(row, from, to);
-      (kind === 'payment' ? payments : expenses).push(row);
-    }
+  for (const [gid, r] of Object.entries(rawGroups)) {
+    try {
+      if (!isObj(r)) continue;
+      const slots = {};
+      if (isObj(r.slots)) {
+        for (const [s, sv] of Object.entries(r.slots)) if (isObj(sv)) slots[s] = sv;
+      }
+      const claims = {};
+      if (isObj(r.claims)) {
+        for (const [s, cv] of Object.entries(r.claims)) if (typeof cv === 'string' && cv) claims[s] = cv;
+      }
+      const memberUids = Array.isArray(r.memberUids) ? r.memberUids.filter((u) => typeof u === 'string') : [];
+      const pastUids = Array.isArray(r.pastUids) ? r.pastUids.filter((u) => typeof u === 'string') : [];
+      const open = Object.keys(slots).filter((s) => !slots[s].revoked && !hasOwn(claims, s)).sort((a, b) => (slots[a].n || 0) - (slots[b].n || 0));
+      const g = { id: gid, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt), ownerUid: str(r.ownerUid), inviteCode: str(r.inviteCode),
+        slots, claims, memberUids, pastUids, memberIds: [...memberUids, ...open], shared: true };
+      for (const k of GROUP_EDIT) g[k] = r[k] ?? GROUP_DEFAULTS[k];
+      groups.push(g);
+      for (const u of [...memberUids, ...pastUids, ...Object.values(claims)]) if (!people.has(u)) people.set(u, profile(u));
+      for (const s of Object.keys(slots)) {
+        if (hasOwn(claims, s) || people.has(s)) continue;
+        const hint = hasOwn(safeHints, s) && typeof safeHints[s] === 'string' ? safeHints[s] : '';
+        people.set(s, { id: s, name: hint || `Invite ${slots[s].n || '?'}`, color: '#5B6170', slot: true, pending: !slots[s].revoked, revoked: !!slots[s].revoked, hint: !!hint });
+      }
+      const groupItems = hasOwn(rawItems, gid) && isObj(rawItems[gid]) ? rawItems[gid] : dict();
+      for (const [id, d] of Object.entries(groupItems)) {
+        try {
+          if (!isObj(d)) continue;
+          const { updatedAt, kind, ids, ...rest } = d; // a Timestamp can't be copied with structuredClone
+          const row = deepCopy(rest);
+          if (!isObj(row)) continue;
+          row.id = id; row.groupId = gid;
+          row.updatedAt = toIso(updatedAt);
+          row.updatedBy = str(d.updatedBy);
+          row.photos = photoList(row);
+          delete row.photoId;
+          if (kind !== 'payment') {
+            row.payers = Array.isArray(row.payers) ? row.payers.filter((a) => isObj(a) && typeof a.id === 'string') : [];
+            row.shares = Array.isArray(row.shares) ? row.shares.filter((a) => isObj(a) && typeof a.id === 'string') : [];
+          }
+          for (const [from, to] of Object.entries(claims)) if (rowHas(row, from)) renameInRow(row, from, to);
+          (kind === 'payment' ? payments : expenses).push(row);
+        } catch { continue; }
+      }
+    } catch { continue; }
   }
   return { groups, people: [...people.values()], expenses, payments };
 }
 
 // ------------------------------------------------------ change detection
+export const groupKey = (gid) => 'g:' + encodeURIComponent(gid);
+export const itemKey = (gid, id) => `i:${encodeURIComponent(gid)}/${encodeURIComponent(id)}`;
+
 /** Fingerprint of what a person can change in a row (not who/when). */
 export function rowSig(row) {
   const o = {};
@@ -142,11 +200,11 @@ export function rowSig(row) {
 export const groupEdit = (g) => Object.fromEntries(GROUP_EDIT.map((k) => [k, g[k] ?? GROUP_DEFAULTS[k]]));
 export const groupSig = (g) => stable(groupEdit(g));
 
-/** Fingerprints of everything in a view: { 'g:<gid>': sig, '<itemId>': sig }. */
+/** Fingerprints of everything in a view: { 'g:<gid>': sig, 'i:<gid>/<itemId>': sig }. */
 export function sigs(view) {
-  const m = {};
-  for (const g of view.groups) m['g:' + g.id] = groupSig(g);
-  for (const r of [...view.expenses, ...view.payments]) m[r.id] = rowSig(r);
+  const m = dict();
+  for (const g of view.groups) m[groupKey(g.id)] = groupSig(g);
+  for (const r of [...view.expenses, ...view.payments]) m[itemKey(r.groupId, r.id)] = rowSig(r);
   return m;
 }
 
@@ -158,16 +216,17 @@ export function sigs(view) {
 export function overlay(next, prev, mirror, drop = new Set()) {
   if (!prev) return next;
   for (const g of prev.groups || []) {
-    const key = 'g:' + g.id;
-    if (mirror[key] === groupSig(g) || drop.has(key)) continue;
+    const key = groupKey(g.id);
+    if ((hasOwn(mirror, key) && mirror[key] === groupSig(g)) || drop.has(key)) continue;
     const n = next.groups.find((x) => x.id === g.id);
     if (n) Object.assign(n, groupEdit(g));
   }
   for (const [list, nlist] of [[prev.expenses || [], next.expenses], [prev.payments || [], next.payments]]) {
     for (const r of list) {
-      if (mirror[r.id] === rowSig(r) || drop.has(r.id)) continue;
+      const key = itemKey(r.groupId, r.id);
+      if ((hasOwn(mirror, key) && mirror[key] === rowSig(r)) || drop.has(key)) continue;
       if (!next.groups.some((g) => g.id === r.groupId)) continue; // group gone (left or removed)
-      const i = nlist.findIndex((x) => x.id === r.id);
+      const i = nlist.findIndex((x) => x.groupId === r.groupId && x.id === r.id);
       if (i >= 0) nlist[i] = r; else nlist.push(r);
     }
   }
@@ -178,13 +237,13 @@ export function overlay(next, prev, mirror, drop = new Set()) {
 export function pending(view, mirror, sent, onlineGroups) {
   const groups = [], items = [];
   for (const g of view.groups) {
-    const key = 'g:' + g.id, s = groupSig(g);
-    if (mirror[key] !== s && sent[key] !== s && onlineGroups.has(g.id)) groups.push({ key, sig: s, g });
+    const key = groupKey(g.id), s = groupSig(g);
+    if ((!hasOwn(mirror, key) || mirror[key] !== s) && (!hasOwn(sent, key) || sent[key] !== s) && onlineGroups.has(g.id)) groups.push({ key, sig: s, g });
   }
   for (const [kind, list] of [['expense', view.expenses], ['payment', view.payments]]) {
     for (const row of list) {
-      const s = rowSig(row);
-      if (mirror[row.id] !== s && sent[row.id] !== s && onlineGroups.has(row.groupId)) items.push({ key: row.id, sig: s, kind, row });
+      const key = itemKey(row.groupId, row.id), s = rowSig(row);
+      if ((!hasOwn(mirror, key) || mirror[key] !== s) && (!hasOwn(sent, key) || sent[key] !== s) && onlineGroups.has(row.groupId)) items.push({ key, sig: s, kind, row });
     }
   }
   return { groups, items };
@@ -195,10 +254,23 @@ export function itemDoc(row, kind, me) {
   const d = JSON.parse(JSON.stringify(row));
   for (const k of ROW_META) delete d[k];
   d.kind = kind;
-  d.ids = kind === 'payment' ? [...new Set([row.from, row.to])] : [...new Set([...row.payers, ...row.shares].map((a) => a.id))];
+  const rawIds = kind === 'payment'
+    ? [row.from, row.to]
+    : [...(Array.isArray(row.payers) ? row.payers : []), ...(Array.isArray(row.shares) ? row.shares : [])].map((a) => (isObj(a) ? a.id : ''));
+  d.ids = [...new Set(rawIds.filter((id) => typeof id === 'string' && id))];
   d.createdBy = row.createdBy || me;
   d.updatedBy = me;
   return d;
+}
+
+/** Basic client check matching firestore.rules itemOk, so malformed rows are never retried online. */
+export function itemDocValid(d) {
+  return isObj(d)
+    && (d.kind === 'expense' || d.kind === 'payment')
+    && typeof d.groupId === 'string' && d.groupId.length > 0
+    && Number.isInteger(d.amount) && d.amount > 0 && d.amount <= 1e15
+    && typeof d.currency === 'string' && /^[A-Z]{3}$/.test(d.currency)
+    && Array.isArray(d.ids) && d.ids.length >= 1 && d.ids.length <= 50;
 }
 
 /** People listed in a group's settings and balances: members, then anyone else its items name. */
@@ -277,13 +349,81 @@ export const photoSrc = (s) => (typeof s === 'string' && s.startsWith('data:imag
 export const safeCur = (c) => (/^[A-Z]{3}$/.test(c) ? c : '???');
 
 /** 'ok', 'deleted' (by anyone), or 'missing' (not loaded). */
-export function viewState(list, id) {
-  const row = (list || []).find((x) => x.id === id);
+export function viewState(list, id, groupId = null) {
+  const row = (list || []).find((x) => x.id === id && (groupId === null || x.groupId === groupId));
   return !row ? 'missing' : row.deleted ? 'deleted' : 'ok';
 }
 
 /** The next copy of a repeating expense: a new item, so no photos and no "edited" mark. */
 export function repeatCopy(row, { id, date, now, me }) {
-  const { edited, ...rest } = structuredClone(row);
+  const { edited, ...rest } = deepCopy(row);
   return { ...rest, id, date, createdAt: now, updatedAt: now, photos: [], createdBy: me, updatedBy: me };
+}
+
+// ---------------------------------------------------------------- repeats
+export const REPEAT_KINDS = new Set(['weekly', 'fortnightly', 'monthly', 'yearly']);
+export const MAX_REPEAT_COPIES = 24;
+const REPEAT_WINDOW_DAYS = 731;
+
+/** Parse a real YYYY-MM-DD calendar date in 2000..=2100 without rollover. */
+export function parseIsoDate(dateStr) {
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const t = new Date(Date.UTC(y, m - 1, d));
+  if (t.getUTCFullYear() !== y || t.getUTCMonth() !== m - 1 || t.getUTCDate() !== d) return null;
+  return { y, m, d };
+}
+
+export function addInterval(dateStr, rep, anchor) {
+  if (!REPEAT_KINDS.has(rep)) return null;
+  const p = parseIsoDate(dateStr);
+  if (!p) return null;
+  const { y, m, d } = p;
+  if (rep === 'weekly' || rep === 'fortnightly') {
+    const t = new Date(Date.UTC(y, m - 1, d));
+    t.setUTCDate(t.getUTCDate() + (rep === 'weekly' ? 7 : 14));
+    const ny = t.getUTCFullYear();
+    if (ny < 2000 || ny > 2100) return null;
+    return t.toISOString().slice(0, 10);
+  }
+  const mi = m - 1 + (rep === 'monthly' ? 1 : 12);
+  const ny = y + Math.floor(mi / 12), nmo = mi % 12;
+  if (ny < 2000 || ny > 2100) return null;
+  const dim = new Date(Date.UTC(ny, nmo + 1, 0)).getUTCDate();
+  const anchorDay = Number.isInteger(anchor) && anchor >= 1 && anchor <= 31 ? anchor : d;
+  return `${ny}-${String(nmo + 1).padStart(2, '0')}-${String(Math.min(anchorDay, dim)).padStart(2, '0')}`;
+}
+
+export function repeatMinDate(todayStr) {
+  const p = parseIsoDate(todayStr);
+  if (!p) return null;
+  const t = new Date(Date.UTC(p.y, p.m - 1, p.d));
+  t.setUTCDate(t.getUTCDate() - REPEAT_WINDOW_DAYS);
+  return t.toISOString().slice(0, 10);
+}
+
+/** Expand due repeating expenses owned by `me` in live groups, bounded per item and total. */
+export function expandRepeats(state, { me, today, now, makeId, maxPerItem = MAX_REPEAT_COPIES, maxTotal = MAX_REPEAT_COPIES }) {
+  const minDate = repeatMinDate(today);
+  if (!minDate) return 0;
+  const liveGroups = new Set((state.groups || []).filter((g) => isObj(g) && !g.deleted).map((g) => g.id));
+  let made = 0;
+  for (const e of [...(state.expenses || [])]) {
+    if (made >= maxTotal) break;
+    if (!isObj(e) || e.deleted || !REPEAT_KINDS.has(e.repeat) || !liveGroups.has(e.groupId) || e.createdBy !== me) continue;
+    if (!parseIsoDate(e.date) || e.date < minDate) continue;
+    let cur = e, n = 0, next = addInterval(cur.date, cur.repeat, cur.repeatDay);
+    while (next && next <= today && n < maxPerItem && made < maxTotal) {
+      const id = makeId(`${cur.id}|${next}`);
+      if (state.expenses.some((x) => isObj(x) && x.groupId === cur.groupId && x.id === id)) { cur.repeat = 'none'; cur.updatedAt = now(); break; }
+      const copy = repeatCopy(cur, { id, date: next, now: now(), me });
+      cur.repeat = 'none'; cur.updatedAt = now();
+      state.expenses.push(copy);
+      cur = copy; n++; made++;
+      next = addInterval(cur.date, cur.repeat, cur.repeatDay);
+    }
+    if (n > 0 && next && next <= today) { cur.repeat = 'none'; cur.updatedAt = now(); }
+  }
+  return made;
 }

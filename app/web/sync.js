@@ -2,7 +2,7 @@
 // This file listens to Firestore, builds the app's view with model.js, and writes changes back.
 // Firestore keeps its own offline cache, so the app works without signal and uploads later.
 import { firebaseConfig } from './firebase-config.js';
-import { derive, overlay, sigs, pending, itemDoc, groupEdit, inviteCode, newSlotId, isSlot, photoList, photoCutoff, photoExpired } from './model.js';
+import { derive, overlay, sigs, pending, itemDoc, itemDocValid, groupEdit, inviteCode, newSlotId, isSlot, photoList, photoCutoff, photoExpired } from './model.js';
 import { photoGet, photoPut, shrinkDataUrl } from './media.js';
 
 const CDN = 'https://www.gstatic.com/firebasejs/10.14.1';
@@ -74,14 +74,33 @@ export async function signOut() {
 }
 
 // ------------------------------------------------------------- listening
-const raw = { groups: {}, items: {}, profiles: {} };
-let hints = {};
-let mirror = {};          // fingerprints of the last view built from Firestore
-const sent = {};          // fingerprints already written (waiting for Firestore to echo them)
-const drop = new Set();   // keys Firebase refused: show the online version again
+const dict = () => Object.create(null);
+const hasOwn = (o, k) => !!o && Object.hasOwn(o, k);
+const MAX_WRITES_PER_MIN = 80;
+const raw = { groups: dict(), items: dict(), profiles: dict() };
+let hints = dict();
+let mirror = dict();        // fingerprints of the last view built from Firestore
+let sent = dict();          // fingerprints already written (waiting for Firestore to echo them)
+const drop = new Set();     // keys Firebase refused: show the online version again
+const refusedSigs = new Map(); // key -> { sig, until, count } to stop infinite rejected retries
+const writeTimes = [];
+let rateWarned = false;
+let anyNonPending = false;
 const subs = { groups: null, hints: null, items: new Map(), profiles: new Map() };
 let groupsPrimed = false;
 const itemsPrimed = new Set();
+
+function isSuppressed(key, sig) {
+  const r = refusedSigs.get(key);
+  return !!(r && r.sig === sig && Date.now() < r.until);
+}
+function canWrite() {
+  const cutoff = Date.now() - 60_000;
+  while (writeTimes.length && writeTimes[0] < cutoff) writeTimes.shift();
+  if (writeTimes.length >= MAX_WRITES_PER_MIN) return false;
+  writeTimes.push(Date.now());
+  return true;
+}
 
 function stopAll() {
   subs.groups?.(); subs.hints?.();
@@ -89,7 +108,10 @@ function stopAll() {
   for (const u of subs.items.values()) u();
   for (const u of subs.profiles.values()) u();
   subs.items.clear(); subs.profiles.clear(); itemsPrimed.clear();
-  raw.groups = {}; raw.items = {}; raw.profiles = {}; hints = {};
+  raw.groups = dict(); raw.items = dict(); raw.profiles = dict(); hints = dict();
+  mirror = dict(); sent = dict();
+  drop.clear(); refusedSigs.clear(); writeTimes.length = 0;
+  rateWarned = false; anyNonPending = false;
   groupsPrimed = false;
   sync.groupsReady = false;
   sync.profile = undefined;
@@ -104,15 +126,18 @@ function onUser() {
   const me = sync.user.uid;
   H.onUser(me);
   const S = H.getS();
-  mirror = S ? sigs(S) : {}; // what this phone saved last time counts as already online
+  mirror = S ? sigs(S) : dict(); // what this phone saved last time counts as already online
   const { fs, db } = fb;
   watchProfile(me);
   subs.hints = fs.onSnapshot(fs.collection(db, 'users', me, 'hints'), (snap) => {
-    hints = Object.fromEntries(snap.docs.map((d) => [d.id, d.data().text || '']));
+    const nextHints = dict();
+    for (const d of snap.docs) nextHints[d.id] = d.data().text || '';
+    hints = nextHints;
     rebuild();
   }, () => {});
   const q = fs.query(fs.collection(db, G), fs.where('memberUids', 'array-contains', me));
   subs.groups = fs.onSnapshot(q, (snap) => {
+    const hasPending = !!(snap.metadata?.hasPendingWrites || snap.docChanges().some((c) => c.doc.metadata?.hasPendingWrites));
     for (const ch of snap.docChanges()) {
       const id = ch.doc.id;
       if (ch.type === 'removed') {
@@ -123,13 +148,17 @@ function onUser() {
       const d = data(ch.doc);
       if (ch.type === 'added' && groupsPrimed && !ch.doc.metadata.hasPendingWrites && d.ownerUid !== me) H.log(`You are now in “${d.name}”.`);
       raw.groups[id] = d;
+      if (d.deleted) {
+        subs.items.get(id)?.(); subs.items.delete(id); itemsPrimed.delete(id); delete raw.items[id];
+        continue;
+      }
       if (!subs.items.has(id)) watchItems(id);
       for (const u of [...(d.memberUids || []), ...(d.pastUids || []), ...Object.values(d.claims || {})]) watchProfile(u);
     }
     groupsPrimed = true;
     sync.groupsReady = true;
     sync.error = '';
-    rebuild();
+    rebuild(hasPending);
   }, (err) => { sync.error = err.code || String(err); H.rerender(true); });
   H.rerender(true);
 }
@@ -151,32 +180,36 @@ function watchProfile(uid) {
 function watchItems(gid) {
   const { fs, db } = fb;
   subs.items.set(gid, fs.onSnapshot(fs.collection(db, G, gid, 'items'), (snap) => {
-    const items = (raw.items[gid] ||= {});
+    const items = (raw.items[gid] ||= dict());
+    const hasPending = !!(snap.metadata?.hasPendingWrites || snap.docChanges().some((c) => c.doc.metadata?.hasPendingWrites));
     for (const ch of snap.docChanges()) {
       if (ch.type === 'removed') { delete items[ch.doc.id]; continue; }
       const d = data(ch.doc);
       items[ch.doc.id] = d;
-      for (const p of photoList(d)) fetchPhoto(gid, p.id); // keep a copy, so it also shows offline
+      if (!d.deleted) for (const p of photoList(d)) fetchPhoto(gid, p.id); // keep a copy, so it also shows offline
     }
     if (!itemsPrimed.has(gid)) setTimeout(() => cleanOldPhotos(gid), 5000); // once per start, after things settle
     itemsPrimed.add(gid);
-    rebuild();
+    rebuild(hasPending);
   }, (err) => { sync.error = err.code || String(err); }));
 }
 
 let rebuildQueued = false;
-function rebuild() {
+function rebuild(fromPending = false) {
+  if (!fromPending) anyNonPending = true;
   if (rebuildQueued) return;
   rebuildQueued = true;
   queueMicrotask(() => {
     rebuildQueued = false;
+    const fromPendingEcho = !anyNonPending;
+    anyNonPending = false;
     if (!sync.user || !sync.groupsReady) return;
     const next = derive(raw, sync.user.uid, hints);
     const fresh = sigs(next);
     overlay(next, H.getS(), mirror, drop); // keep changes made here that are not online yet
     drop.clear();
     mirror = fresh;
-    H.setView(next);
+    H.setView(next, { fromPendingEcho });
     push();
   });
 }
@@ -189,19 +222,41 @@ export function push() {
   const me = sync.user.uid, { fs, db } = fb;
   const { groups, items } = pending(S, mirror, sent, new Set(Object.keys(raw.groups)));
   for (const { key, sig, g } of groups) {
+    if (isSuppressed(key, sig)) continue;
+    if (!canWrite()) {
+      sync.error = 'rate-limited';
+      if (!rateWarned) { rateWarned = true; H.toast('Too many changes at once. Paused syncing for a minute.'); }
+      return;
+    }
     sent[key] = sig;
-    fs.updateDoc(fs.doc(db, G, g.id), { ...groupEdit(g), updatedAt: fs.serverTimestamp(), updatedBy: me }).catch((e) => refused(key, e));
+    fs.updateDoc(fs.doc(db, G, g.id), { ...groupEdit(g), updatedAt: fs.serverTimestamp(), updatedBy: me }).catch((e) => refused(key, sig, e));
   }
   for (const { key, sig, kind, row } of items) {
+    if (isSuppressed(key, sig)) continue;
+    const docData = itemDoc(row, kind, me);
+    if (!itemDocValid(docData)) {
+      refusedSigs.set(key, { sig, until: Infinity, count: 99 });
+      continue;
+    }
+    if (!canWrite()) {
+      sync.error = 'rate-limited';
+      if (!rateWarned) { rateWarned = true; H.toast('Too many changes at once. Paused syncing for a minute.'); }
+      return;
+    }
     sent[key] = sig;
-    fs.setDoc(fs.doc(db, G, row.groupId, 'items', row.id), { ...itemDoc(row, kind, me), updatedAt: fs.serverTimestamp() }).catch((e) => refused(key, e));
+    fs.setDoc(fs.doc(db, G, row.groupId, 'items', row.id), { ...docData, updatedAt: fs.serverTimestamp() }).catch((e) => refused(key, sig, e));
   }
   pushPhotos();
 }
-function refused(key, err) {
+function refused(key, sig, err) {
   delete sent[key];
   drop.add(key);
-  rebuild();
+  const code = err?.code || '';
+  const prev = refusedSigs.get(key);
+  const count = prev && prev.sig === sig ? prev.count + 1 : 1;
+  const perm = code === 'permission-denied' || code === 'invalid-argument' || count >= 3;
+  refusedSigs.set(key, { sig, count, until: perm ? Infinity : Date.now() + 2000 * (2 ** count) });
+  rebuild(true);
   fail(err);
 }
 function fail(err) {
@@ -240,7 +295,7 @@ export function createGroup({ name, type, friendUids = [], hintsList = [] }) {
 
 /** A group you share with this friend, needed as proof to add them elsewhere. */
 function sharedGroupWith(uid, notGid) {
-  return Object.entries(raw.groups).find(([id, d]) => id !== notGid && (d.memberUids || []).includes(me()) && (d.memberUids || []).includes(uid))?.[0];
+  return Object.entries(raw.groups).find(([id, d]) => id !== notGid && !d?.deleted && (d.memberUids || []).includes(me()) && (d.memberUids || []).includes(uid))?.[0];
 }
 export function addFriend(gid, uid) {
   const via = sharedGroupWith(uid, gid);
@@ -304,7 +359,7 @@ async function pushPhotos() {
   const { fs, db } = fb;
   S.sync ||= { pushed: {} };
   for (const r of [...S.expenses, ...S.payments]) {
-    if (r.deleted || !raw.groups[r.groupId]) continue;
+    if (r.deleted || !hasOwn(raw.groups, r.groupId) || raw.groups[r.groupId]?.deleted) continue;
     for (const p of r.photos || []) {
       if (S.sync.pushed['ph:' + p.id]) continue;
       S.sync.pushed['ph:' + p.id] = true;
@@ -331,13 +386,14 @@ export function deletePhotos(gid, ids) {
 }
 /** Photos older than 12 months: removed online by whichever member's app opens the group first. */
 function cleanOldPhotos(gid) {
+  if (!hasOwn(raw.groups, gid) || raw.groups[gid]?.deleted || !hasOwn(raw.items, gid)) return;
   const cutoff = photoCutoff();
   const old = [];
-  for (const d of Object.values(raw.items[gid] || {})) {
+  for (const d of Object.values(raw.items[gid])) {
     for (const p of photoList(d)) if (photoExpired(p, cutoff) && !gone.has(p.id)) old.push(p.id);
   }
   // Deleted items' photos too, in case the phone that deleted the item was offline or on 2.1.
-  for (const d of Object.values(raw.items[gid] || {})) if (d.deleted) for (const p of photoList(d)) if (!gone.has(p.id)) old.push(p.id);
+  for (const d of Object.values(raw.items[gid])) if (d.deleted) for (const p of photoList(d)) if (!gone.has(p.id)) old.push(p.id);
   deletePhotos(gid, [...new Set(old)]);
 }
 /** Photo IDs this phone removed online, kept between starts so each is deleted (and never fetched) once. */

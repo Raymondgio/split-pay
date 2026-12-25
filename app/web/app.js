@@ -3,7 +3,7 @@ import { kvGet, kvPut, photoGet, photoPut, photoDel, photoAll, compressImage, su
 import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
   createGroup, addFriend, revokeSlot, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos } from './sync.js';
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed,
-  esc, photoSrc, safeCur, viewState, repeatCopy } from './model.js';
+  esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats } from './model.js';
 
 // ------------------------------------------------------------ constants
 const APP_VERSION = '2.4.3';
@@ -169,18 +169,6 @@ function netsHtml(nets, zeroText) {
 const hasItems = (g) => S.expenses.some((e) => e.groupId === g.id && !e.deleted) || S.payments.some((p) => p.groupId === g.id && !p.deleted);
 
 // ------------------------------------------------------------- repeats
-function addInterval(dateStr, rep, anchor) {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  if (rep === 'weekly' || rep === 'fortnightly') {
-    const t = new Date(Date.UTC(y, m - 1, d));
-    t.setUTCDate(t.getUTCDate() + (rep === 'weekly' ? 7 : 14));
-    return t.toISOString().slice(0, 10);
-  }
-  const mi = m - 1 + (rep === 'monthly' ? 1 : 12);
-  const ny = y + Math.floor(mi / 12), nmo = mi % 12;
-  const dim = new Date(Date.UTC(ny, nmo + 1, 0)).getUTCDate();
-  return `${ny}-${String(nmo + 1).padStart(2, '0')}-${String(Math.min(anchor || d, dim)).padStart(2, '0')}`;
-}
 /** Same input → same ID, so two phones that both make a repeat copy make the same one. */
 function stableId(text) {
   let h1 = 0xdeadbeef, h2 = 0x41c6ce57, h3 = 0x9e3779b9, h4 = 0x85ebca6b;
@@ -191,25 +179,9 @@ function stableId(text) {
   }
   return 'r' + [h1, h2, h3, h4].map((h) => (h >>> 0).toString(16).padStart(8, '0')).join('');
 }
-/** Create the copies of repeating expenses that are due. The repeat moves to the newest copy. */
+/** Create bounded copies of repeating expenses that are due. */
 function runRepeats() {
-  let made = 0;
-  const t = today();
-  for (const e of [...S.expenses]) {
-    if (e.deleted || !e.repeat || e.repeat === 'none') continue;
-    let cur = e, n = 0, next = addInterval(cur.date, cur.repeat, cur.repeatDay);
-    while (next <= t && n < 60) {
-      const id = stableId(`${cur.id}|${next}`);
-      if (S.expenses.some((x) => x.id === id)) { cur.repeat = 'none'; cur.updatedAt = nowIso(); break; }
-      const copy = repeatCopy(cur, { id, date: next, now: nowIso(), me: S.me });
-      cur.repeat = 'none'; cur.updatedAt = nowIso();
-      S.expenses.push(copy);
-      cur = copy; n++;
-      next = addInterval(cur.date, cur.repeat, cur.repeatDay);
-    }
-    if (n) made += n;
-  }
-  return made;
+  return expandRepeats(S, { me: S.me, today: today(), now: nowIso, makeId: stableId });
 }
 
 // ------------------------------------------------------------- screens
@@ -1143,7 +1115,7 @@ function render() {
   const d = ui.draft;
   // Someone deleted the item you are looking at: back to its group, not an empty edit form.
   const viewing = parts[1] === 'view' && d?.id && d.type === parts[0]
-    ? viewState(d.type === 'payment' ? S.payments : S.expenses, d.id) : '';
+    ? viewState(d.type === 'payment' ? S.payments : S.expenses, d.id, d.groupId) : '';
   if (viewing === 'deleted') { leaveDeleted(d); return; }
   let html;
   if (viewing === 'missing') html = '<div class="boot">Split Pay</div>'; // still loading
@@ -1301,12 +1273,12 @@ function onAccount(uid) {
   keepLegacy();
 }
 /** sync.js built a new view from Firestore. */
-function setView(v) {
+function setView(v, opts = {}) {
   if (!S) return;
   S.groups = v.groups; S.people = v.people; S.expenses = v.expenses; S.payments = v.payments;
   if (sync.profile) S.named = true;
   if (ui.expectGroup && group(ui.expectGroup)) ui.expectGroup = null;
-  if (sync.groupsReady && runRepeats()) push(); // copies of repeating expenses that are due
+  if (sync.groupsReady && !opts.fromPendingEcho && runRepeats()) push(); // copies of repeating expenses that are due
   saveQuiet();
   softRender();
 }
@@ -1492,13 +1464,14 @@ const actions = {
     if (c.payErr) return toast(c.payErr);
     const g = group(d.groupId);
     // A new photo always gets a new ID, so shared groups upload it once.
-    if (d.id && viewState(S.expenses, d.id) !== 'ok') return leaveDeleted(d);
-    const { photos, removed } = await savePhotos(d, d.id && S.expenses.find((x) => x.id === d.id));
-    const date = d.date || today();
+    if (d.id && viewState(S.expenses, d.id, d.groupId) !== 'ok') return leaveDeleted(d);
+    const { photos, removed } = await savePhotos(d, d.id && S.expenses.find((x) => x.groupId === d.groupId && x.id === d.id));
+    const date = parseIsoDate(d.date) ? d.date : today();
+    const repeat = REPEAT_KINDS.has(d.repeat) ? d.repeat : 'none';
     const rec = { groupId: d.groupId, desc, category: d.category, amount: c.amount, currency: d.currency, date, note: d.note.trim(), payers: c.payers, shares: c.shares,
-      repeat: d.repeat, repeatDay: Number(date.slice(8, 10)), photos, receipt: d.method === 'receipt' && d.receipt ? receiptDoc(d.receipt) : null,
+      repeat, repeatDay: Number(date.slice(8, 10)), photos, receipt: d.method === 'receipt' && d.receipt ? receiptDoc(d.receipt) : null,
       input: { method: d.method, inc: d.inc, vals: d.vals, payerMode: d.payerMode, payerId: d.payerId, payAmts: d.payAmts, with: d.with }, updatedAt: nowIso(), updatedBy: S.me, deleted: false };
-    if (d.id) Object.assign(S.expenses.find((x) => x.id === d.id), { ...rec, edited: true });
+    if (d.id) Object.assign(S.expenses.find((x) => x.groupId === d.groupId && x.id === d.id), { ...rec, edited: true });
     else S.expenses.push({ id: uid(), createdAt: nowIso(), createdBy: S.me, ...rec });
     const repeated = runRepeats();
     const toView = ui.fromView; ui.fromView = false;
@@ -1510,7 +1483,7 @@ const actions = {
     toast(repeated ? `Saved, plus ${repeated} repeat${repeated === 1 ? '' : 's'} that were due` : d.id ? 'Expense updated' : 'Expense added');
   },
   'delete-expense': async () => {
-    const e = S.expenses.find((x) => x.id === ui.draft.id);
+    const e = S.expenses.find((x) => x.groupId === ui.draft.groupId && x.id === ui.draft.id);
     if (!confirm(`Delete “${e.desc}”?`)) return;
     e.deleted = true; e.repeat = 'none'; e.updatedAt = nowIso(); e.updatedBy = S.me;
     await dropPhotos(e);
@@ -1543,10 +1516,10 @@ const actions = {
     const d = ui.draft, amount = parseAmt(d.amountStr, d.currency);
     if (d.from === d.to) return toast('Pick two different people.');
     if (!amount) return toast('Enter an amount.');
-    if (d.id && viewState(S.payments, d.id) !== 'ok') return leaveDeleted(d);
-    const { photos, removed } = await savePhotos(d, d.id && S.payments.find((x) => x.id === d.id));
+    if (d.id && viewState(S.payments, d.id, d.groupId) !== 'ok') return leaveDeleted(d);
+    const { photos, removed } = await savePhotos(d, d.id && S.payments.find((x) => x.groupId === d.groupId && x.id === d.id));
     const rec = { groupId: d.groupId, from: d.from, to: d.to, amount, currency: d.currency, date: d.date || today(), note: d.note.trim(), photos, updatedAt: nowIso(), updatedBy: S.me, deleted: false };
-    if (d.id) Object.assign(S.payments.find((x) => x.id === d.id), { ...rec, edited: true });
+    if (d.id) Object.assign(S.payments.find((x) => x.groupId === d.groupId && x.id === d.id), { ...rec, edited: true });
     else S.payments.push({ id: uid(), createdAt: nowIso(), createdBy: S.me, ...rec });
     const toView = ui.fromView; ui.fromView = false;
     if (!toView) ui.draft = null;
@@ -1556,7 +1529,7 @@ const actions = {
   },
   'delete-payment': async () => {
     if (!confirm('Delete this payment?')) return;
-    const p = S.payments.find((x) => x.id === ui.draft.id);
+    const p = S.payments.find((x) => x.groupId === ui.draft.groupId && x.id === ui.draft.id);
     p.deleted = true; p.updatedAt = nowIso(); p.updatedBy = S.me;
     await dropPhotos(p);
     ui.draft = null; ui.fromView = false; await saveState(); go('#/g/' + p.groupId); toast('Payment deleted');
