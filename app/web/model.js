@@ -46,7 +46,7 @@ export const newSlotId = () => 's_' + pickRandom('ABCDEFGHIJKLMNOPQRSTUVWXYZabcd
 export function toIso(v) {
   if (!v) return '';
   if (typeof v === 'string') return v;
-  if (typeof v.toDate === 'function') return v.toDate().toISOString();
+  if (typeof v.toDate === 'function') { try { return v.toDate().toISOString(); } catch { return ''; } }
   return '';
 }
 
@@ -58,13 +58,20 @@ export function stable(v) {
 }
 
 // ------------------------------------------------------------- slot aliases
+const MAX_SAFE_BI = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BI = BigInt(-Number.MAX_SAFE_INTEGER);
+function safeSum(a, b) {
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return Number.NaN;
+  const s = BigInt(a) + BigInt(b);
+  return s > MAX_SAFE_BI || s < MIN_SAFE_BI ? Number.NaN : Number(s);
+}
 function mergeAmts(list, sw) {
   if (!Array.isArray(list)) return [];
   const out = [];
   for (const a of list) {
     if (!isObj(a)) continue;
     const id = sw(a.id), hit = out.find((x) => x.id === id);
-    if (hit) hit.amount += a.amount; else out.push({ ...a, id });
+    if (hit) hit.amount = safeSum(hit.amount, a.amount); else out.push({ ...a, id });
   }
   return out;
 }
@@ -107,21 +114,39 @@ const GROUP_DEFAULTS = { name: '', type: 'Other', simplify: false, whiteboard: '
 // ---------------------------------------------------------------- photos
 export const MAX_PHOTOS = 3;
 export const PHOTO_KEEP_MONTHS = 12;
+export const MAX_PHOTO_CHARS = 250_000;
+const SAFE_PHOTO_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SAFE_PHOTO_DATA_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/]+=*$/;
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+export const isSafePhotoId = (id) => typeof id === 'string' && SAFE_PHOTO_ID_RE.test(id);
+export const isSafePhotoData = (s, maxChars = MAX_PHOTO_CHARS) =>
+  typeof s === 'string' && s.length > 0 && s.length <= maxChars && SAFE_PHOTO_DATA_RE.test(s);
+
 /**
  * An item's photos as [{ id, at }] (at = when the photo was added, ISO). Up to 2.1 an expense had
  * one `photoId`; it reads as one photo added when the expense was created.
  */
 export function photoList(row) {
   if (!isObj(row)) return [];
-  if (Array.isArray(row.photos)) return row.photos.filter((p) => isObj(p) && typeof p.id === 'string' && p.id && !p.id.includes('/')).slice(0, MAX_PHOTOS).map((p) => ({ id: p.id, at: str(p.at) }));
-  return typeof row.photoId === 'string' && row.photoId && !row.photoId.includes('/') ? [{ id: row.photoId, at: str(row.createdAt) || str(row.updatedAt) }] : [];
+  if (Array.isArray(row.photos)) {
+    return row.photos
+      .filter((p) => isObj(p) && isSafePhotoId(p.id))
+      .slice(0, MAX_PHOTOS)
+      .map((p) => ({ id: p.id, at: str(p.at) }));
+  }
+  return isSafePhotoId(row.photoId) ? [{ id: row.photoId, at: str(row.createdAt) || str(row.updatedAt) }] : [];
 }
 /** Start of the window: photos added before this are removed online. */
 export function photoCutoff(now = new Date()) {
   const d = new Date(now); d.setMonth(d.getMonth() - PHOTO_KEEP_MONTHS);
   return d.toISOString();
 }
-export const photoExpired = (p, cutoff) => !!p.at && p.at < cutoff;
+export function photoExpired(p, cutoff) {
+  if (!isObj(p) || typeof p.at !== 'string' || !ISO_TS_RE.test(p.at) || !parseIsoDate(p.at.slice(0, 10))) return false;
+  const pt = Date.parse(p.at), ct = Date.parse(cutoff);
+  return !Number.isNaN(pt) && !Number.isNaN(ct) && pt < ct;
+}
 
 export function derive(raw, me, hints = {}) {
   const groups = [], expenses = [], payments = [];
@@ -132,7 +157,7 @@ export function derive(raw, me, hints = {}) {
   const safeHints = isObj(hints) ? hints : dict();
   const profile = (u) => {
     const p = hasOwn(rawProfiles, u) && isObj(rawProfiles[u]) ? rawProfiles[u] : null;
-    return p ? { id: u, name: p.name || 'Someone', color: p.color || '#888' } : { id: u, name: '…', color: '#888', loading: true };
+    return p ? { id: u, name: str(p.name) || 'Someone', color: str(p.color) || '#888' } : { id: u, name: '…', color: '#888', loading: true };
   };
   people.set(me, profile(me));
   for (const [gid, r] of Object.entries(rawGroups)) {
@@ -149,9 +174,12 @@ export function derive(raw, me, hints = {}) {
       const memberUids = Array.isArray(r.memberUids) ? r.memberUids.filter((u) => typeof u === 'string') : [];
       const pastUids = Array.isArray(r.pastUids) ? r.pastUids.filter((u) => typeof u === 'string') : [];
       const open = Object.keys(slots).filter((s) => !slots[s].revoked && !hasOwn(claims, s)).sort((a, b) => (slots[a].n || 0) - (slots[b].n || 0));
-      const g = { id: gid, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt), ownerUid: str(r.ownerUid), inviteCode: str(r.inviteCode),
-        slots, claims, memberUids, pastUids, memberIds: [...memberUids, ...open], shared: true };
-      for (const k of GROUP_EDIT) g[k] = r[k] ?? GROUP_DEFAULTS[k];
+      const g = {
+        id: gid, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt), ownerUid: str(r.ownerUid), inviteCode: str(r.inviteCode),
+        slots, claims, memberUids, pastUids, memberIds: [...memberUids, ...open], shared: true,
+        name: str(r.name), type: str(r.type) || 'Other', simplify: !!r.simplify, whiteboard: str(r.whiteboard),
+        tripStart: str(r.tripStart), tripEnd: str(r.tripEnd), deleted: !!r.deleted,
+      };
       groups.push(g);
       for (const u of [...memberUids, ...pastUids, ...Object.values(claims)]) if (!people.has(u)) people.set(u, profile(u));
       for (const s of Object.keys(slots)) {
@@ -167,8 +195,13 @@ export function derive(raw, me, hints = {}) {
           const row = deepCopy(rest);
           if (!isObj(row)) continue;
           row.id = id; row.groupId = gid;
+          if (d.createdAt !== undefined) row.createdAt = toIso(d.createdAt);
+          if (d.createdBy !== undefined) row.createdBy = str(d.createdBy);
           row.updatedAt = toIso(updatedAt);
           row.updatedBy = str(d.updatedBy);
+          if (row.date !== undefined) row.date = str(row.date);
+          if (row.currency !== undefined) row.currency = str(row.currency);
+          if (row.note !== undefined) row.note = str(row.note);
           row.photos = photoList(row);
           delete row.photoId;
           if (kind !== 'payment') {
@@ -273,12 +306,28 @@ export function itemDocValid(d) {
     && Array.isArray(d.ids) && d.ids.length >= 1 && d.ids.length <= 50;
 }
 
+/** Sum all matching entries for `id` in a payers/shares list safely. */
+export function sumFor(list, id) {
+  if (!Array.isArray(list)) return 0;
+  let total = 0n;
+  for (const x of list) {
+    if (!isObj(x) || x.id !== id) continue;
+    const amt = x.amount ?? 0;
+    if (!Number.isSafeInteger(amt)) return Number.NaN;
+    total += BigInt(amt);
+  }
+  return total > MAX_SAFE_BI || total < MIN_SAFE_BI ? Number.NaN : Number(total);
+}
+
 /** People listed in a group's settings and balances: members, then anyone else its items name. */
 export function groupPeople(g, rows) {
-  const ids = [...g.memberIds];
-  for (const r of rows) {
-    const named = r.payers ? [...r.payers, ...r.shares].map((a) => a.id) : [r.from, r.to];
-    for (const id of named) if (!ids.includes(id)) ids.push(id);
+  const ids = [...(Array.isArray(g?.memberIds) ? g.memberIds.filter((id) => typeof id === 'string' && id) : [])];
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!isObj(r)) continue;
+    const named = Array.isArray(r.payers) || Array.isArray(r.shares)
+      ? [...(Array.isArray(r.payers) ? r.payers : []), ...(Array.isArray(r.shares) ? r.shares : [])].map((a) => (isObj(a) ? a.id : ''))
+      : [r.from, r.to];
+    for (const id of named) if (typeof id === 'string' && id && !ids.includes(id)) ids.push(id);
   }
   return ids;
 }
@@ -288,10 +337,31 @@ const LEGACY_EVENT_RE = /^(You (created|left|deleted) the group|You joined a gro
 
 /** Your personal balance impact on one expense. */
 export function expenseImpact(e, me) {
-  const paid = (e.payers || []).filter((x) => x.id === me).reduce((s, x) => s + (x.amount || 0), 0);
-  const owed = (e.shares || []).filter((x) => x.id === me).reduce((s, x) => s + (x.amount || 0), 0);
-  const diff = paid - owed, total = e.amount || 0, currency = e.currency;
-  if (e.deleted) return { total, currency, paid, owed, diff, kind: 'deleted', tone: 'mut' };
+  const total = Number.isFinite(e?.amount) ? e.amount : 0, currency = str(e?.currency);
+  const payers = Array.isArray(e?.payers) ? e.payers : [];
+  const shares = Array.isArray(e?.shares) ? e.shares : [];
+  let paidAll = 0n, owedAll = 0n, paidBi = 0n, owedBi = 0n, valid = Array.isArray(e?.payers) && Array.isArray(e?.shares);
+  for (const x of payers) {
+    if (!isObj(x) || typeof x.id !== 'string' || !Number.isSafeInteger(x.amount) || x.amount < 0) { valid = false; continue; }
+    const v = BigInt(x.amount);
+    paidAll += v;
+    if (x.id === me) paidBi += v;
+  }
+  for (const x of shares) {
+    if (!isObj(x) || typeof x.id !== 'string' || !Number.isSafeInteger(x.amount) || x.amount < 0) { valid = false; continue; }
+    const v = BigInt(x.amount);
+    owedAll += v;
+    if (x.id === me) owedBi += v;
+  }
+  const fits = paidBi <= MAX_SAFE_BI && owedBi <= MAX_SAFE_BI;
+  if (e?.deleted) {
+    const paid = fits ? Number(paidBi) : 0, owed = fits ? Number(owedBi) : 0;
+    return { total, currency, paid, owed, diff: paid - owed, kind: 'deleted', tone: 'mut' };
+  }
+  if (!valid || !fits || paidAll !== owedAll) {
+    return { total, currency, paid: 0, owed: 0, diff: 0, kind: 'invalid', tone: 'neg' };
+  }
+  const paid = Number(paidBi), owed = Number(owedBi), diff = paid - owed;
   if (paid > 0 && diff > 0) return { total, currency, paid, owed, diff, kind: 'lent', tone: 'pos' };
   if (paid > 0 && diff < 0) return { total, currency, paid, owed, diff, kind: 'paid_owe', tone: 'neg' };
   if (paid === 0 && diff < 0) return { total, currency, paid, owed, diff, kind: 'owe', tone: 'neg' };
@@ -301,7 +371,7 @@ export function expenseImpact(e, me) {
 
 /** Your personal impact on one payment. */
 export function paymentImpact(p, me) {
-  const amount = p.amount || 0, currency = p.currency;
+  const amount = p.amount || 0, currency = str(p.currency);
   if (p.deleted) return { amount, currency, kind: 'deleted', tone: 'mut' };
   if (p.from === me) return { amount, currency, kind: 'paid', tone: 'pos' };
   if (p.to === me) return { amount, currency, kind: 'received', tone: 'pos' };
@@ -310,32 +380,43 @@ export function paymentImpact(p, me) {
 
 /** Whether an expense or payment row looks added, edited, or deleted. */
 export function itemAction(row) {
-  if (row.deleted) return 'deleted';
-  if (row.edited === true) return 'edited';
-  if (row.updatedBy && row.createdBy && row.updatedBy !== row.createdBy) return 'edited';
-  if (row.createdAt && row.updatedAt && (Date.parse(row.updatedAt) - Date.parse(row.createdAt)) > 120_000) return 'edited';
+  if (row?.deleted) return 'deleted';
+  if (row?.edited === true) return 'edited';
+  if (row?.updatedBy && row?.createdBy && row.updatedBy !== row.createdBy) return 'edited';
+  if (typeof row?.createdAt === 'string' && typeof row?.updatedAt === 'string' && row.createdAt && row.updatedAt) {
+    const dt = Date.parse(row.updatedAt) - Date.parse(row.createdAt);
+    if (dt > 120_000) return 'edited';
+  }
   return 'added';
 }
 
 /** Merged, newest-first Recent Activity feed from synced expenses/payments plus local group events. */
 export function activityFeed(state, me, limit = 150) {
-  const liveGroups = new Map((state.groups || []).filter((g) => !g.deleted).map((g) => [g.id, g]));
+  const liveGroups = new Map((state?.groups || []).filter((g) => isObj(g) && !g.deleted).map((g) => [g.id, g]));
   const out = [];
-  for (const e of state.expenses || []) {
-    if (!liveGroups.has(e.groupId)) continue;
-    const ts = e.updatedAt || e.createdAt || (e.date ? `${e.date}T00:00:00Z` : '');
-    const actor = e.updatedBy || e.createdBy || '';
-    out.push({ kind: 'expense', id: e.id, groupId: e.groupId, ts, actor, action: itemAction(e), deleted: !!e.deleted, item: e, impact: expenseImpact(e, me) });
+  for (const e of state?.expenses || []) {
+    try {
+      if (!isObj(e) || !liveGroups.has(e.groupId)) continue;
+      const dStr = str(e.date);
+      const ts = str(e.updatedAt) || str(e.createdAt) || (dStr ? `${dStr}T00:00:00Z` : '');
+      const actor = str(e.updatedBy) || str(e.createdBy);
+      out.push({ kind: 'expense', id: e.id, groupId: e.groupId, ts, actor, action: itemAction(e), deleted: !!e.deleted, item: e, impact: expenseImpact(e, me) });
+    } catch { continue; }
   }
-  for (const p of state.payments || []) {
-    if (!liveGroups.has(p.groupId)) continue;
-    const ts = p.updatedAt || p.createdAt || (p.date ? `${p.date}T00:00:00Z` : '');
-    const actor = p.updatedBy || p.createdBy || '';
-    out.push({ kind: 'payment', id: p.id, groupId: p.groupId, ts, actor, action: itemAction(p), deleted: !!p.deleted, item: p, impact: paymentImpact(p, me) });
+  for (const p of state?.payments || []) {
+    try {
+      if (!isObj(p) || !liveGroups.has(p.groupId)) continue;
+      const dStr = str(p.date);
+      const ts = str(p.updatedAt) || str(p.createdAt) || (dStr ? `${dStr}T00:00:00Z` : '');
+      const actor = str(p.updatedBy) || str(p.createdBy);
+      out.push({ kind: 'payment', id: p.id, groupId: p.groupId, ts, actor, action: itemAction(p), deleted: !!p.deleted, item: p, impact: paymentImpact(p, me) });
+    } catch { continue; }
   }
-  for (const a of state.activity || []) {
-    if (a.kind === 'event' || (!a.kind && LEGACY_EVENT_RE.test(a.text || ''))) {
-      out.push({ kind: 'event', id: a.id, ts: a.ts || '', text: a.text });
+  for (const a of state?.activity || []) {
+    if (!isObj(a)) continue;
+    const text = str(a.text);
+    if (a.kind === 'event' || (!a.kind && LEGACY_EVENT_RE.test(text))) {
+      out.push({ kind: 'event', id: a.id, ts: str(a.ts), text });
     }
   }
   return out.sort((a, b) => (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0, limit);
@@ -343,10 +424,19 @@ export function activityFeed(state, me, limit = 150) {
 
 // ---------------------------------------------------------------- screen safety
 /** Text from the shared database is written by other people: escape it before it goes into HTML. */
-export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-/** A photo may only be an embedded picture: never markup, never an outside address. */
-export const photoSrc = (s) => (typeof s === 'string' && s.startsWith('data:image/') ? esc(s) : '');
+export const esc = (s) => {
+  const safe = typeof s === 'string' ? s : typeof s === 'number' || typeof s === 'boolean' ? String(s) : '';
+  return safe.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+};
+/** A photo may only be an embedded raster base64 picture: never SVG, markup, or an outside address. */
+export const photoSrc = (s) => (isSafePhotoData(s) ? s : '');
 export const safeCur = (c) => (/^[A-Z]{3}$/.test(c) ? c : '???');
+/** Neutralize spreadsheet formula triggers in exported CSV text cells while keeping numeric cells intact. */
+export function csvCell(v, { numeric = false } = {}) {
+  let s = typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
+  if (!numeric && /^[\s]*[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
 
 /** 'ok', 'deleted' (by anyone), or 'missing' (not loaded). */
 export function viewState(list, id, groupId = null) {

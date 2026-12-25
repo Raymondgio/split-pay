@@ -159,8 +159,7 @@ fn tokens(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for t in raw.split_whitespace() {
         let t = if t.len() > 1 { t.trim_start_matches('@') } else { t };
-        let lower = t.to_lowercase();
-        if let Some(p) = lower.find('x') {
+        if let Some(p) = t.find(['x', 'X']) {
             let (q, rest) = (&t[..p], &t[p + 1..]);
             let qty_ok = !q.is_empty() && q.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',');
             if qty_ok && rest.chars().next().is_some_and(|c| c.is_ascii_digit()) && rest.chars().any(|c| c == '.' || c == ',') {
@@ -468,6 +467,9 @@ fn variants(amount: i64, high: bool) -> Vec<(i64, usize)> {
         if alts.is_empty() || (!high && pos + 3 < digits.len()) {
             continue;
         }
+        if out.len().saturating_mul(alts.len() + 1) > 243 {
+            break;
+        }
         let mut more = Vec::new();
         for (d, n) in &out {
             for a in alts {
@@ -478,9 +480,6 @@ fn variants(amount: i64, high: bool) -> Vec<(i64, usize)> {
             }
         }
         out.extend(more);
-        if out.len() > 243 {
-            break;
-        }
     }
     let mut res: Vec<(i64, usize)> = out
         .into_iter()
@@ -521,6 +520,8 @@ fn fix_with_subtotal(items: &mut [ReceiptItem], printed: i64) -> usize {
 
 fn fix_unique(items: &mut [ReceiptItem], printed: i64) -> usize {
     use std::collections::HashMap;
+    const MAX_DP_STATES: usize = 100_000;
+    const MAX_DP_OPS: usize = 500_000;
     let sum: i64 = items.iter().fold(0i64, |a, i| a.saturating_add(i.amount));
     if sum == printed || items.is_empty() || items.len() > 12 {
         return 0;
@@ -529,10 +530,15 @@ fn fix_unique(items: &mut [ReceiptItem], printed: i64) -> usize {
     let opts: Vec<Vec<(i64, usize)>> = items.iter().map(|i| if i.amount % 1000 == 0 { vec![(i.amount, 0)] } else { variants(i.amount, true) }).collect();
     // layers[k]: sum after k items -> (fewest swaps, ways with that many, choice index, previous sum)
     let mut layers: Vec<HashMap<i64, (usize, u32, usize, i64)>> = vec![HashMap::from([(0, (0, 1, 0, 0))])];
+    let mut ops: usize = 0;
     for o in &opts {
         let mut next: HashMap<i64, (usize, u32, usize, i64)> = HashMap::new();
         for (&sum_before, &(sw, ways, _, _)) in &layers[layers.len() - 1] {
             for (ci, &(v, n)) in o.iter().enumerate() {
+                ops = ops.saturating_add(1);
+                if ops > MAX_DP_OPS || next.len() > MAX_DP_STATES {
+                    return 0;
+                }
                 let key = sum_before.saturating_add(v);
                 let cand = (sw + n, ways, ci, sum_before);
                 match next.get_mut(&key) {
@@ -544,9 +550,6 @@ fn fix_unique(items: &mut [ReceiptItem], printed: i64) -> usize {
                     _ => {}
                 }
             }
-        }
-        if next.len() > 100_000 {
-            return 0;
         }
         layers.push(next);
     }
@@ -773,5 +776,13 @@ Jap chae\n1x    @165.000                  165.000\n--------------------\n7 items
         let p = parse_text(&text, 0).unwrap();
         assert_eq!((p.receipt.service, p.receipt.tax, p.derived), (47_250, 72_225, true));
         assert_eq!(check(&p.receipt).unwrap().diff, 0);
+    }
+
+    #[test]
+    fn handles_unicode_expanding_chars_and_bounds_dp_work() {
+        let p = parse_text("İx\nİxé\n2x12.000\n", 0).unwrap();
+        assert!(p.receipt.items.len() <= 1);
+        let p2 = parse_text("1.333.333\n1.333.333\n1.333.333\nSubtotal 1.000\n", 0).unwrap();
+        assert_eq!(p2.corrected, 0);
     }
 }

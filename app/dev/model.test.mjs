@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -266,8 +266,13 @@ test('activityFeed merges, sorts, detects edits/deletes, filters groups and lega
 
 test('shared text cannot become HTML', () => {
   assert.equal(esc('<img src=x onerror="a()">\''), '&lt;img src=x onerror=&quot;a()&quot;&gt;&#39;');
+  assert.equal(esc({ toString: null, valueOf: null }), '');
   assert.equal(photoSrc('data:image/webp;base64,AAAA'), 'data:image/webp;base64,AAAA');
-  assert.equal(photoSrc('data:image/png,"><script>'), 'data:image/png,&quot;&gt;&lt;script&gt;');
+  assert.equal(photoSrc('data:image/jpeg;base64,AAAA'), 'data:image/jpeg;base64,AAAA');
+  assert.equal(photoSrc('data:image/png;base64,AAAA'), 'data:image/png;base64,AAAA');
+  assert.equal(photoSrc('data:image/png,"><script>'), '');
+  assert.equal(photoSrc('data:image/svg+xml;base64,AAAA'), '');
+  assert.equal(isSafePhotoData('data:image/webp;base64,' + 'A'.repeat(250_000)), false);
   assert.equal(photoSrc('x" onerror="a()'), '');
   assert.equal(photoSrc('https://tracker.example/p.png'), '');
   assert.equal(safeCur('IDR'), 'IDR');
@@ -409,6 +414,53 @@ test('itemDocValid enforces basic itemOk rules and viewState scopes by groupId',
   assert.equal(viewState(list, 'same', 'g1'), 'deleted');
   assert.equal(viewState(list, 'same', 'g2'), 'ok');
   assert.equal(viewState(list, 'same', 'g3'), 'missing');
+});
+
+test('csvCell neutralizes spreadsheet formulas for text cells while preserving numeric values', () => {
+  assert.equal(csvCell('=CMD("calc")'), '"\'=CMD(""calc"")"');
+  assert.equal(csvCell('+1+2'), "'+1+2");
+  assert.equal(csvCell('-100'), "'-100");
+  assert.equal(csvCell('@SUM(A1)'), "'@SUM(A1)");
+  assert.equal(csvCell('\t=1'), "'\t=1");
+  assert.equal(csvCell('\r=1'), '"\'\r=1"');
+  assert.equal(csvCell('  =1'), "'  =1");
+  assert.equal(csvCell({ toString: null, valueOf: null }), '');
+  assert.equal(csvCell('-50.00', { numeric: true }), '-50.00');
+  assert.equal(csvCell('Coffee, "hot"'), '"Coffee, ""hot"""');
+});
+
+test('mergeAmts, sumFor, expenseImpact, itemAction, activityFeed, photo helpers, and groupPeople handle hostile shapes', () => {
+  // mergeAmts avoids silent float64 rounding past MAX_SAFE_INTEGER.
+  const row = {
+    payers: [{ id: S1, amount: 4503599627370496 }, { id: A, amount: 4503599627370497 }],
+    shares: [{ id: A, amount: 10 }, { id: A, amount: 20 }],
+  };
+  renameInRow(row, S1, A);
+  assert.equal(Number.isNaN(row.payers[0].amount), true);
+  assert.equal(sumFor([{ id: A, amount: 10 }, null, { id: A, amount: 25 }], A), 35);
+  assert.equal(sumFor('bad', A), 0);
+
+  // expenseImpact rejects negative/unbalanced entries and activityFeed survives bad createdAt/payers.
+  assert.equal(expenseImpact({ amount: 1, currency: 'IDR', payers: [{ id: A, amount: -500 }, { id: B, amount: 500 }], shares: [] }, A).kind, 'invalid');
+  assert.equal(expenseImpact({ amount: 100, currency: 'IDR', payers: [{ id: A, amount: 100 }], shares: [{ id: A, amount: 50 }] }, A).kind, 'invalid');
+  assert.equal(expenseImpact({ amount: 100, currency: 'IDR', payers: 'oops', shares: [null] }, A).kind, 'invalid');
+  const evil = { toString: null, valueOf: null };
+  assert.equal(itemAction({ deleted: false, edited: false, createdBy: A, updatedBy: A, createdAt: evil, updatedAt: '2026-12-01T00:00:00Z' }), 'added');
+  const feed = activityFeed({
+    groups: [{ id: 'g1', deleted: false }],
+    expenses: [{ id: 'bad', groupId: 'g1', amount: 10, currency: 'IDR', payers: {}, shares: [null], createdAt: evil, deleted: false }],
+    payments: [],
+    activity: [],
+  }, A);
+  assert.equal(feed.length, 1);
+  assert.equal(feed[0].impact.kind, 'invalid');
+
+  // photoList rejects slash/oversized IDs and photoExpired rejects non-ISO timestamps.
+  assert.deepEqual(photoList({ photos: [{ id: 'a/b', at: '' }, { id: 'x'.repeat(65), at: '' }, { id: 'ok_1-2', at: '2025-01-01T00:00:00Z' }] }), [{ id: 'ok_1-2', at: '2025-01-01T00:00:00Z' }]);
+  assert.deepEqual(photoList({ photoId: 'bad/id' }), []);
+  assert.equal(photoExpired({ id: 'p1', at: '0' }, '2025-12-01T00:00:00Z'), false);
+  assert.equal(photoExpired({ id: 'p1', at: '2024-01-01T00:00:00Z' }, '2025-12-01T00:00:00Z'), true);
+  assert.deepEqual(groupPeople({ memberIds: [A] }, [{ payers: 'bad', shares: [null, { id: B, amount: 1 }] }, null]), [A, B]);
 });
 
 console.log(`\n${n} tests passed`);
