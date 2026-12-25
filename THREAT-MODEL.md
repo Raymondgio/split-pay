@@ -11,7 +11,7 @@ Non-shipping files: `app/dev/` (local fake Firebase and JS unit tests), `docs/`,
 - P2 Signed-in non-member (unverified or verified account): any registered Firebase Email/Password account not in a target group's `memberUids`. Controls: own `profiles/{uid}`, own `users/{uid}/**`, creation of new groups, join/claim attempts with invite/slot codes. Trusted for: managing their own profile and own groups.
 - P3 Group member (non-owner): an account listed in `groups2/{gid}.memberUids` with `uid != ownerUid`. Controls: group settings edits, invite slots they create, expenses, payments, receipt photos, whiteboard text, leaving the group. Trusted for: adding/editing shared expenses, payments, and group settings within that group.
 - P4 Group owner: the account matching `groups2/{gid}.ownerUid`. Controls: all P3 inputs plus managing all group slots and deleting the group in the UI. Trusted for: administering that group.
-- P5 Local device user / repository maintainer: person with physical access to a phone/browser (potentially shared after sign-out or while App Lock is enabled) or GitHub maintainer pushing to `main` / pasting `firestore.rules` into the Firebase Console. Controls: local IndexedDB/localStorage, PIN/biometric unlock, GitHub PRs/merges. Trusted for: maintaining the repo and publishing rules (maintainer); local device access is untrusted for prior signed-out accounts (assumed).
+- P5 Local device user / repository maintainer: person with physical access to a phone/browser (potentially shared after sign-out or while App Lock is enabled) or GitHub maintainer pushing to `main` / pasting `firestore.rules` into the Firebase Console. Controls: local IndexedDB/localStorage, PIN/biometric unlock, GitHub PRs/merges. Trusted for: maintaining the repo and publishing rules (maintainer); local device access is untrusted for prior signed-out accounts.
 
 ## Assets
 - A1 Group financial integrity: accurate expenses, payments, splits, and net balances (`groups2/{gid}/items`). Tampering changes who owes whom.
@@ -21,12 +21,12 @@ Non-shipping files: `app/dev/` (local fake Firebase and JS unit tests), `docs/`,
 - A5 Client execution integrity: browser session, Firebase Auth token, and exported files (CSV, JSON backups, shared images).
 
 ## Wanted
-- W1 Cross-group or unauthorized data access or group/slot takeover by P1, P2, or P3. Where: S1, S2. Why: groups and pending invite balances must stay isolated to authorized members (assumed).
-- W2 Manipulation of group balances, expense math, or group deletion beyond intended permissions. Where: S1, S3, S4. Why: wrong balances or unauthorized deletion corrupts real money settlements (assumed).
-- W3 Client-side script execution (XSS), unsafe media rendering, or formula injection in exported spreadsheets from shared group text/photos. Where: S3, S4. Why: other group members control shared strings and photos (assumed).
-- W4 Cross-account data exposure on a shared device after sign-out or account switch. Where: S2, S3, S4. Why: sign-out is expected to wipe offline copies for the next user (assumed).
-- W5 Storage or write-quota exhaustion against the shared Spark plan by P1/P2/P3. Where: S1, S2. Why: the app shares one free-tier Firestore project (assumed).
-- W6 Memory safety, panic/abort, or integer overflow in Rust/WASM parsing and money calculations on untrusted receipt or synced item input. Where: S4. Why: WASM panics break balance calculation for the group (assumed).
+- W1 Cross-group or unauthorized data access or group/slot takeover by P1, P2, or P3. Where: S1, S2. Why: groups and pending invite balances must stay isolated to authorized members.
+- W2 Manipulation of group balances, expense math, or group deletion beyond intended permissions. Where: S1, S3, S4. Why: wrong balances or unauthorized deletion corrupts real money settlements.
+- W3 Client-side script execution (XSS), unsafe media rendering, or formula injection in exported spreadsheets from shared group text/photos. Where: S3, S4. Why: other group members control shared strings and photos.
+- W4 Cross-account data exposure on a shared device after sign-out or account switch. Where: S2, S3, S4. Why: sign-out is expected to wipe offline copies for the next user.
+- W5 Storage or write-quota exhaustion against the shared Spark plan by P1/P2/P3. Where: S1, S2. Why: the app shares one free-tier Firestore project.
+- W6 Memory safety, panic/abort, or integer overflow in Rust/WASM parsing and money calculations on untrusted receipt or synced item input. Where: S4. Why: WASM panics break balance calculation for the group.
 
 ## Not wanted
 - N1 Exposure of Firebase web config keys (`apiKey`, `projectId`, `appId`) in `app/web/firebase-config.js`.
