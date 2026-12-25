@@ -1,0 +1,21 @@
+# Runs the tests on every pull request, and again before each publish (called by pages.yml).
+name: Tests
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: JS syntax check (app.js and others have no unit tests)
+        run: for f in app/web/*.js; do echo "$f"; node --input-type=module --check < "$f" || exit 1; done
+      - name: Rust money tests
+        run: cargo test --locked --manifest-path app/core/Cargo.toml
+      - name: JS tests (model + built core.wasm)
+        run: node app/dev/model.test.mjs && node app/dev/core.test.mjs

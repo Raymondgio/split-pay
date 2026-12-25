@@ -1,5 +1,5 @@
 # Publishes app/web to GitHub Pages on every push to main,
-# but only after the Rust money tests pass. A failed test leaves the live app as it was.
+# but only after the tests in test.yml pass. A failed test leaves the live app as it was.
 name: Publish app
 
 on:
@@ -18,13 +18,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Rust money tests
-        run: cargo test --locked --manifest-path app/core/Cargo.toml
-      - name: JS tests (model + built core.wasm)
-        run: node app/dev/model.test.mjs && node app/dev/core.test.mjs
+    uses: ./.github/workflows/test.yml
 
   deploy:
     needs: test
