@@ -520,21 +520,25 @@ function authForm() {
 }
 
 function vJoin(gid, code, sid = '') {
-  const head = `<div class="page"><div class="top center"><button class="icon-btn" data-act="go" data-to="#/" aria-label="Close">${I.close}</button><h1>Join a group</h1><span style="width:28px"></span></div>`;
+  const head = `<div class="page"><div class="top center"><button class="icon-btn" data-act="join-cancel" aria-label="Close">${I.close}</button><h1>Join a group</h1><span style="width:28px"></span></div>`;
   // Wait for the log-in check (this phone's saved copy may belong to someone else) and for your groups,
   // so re-opening a link to a group you are already in opens it instead of trying to join twice.
-  if (!sync.user || sync.user.uid !== S.me || !sync.groupsReady) return `${head}<div style="height:6vh"></div><h2 class="title">Joining…</h2></div>`;
+  if (!sync.user || sync.user.uid !== S.me || !sync.groupsReady) return `${head}<div style="height:6vh"></div><h2 class="title">Checking invite…</h2></div>`;
   const g = group(gid);
-  if (g && g.memberUids.includes(S.me)) { setTimeout(() => { history.replaceState(null, '', `#/g/${g.id}`); render(); }, 0); return head + '</div>'; }
+  if (g && g.memberUids.includes(S.me)) { setTimeout(() => { ui.join = null; history.replaceState(null, '', `#/g/${g.id}`); render(); }, 0); return head + '</div>'; }
   const key = `${gid}/${sid}/${code}`;
-  if (ui.join?.key !== key) {
-    ui.join = { key, state: 'busy', err: '' };
-    setTimeout(() => actions['join-go']({ gid, code, sid }), 0);
-  }
+  if (ui.join?.key !== key) ui.join = { key, gid, code, sid, state: 'confirm', err: '' };
   const j = ui.join;
+  if (j.state === 'confirm') {
+    return `${head}<div style="height:6vh"></div><h2 class="title">Join this group?</h2>
+      <p class="mut" style="margin:10px 0 8px">You opened ${sid ? 'an invite slot link' : 'an invite link'}. Logged in as ${esc(sync.user?.email || '')}.</p>
+      <p class="mut" style="margin:0 0 22px">Joining shares your name and account with the group and adds its expenses to your app.</p>
+      <button class="btn" data-act="join-go">Join group</button>
+      <button class="btn ghost" style="margin-top:10px" data-act="join-cancel">Cancel</button></div>`;
+  }
   return `${head}<div style="height:6vh"></div><h2 class="title">${j.state === 'err' ? 'Could not join' : 'Joining…'}</h2>
     <p class="mut" style="margin:10px 0 22px">${j.state === 'err' ? esc(j.err) : j.state === 'done' ? 'Joined. Getting the group…' : `Logged in as ${esc(sync.user?.email || '')}. This needs the internet.`}</p>
-    ${j.state === 'err' ? `<button class="btn" data-act="join-retry">Try again</button>` : ''}</div>`;
+    ${j.state === 'err' ? `<button class="btn" data-act="join-go">Try again</button><button class="btn ghost" style="margin-top:10px" data-act="join-cancel">Cancel</button>` : ''}</div>`;
 }
 function syncErrorText(code) {
   const e = code || sync.error;
@@ -1293,6 +1297,7 @@ window.addEventListener('hashchange', (ev) => {
   const swap = () => {
     ui.viewer = null; ui.rs = null; ui.scanSheet = false;
     if (!/\/add$/.test(location.hash)) ui.amQ = '';
+    if (!invitedHash()) ui.join = null;
     if (ui.draft?.id && /^#\/(expense|payment)\/view$/.test(location.hash)) {
       const list = location.hash.startsWith('#/payment/') ? S?.payments : S?.expenses;
       const saved = list?.find((x) => x.groupId === ui.draft.groupId && x.id === ui.draft.id && !x.deleted);
@@ -1865,8 +1870,12 @@ const actions = {
     const g = group(d.gid);
     shareText(`Join “${g.name}” on Split Pay, so we can all add expenses: ${groupLink(g)}`);
   },
-  'join-go': async ({ gid, code, sid }) => {
-    const key = `${gid}/${sid}/${code}`;
+  'join-go': async () => {
+    const j = ui.join;
+    if (!j || j.state === 'busy' || j.state === 'done' || !S || !sync.user || sync.user.uid !== S.me) return;
+    const { key, gid, code, sid } = j;
+    j.state = 'busy'; j.err = '';
+    render();
     try {
       if (sid) await claimSlot(gid, sid, code); else await joinGroup(gid, code);
       if (ui.join?.key === key) ui.join.state = 'done';
@@ -1877,7 +1886,7 @@ const actions = {
     }
     render();
   },
-  'join-retry': () => { ui.join = null; render(); },
+  'join-cancel': () => { ui.join = null; history.replaceState(null, '', '#/'); render(); },
 
   // ---- adding people and verifying your email
   'am-email': (d) => mailInvite([d.email], group(d.gid)),

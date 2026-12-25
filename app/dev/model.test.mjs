@@ -463,4 +463,11 @@ test('mergeAmts, sumFor, expenseImpact, itemAction, activityFeed, photo helpers,
   assert.deepEqual(groupPeople({ memberIds: [A] }, [{ payers: 'bad', shares: [null, { id: B, amount: 1 }] }, null]), [A, B]);
 });
 
+test('vJoin requires explicit confirmation and exposes join-go and join-cancel actions', () => {
+  const src = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  assert.equal(/setTimeout\([^)]*join-go/.test(src), false);
+  assert.equal(src.includes('data-act="join-go"'), true);
+  assert.equal(src.includes('data-act="join-cancel"'), true);
+});
+
 console.log(`\n${n} tests passed`);
