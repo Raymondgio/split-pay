@@ -37,7 +37,7 @@ let S = null;
 let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so it can be downloaded)
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, conv: {},
   auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
-  join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false };
+  join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null };
 const $app = document.getElementById('app');
 
 async function saveQuiet() { if (S) await kvPut('state', S); }
@@ -255,7 +255,7 @@ function vOnboard() {
   return `<div class="page"><div style="height:12vh"></div>
     <h2 class="title">Welcome to<br><span class="pos">Split Pay</span></h2>
     <p class="mut" style="margin:10px 0 22px">${invited ? 'A friend invited you to a group. First, type your name.' : 'Split costs with friends. No ads.'} Friends see this name in every group you share, and only you can change it.</p>
-    <div class="lbl">Your name</div>
+    <label class="lbl" for="ob-name">Your name</label>
     <input class="input" id="ob-name" placeholder="e.g. Raymond" autocomplete="off" maxlength="30">
     <div class="bottom"><button class="btn" data-act="onboard" ${ui.obBusy ? 'disabled' : ''}>${ui.obBusy ? 'Saving…' : 'Start'}</button></div>
     <p class="hint" style="margin-top:14px">Logged in as ${esc(sync.user?.email || '')} · <button class="link" data-act="sign-out">Log out</button></p></div>`;
@@ -281,7 +281,7 @@ function vLock() {
   return `<div class="page"><div style="height:16vh"></div>
     <div class="center"><img src="icons/icon.svg" alt="" width="72" height="72" style="border-radius:18px"></div>
     <h2 class="title center" style="margin-top:18px">Split Pay is locked</h2>
-    <div class="lbl center">Enter your PIN</div>
+    <label class="lbl center" for="lock-pin">Enter your PIN</label>
     <input class="input center pin" id="lock-pin" type="password" inputmode="numeric" autocomplete="off" maxlength="8">
     <div class="hint err" id="lock-err"></div>
     <button class="btn" style="margin-top:14px" data-act="unlock" ${ui.pinBusy ? 'disabled' : ''}>${ui.pinBusy ? 'Checking…' : 'Unlock'}</button>
@@ -386,7 +386,7 @@ function vGroup(g) {
       <button class="btn" style="margin-top:12px" data-act="go" data-to="#/g/${esc(g.id)}/add">+ Add group members</button>
       <button class="btn ghost" style="margin-top:10px" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button></div>` : ''}
     ${sum}
-    <div class="chips"><button class="chip pri" data-act="go" data-to="#/g/${esc(g.id)}/bal">Settle up</button>
+    <div class="chips wrap"><button class="chip pri" data-act="go" data-to="#/g/${esc(g.id)}/bal">Settle up</button>
       <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/bal">Balances</button>
       <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/totals">Totals</button>
       <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/wb">Whiteboard</button>
@@ -503,7 +503,7 @@ function mailInvite(emails, g) {
 function authForm() {
   const a = ui.auth, m = a.mode;
   const title = m === 'signup' ? 'Create an account' : m === 'reset' ? 'Reset your password' : 'Log in';
-  const field = (k, label, type, auto, ph) => `<div class="lbl">${label}</div><input class="input" id="auth-${k}" data-in="auth" data-k="${k}" type="${type}" value="${esc(a[k])}" autocomplete="${auto}" placeholder="${ph}" ${k === 'email' ? 'inputmode="email" autocapitalize="off"' : ''}>`;
+  const field = (k, label, type, auto, ph) => `<label class="lbl" for="auth-${k}">${label}</label><input class="input" id="auth-${k}" data-in="auth" data-k="${k}" type="${type}" value="${esc(a[k])}" autocomplete="${auto}" placeholder="${ph}" ${k === 'email' ? 'inputmode="email" autocapitalize="off"' : ''}>`;
   return `<h2 class="title" style="font-size:24px">${title}</h2>
     ${m === 'signup' ? '<p class="mut" style="margin:6px 0 0">Use any email you can open, so you can reset the password later.</p>' : ''}
     ${m === 'reset' ? '<p class="mut" style="margin:6px 0 0">We will email you a link to choose a new password.</p>' : ''}
@@ -795,7 +795,7 @@ function vPayerSheet(d) {
     const sel = !multi && pid === id;
     return `<button type="button" class="person payer-opt" data-act="payer-pick" data-id="${esc(id)}" aria-pressed="${sel}" ${sel ? 'autofocus' : ''}>${av(id)}<div class="n">${who(id)}${tag(id)}</div>${sel ? '<span class="payer-check" aria-hidden="true">✓</span>' : ''}</button>`;
   }).join('');
-  return `<dialog id="payer-sheet" class="psheet" closedby="any" aria-labelledby="payer-sheet-title">
+  return `<dialog id="payer-sheet" class="psheet" data-modal="payer" closedby="any" aria-labelledby="payer-sheet-title">
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="top"><h1 id="payer-sheet-title">Who paid?</h1><button type="button" class="act" data-act="payer-close" style="color:var(--muted)">Cancel</button></div>
     <div class="payer-list">${rows}
@@ -894,25 +894,26 @@ function vReceipt() {
 }
 function vReceiptSheet() {
   const s = ui.rs, d = ui.draft;
-  const f = (k, label, ph = '', mode = 'decimal') => `<label class="rf"><span>${label}</span><input class="input" id="rs-${k}" data-in="rs" data-k="${k}" value="${esc(s[k] ?? '')}" placeholder="${ph}" inputmode="${mode}" autocomplete="off"></label>`;
+  const f = (k, label, ph = '', mode = 'decimal', auto = false) => `<label class="rf"><span>${label}</span><input class="input" id="rs-${k}" data-in="rs" data-k="${k}" value="${esc(s[k] ?? '')}" placeholder="${ph}" inputmode="${mode}" autocomplete="off"${auto ? ' autofocus' : ''}></label>`;
   let body, title, save;
   if (s.k === 'item') {
     title = s.i >= 0 ? 'Edit item' : 'Add item'; save = 'r-save-item';
     body = `${s.raw ? `<div class="unclear" style="margin:0"><small class="mut">Read from receipt</small><code>${esc(s.raw)}</code></div>` : ''}
-      <label class="rf"><span>Item name</span><input class="input" id="rs-name" data-in="rs" data-k="name" value="${esc(s.name)}" maxlength="60" autocomplete="off"></label>
+      <label class="rf"><span>Item name</span><input class="input" id="rs-name" data-in="rs" data-k="name" value="${esc(s.name)}" maxlength="60" autocomplete="off" autofocus></label>
       <div class="rgrid">${f('qty', 'Qty', '1', 'numeric')}${f('unit', 'Price each', '0')}</div>
       ${f('line', 'Line total', '0')}
       <div class="hint" style="text-align:left">Qty × price fills the line total. If the receipt shows a different line total, type it.</div>
-      ${s.i >= 0 ? '<button class="btn danger" data-act="r-del-item">Delete item</button>' : ''}`;
+      ${s.i >= 0 ? '<button type="button" class="btn danger" data-act="r-del-item">Delete item</button>' : ''}`;
   } else {
     title = 'Service, tax and total'; save = 'r-save-totals';
     body = `<div class="hint" style="text-align:left">Type an amount, or a % for service and tax (e.g. 5%).</div>
-      <div class="rgrid">${f('service', 'Service', '0 or 5%')}${f('tax', esc(s.tax_label || 'Tax'), '0 or 10%')}${f('discount', 'Discount', '0')}${f('rounding', 'Rounding', '0', 'text')}</div>
+      <div class="rgrid">${f('service', 'Service', '0 or 5%', 'decimal', true)}${f('tax', esc(s.tax_label || 'Tax'), '0 or 10%')}${f('discount', 'Discount', '0')}${f('rounding', 'Rounding', '0', 'text')}</div>
       ${f('total', 'Total on receipt', '0')}<div class="hint" id="rs-check" style="text-align:left">${esc(totalsCheck(s, d))}</div>`;
   }
-  return `<div class="backdrop" data-act="r-close"></div><div class="rsheet" role="dialog" aria-label="${title}">
-    <div class="top"><h1>${title}</h1><button class="act" data-act="r-close" style="color:var(--muted)">Cancel</button></div>
-    ${body}<button class="btn" data-act="${save}">Save</button></div>`;
+  return `<dialog id="receipt-sheet" class="psheet form-sheet" data-modal="receipt" closedby="any" aria-labelledby="receipt-sheet-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="receipt-sheet-title">${title}</h1><button type="button" class="act" data-act="r-close" style="color:var(--muted)">Cancel</button></div>
+    ${body}<button type="button" class="btn" data-act="${save}">Save</button></dialog>`;
 }
 /** Amount or "n%" of a base; rounding may be negative. */
 function pctOr(str, base, cur, neg = false) {
@@ -957,12 +958,13 @@ function vReceiptAssign() {
     <div class="bottom rbottom">${sums}<button class="btn" data-act="r-use" ${s.ok ? '' : 'disabled'}>Use this split</button></div></div>`;
 }
 function vScanSheet() {
-  return `<div class="backdrop" data-act="scan-close"></div><div class="rsheet" role="dialog" aria-label="Scan receipt">
-    <div class="top"><h1>Scan receipt</h1><button class="act" data-act="scan-close" style="color:var(--muted)">Cancel</button></div>
+  return `<dialog id="scan-sheet" class="psheet" data-modal="scan" closedby="any" aria-labelledby="scan-sheet-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="scan-sheet-title">Scan receipt</h1><button type="button" class="act" data-act="scan-close" style="color:var(--muted)">Cancel</button></div>
     <label class="srow">📷 Take photo<input type="file" accept="image/*" capture="environment" data-receipt="1" hidden></label>
     <label class="srow">🖼️ Choose from gallery<input type="file" accept="image/*" data-receipt="1" hidden></label>
-    <button class="srow" data-act="r-type">⌨️ Type the items instead</button>
-    <div class="hint" style="text-align:left">Read on this phone: the photo is not sent anywhere. The first scan downloads the reader once (about 5 MB, Wi-Fi recommended). Works offline after that.</div></div>`;
+    <button type="button" class="srow" data-act="r-type">⌨️ Type the items instead</button>
+    <div class="hint" style="text-align:left">Read on this phone: the photo is not sent anywhere. The first scan downloads the reader once (about 5 MB, Wi-Fi recommended). Works offline after that.</div></dialog>`;
 }
 const vScanning = () => `<div class="backdrop solid"></div><div class="rsheet" role="status" aria-live="polite"><h1 style="font-size:18px">Scan receipt</h1>
   <div class="hint" id="scan-l" style="text-align:left">${esc(ui.scan.label)}</div><div class="track"><span id="scan-p" style="width:${Math.round(ui.scan.p * 100)}%"></span></div></div>`;
@@ -1076,19 +1078,36 @@ function vPaymentView() {
   </div>`;
 }
 function vPayment() {
-  const d = ui.draft, g = group(d.groupId);
-  const sel = (k, v) => `<select data-in="d" data-k="${k}" data-re="1">${draftMembers(d).map((id) => opt(id, nm(id), v)).join('')}</select>`;
+  const d = ui.draft;
+  const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
+  const rowBtn = (field, label, id) => `<button type="button" class="boxrow payer-row" data-act="person-open" data-field="${field}"><span class="mut">${label}</span><span class="payer-val">${av(id, 'sm')}<span>${who(id)}</span><span class="mut chev" aria-hidden="true">›</span></span></button>`;
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit payment' : 'Record a payment'}</h1><button class="act" data-act="save-payment">Save</button></div>
     <div class="flow">${av(d.from, 'lg')}<div class="arrow">→</div>${av(d.to, 'lg')}</div>
-    <div class="boxrow"><span class="mut">From</span>${sel('from', d.from)}</div>
-    <div class="boxrow"><span class="mut">To</span>${sel('to', d.to)}</div>
+    ${rowBtn('from', 'From', d.from)}
+    ${rowBtn('to', 'To', d.to)}
     <div class="field" style="margin-top:10px"><div class="tile cur"><select data-in="d" data-k="currency" aria-label="Currency">${curOpts(d.currency)}</select></div>
       <input class="big" data-in="d" data-k="amountStr" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off"></div>
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
     ${photoStrip(d, 'For example the bank transfer screenshot.')}
     <div class="hint" style="margin-top:18px">This only records the payment.<br>No money moves inside the app.</div>
     ${d.id ? `<button class="btn danger" style="margin-top:22px" data-act="delete-payment">Delete payment</button>` : ''}
-    <div class="bottom"><button class="btn" data-act="save-payment">Save payment</button></div></div>`;
+    <div class="bottom"><button class="btn" data-act="save-payment">Save payment</button></div>
+    ${ui.personSheet ? vPersonSheet(d) : ''}</div>`;
+}
+function vPersonSheet(d) {
+  const s = ui.personSheet, m = draftMembers(d);
+  const list = [...m.filter((id) => id === S.me), ...m.filter((id) => id !== S.me)];
+  const cur = s.field === 'to' ? d.to : d.from;
+  const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
+  const rows = list.map((id) => {
+    const sel = id === cur;
+    return `<button type="button" class="person payer-opt" data-act="person-pick" data-id="${esc(id)}" aria-pressed="${sel}" ${sel ? 'autofocus' : ''}>${av(id)}<div class="n">${who(id)}${tag(id)}</div>${sel ? '<span class="payer-check" aria-hidden="true">✓</span>' : ''}</button>`;
+  }).join('');
+  return `<dialog id="person-sheet" class="psheet" data-modal="person" closedby="any" aria-labelledby="person-sheet-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="person-sheet-title">${esc(s.title)}</h1><button type="button" class="act" data-act="person-close" style="color:var(--muted)">Cancel</button></div>
+    <div class="payer-list">${rows}</div>
+  </dialog>`;
 }
 
 // ------------------------------------------------------------- search
@@ -1210,7 +1229,7 @@ function vAccount() {
     <div class="lbl">Your data</div>
     <button class="setrow" data-act="backup"><div><b>Download a copy</b><small>All your groups and expenses as one file</small></div><span class="pos">Save</span></button>
     ${legacy ? `<button class="setrow" data-act="legacy-download"><div><b>Download your 1.x data</b><small>What was on this phone before 2.0 (also saved online when you logged in)</small></div><span class="pos">Save</span></button>` : ''}
-    <p class="hint" style="margin-top:22px">Split Pay ${APP_VERSION} · ${S.expenses.filter((e) => !e.deleted).length} expenses · stored online in Firebase, with a copy on this phone for offline use</p>
+    <p class="hint" style="margin-top:22px">Split Pay ${APP_VERSION} · ${(() => { const n = S.expenses.filter((e) => !e.deleted).length; return `${n} ${n === 1 ? 'expense' : 'expenses'}`; })()} · stored online in Firebase, with a copy on this phone for offline use</p>
     </div>${tabs('account')}`;
 }
 function vRates() {
@@ -1239,8 +1258,8 @@ function vLockSetup() {
   if (!L) {
     return `<div class="page sheet">${topBack('App lock')}
       <p class="hint" style="text-align:left;margin:6px 0 14px">Ask for a PIN when Split Pay opens, and after it has been in the background for one minute.</p>
-      <div class="lbl">New PIN (4 to 8 digits)</div><input class="input pin" id="pin1" type="password" inputmode="numeric" maxlength="8" autocomplete="off">
-      <div class="lbl">Type it again</div><input class="input pin" id="pin2" type="password" inputmode="numeric" maxlength="8" autocomplete="off">
+      <label class="lbl" for="pin1">New PIN (4 to 8 digits)</label><input class="input pin" id="pin1" type="password" inputmode="numeric" maxlength="8" autocomplete="off">
+      <label class="lbl" for="pin2">Type it again</label><input class="input pin" id="pin2" type="password" inputmode="numeric" maxlength="8" autocomplete="off">
       <div class="hint err" id="pin-err" style="margin-top:8px"></div>
       <div class="bottom"><button class="btn" data-act="lock-on">Turn on app lock</button></div></div>`;
   }
@@ -1248,7 +1267,18 @@ function vLockSetup() {
     <div class="setrow"><div><b>App lock is on</b><small>Locks on open and after one minute in the background</small></div><span class="pos">On</span></div>
     ${bioOk ? `<button class="setrow" data-act="toggle-bio"><div><b>Unlock with fingerprint</b><small>Uses the phone’s own fingerprint or face unlock</small></div><div class="switch ${L.bio ? 'on' : ''}"></div></button>` : ''}
     <button class="btn danger" style="margin-top:22px" data-act="lock-off">Turn off app lock</button>
-    <p class="hint" style="margin-top:14px">If you forget the PIN, tap “Forgot PIN?” to log out, then log in again with your email and password. Your groups are online, so nothing is lost.</p></div>`;
+    <p class="hint" style="margin-top:14px">If you forget the PIN, tap “Forgot PIN?” to log out, then log in again with your email and password. Your groups are online, so nothing is lost.</p>
+    ${ui.pinOff ? vPinOffSheet() : ''}</div>`;
+}
+function vPinOffSheet() {
+  const err = ui.pinOff?.err || '';
+  return `<dialog id="pin-off-sheet" class="psheet form-sheet" data-modal="pin-off" closedby="any" aria-labelledby="pin-off-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="pin-off-title">Turn off app lock</h1><button type="button" class="act" data-act="lock-off-close" style="color:var(--muted)">Cancel</button></div>
+    <label class="lbl" for="pin-off-input" style="margin-top:0">Current PIN</label>
+    <input class="input center pin" id="pin-off-input" type="password" inputmode="numeric" autocomplete="off" maxlength="8" autofocus>
+    <div class="hint err" id="pin-off-err" style="text-align:left">${esc(err)}</div>
+    <button type="button" class="btn" id="pin-off-submit" data-act="lock-off-confirm">Turn off lock</button></dialog>`;
 }
 
 // ---------------------------------------------------------------- router
@@ -1312,10 +1342,21 @@ function render() {
       <span>${n > 1 ? 'Swipe for the next photo · ' : ''}Tap the photo to close</span></div>`;
   }
   $app.innerHTML = html;
-  const dlg = document.getElementById('payer-sheet');
+  const dlg = $app.querySelector('dialog[data-modal]');
   if (dlg && !dlg.open) {
     if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
-    dlg.addEventListener('close', () => { if (ui.payerSheet) { ui.payerSheet = false; render(); } }, { once: true });
+    const kind = dlg.dataset.modal;
+    dlg.addEventListener('close', () => {
+      const open = (kind === 'payer' && ui.payerSheet) || (kind === 'person' && ui.personSheet)
+        || (kind === 'scan' && ui.scanSheet) || (kind === 'receipt' && ui.rs) || (kind === 'pin-off' && ui.pinOff);
+      if (!open) return;
+      if (kind === 'payer') ui.payerSheet = false;
+      else if (kind === 'person') ui.personSheet = null;
+      else if (kind === 'scan') ui.scanSheet = false;
+      else if (kind === 'receipt') ui.rs = null;
+      else if (kind === 'pin-off') ui.pinOff = null;
+      render();
+    }, { once: true });
     if (!('closedBy' in HTMLDialogElement.prototype)) {
       const outside = (e) => { const r = dlg.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
       let downOut = false;
@@ -1342,7 +1383,7 @@ function navKind(oldHash, newHash) {
 }
 window.addEventListener('hashchange', (ev) => {
   const swap = () => {
-    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false;
+    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null;
     if (!/\/add$/.test(location.hash)) ui.amQ = '';
     if (!invitedHash()) ui.join = null;
     if (ui.draft?.id && /^#\/(expense|payment)\/view$/.test(location.hash)) {
@@ -1487,7 +1528,7 @@ document.addEventListener('visibilitychange', () => {
 
 // ------------------------------------------------------ online data hooks
 function resetUiTransient() {
-  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, locked: false, pinBusy: false });
+  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, locked: false, pinBusy: false });
 }
 /** Someone logged in: their own (empty or saved) view on this phone. */
 function onAccount(uid) {
@@ -1671,6 +1712,27 @@ const actions = {
       x.payerMode = 'single';
       x.payerId = d.id;
     }
+    render();
+  },
+  'person-open': (d) => {
+    if (!ui.draft || ui.draft.type !== 'payment') return;
+    const field = d.field === 'to' ? 'to' : 'from';
+    ui.personSheet = { field, title: field === 'to' ? 'Paid to whom?' : 'Who paid?' };
+    render();
+  },
+  'person-close': () => { ui.personSheet = null; render(); },
+  'person-pick': (d) => {
+    const x = ui.draft, s = ui.personSheet;
+    if (!x || x.type !== 'payment' || !s) return;
+    const picked = d.id;
+    if (s.field === 'from') {
+      if (picked === x.to) x.to = x.from;
+      x.from = picked;
+    } else {
+      if (picked === x.from) x.from = x.to;
+      x.to = picked;
+    }
+    ui.personSheet = null;
     render();
   },
   'x-method': (d) => { const x = ui.draft; x.method = d.m; x.vals = {}; if (d.m === 'shares') draftMembers(x).forEach((id) => { x.vals[id] = '1'; }); render(); },
@@ -1868,13 +1930,29 @@ const actions = {
     S.settings.lock = { salt, hash: await hashPin(a, salt), bio: null, fails: 0, until: 0 };
     await commit(); toast('App lock is on');
   },
-  'lock-off': async () => {
-    const pin = prompt('Type your current PIN to turn off the lock');
-    if (pin === null) return;
-    const r = await checkPinWithLimit(pin);
+  'lock-off': () => { ui.pinOff = { err: '' }; render(); },
+  'lock-off-close': () => { ui.pinOff = null; render(); },
+  'lock-off-confirm': async () => {
+    const input = document.getElementById('pin-off-input');
+    const errEl = document.getElementById('pin-off-err');
+    const btn = document.getElementById('pin-off-submit');
+    if (!input || !ui.pinOff) return;
+    if (btn) btn.disabled = true;
+    const r = await checkPinWithLimit(input.value);
+    if (btn) btn.disabled = false;
     if (r.busy || r.signedOut) return;
-    if (!r.ok) return toast(r.waitSec ? `Too many wrong tries. Wait ${r.waitSec}s.` : 'Wrong PIN.');
-    S.settings.lock = null; await commit(); toast('App lock is off');
+    if (!r.ok) {
+      const msg = r.waitSec ? `Too many wrong tries. Wait ${r.waitSec}s.` : 'Wrong PIN.';
+      if (ui.pinOff) ui.pinOff.err = msg;
+      if (errEl) errEl.textContent = msg;
+      input.value = '';
+      input.focus();
+      return;
+    }
+    ui.pinOff = null;
+    S.settings.lock = null;
+    await commit();
+    toast('App lock is off');
   },
   'toggle-bio': async () => {
     const L = S.settings.lock;
@@ -2073,6 +2151,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key !== 'Enter') return;
   if (e.target.id === 'ob-name') actions.onboard();
   if (e.target.id === 'lock-pin') actions.unlock();
+  if (e.target.id === 'pin-off-input') actions['lock-off-confirm']();
   if (e.target.id?.startsWith('auth-')) actions['auth-submit']();
 });
 
