@@ -1,4 +1,5 @@
 // Photos (stored apart from the main data) and image making for sharing.
+import { isSafePhotoData } from './model.js';
 
 const DB = 'splitpay';
 export function idb() {
@@ -23,9 +24,11 @@ async function tx(store, mode, fn) {
 }
 export const kvGet = (k) => tx('kv', 'readonly', (s) => s.get(k));
 export const kvPut = (k, v) => tx('kv', 'readwrite', (s) => s.put(v, k));
+export const kvDel = (k) => tx('kv', 'readwrite', (s) => s.delete(k));
 export const photoGet = (id) => tx('photos', 'readonly', (s) => s.get(id));
 export const photoPut = (id, data) => tx('photos', 'readwrite', (s) => s.put(data, id));
 export const photoDel = (id) => tx('photos', 'readwrite', (s) => s.delete(id));
+export const photoClear = () => tx('photos', 'readwrite', (s) => s.clear());
 export async function photoAll() {
   const db = await idb();
   return new Promise((res, rej) => {
@@ -67,13 +70,27 @@ export async function compressImage(file) {
  * older, bigger ones are shrunk step by step until they fit `maxChars` (about 150 KB).
  */
 export async function shrinkDataUrl(dataUrl, maxChars = 200_000) {
-  if (dataUrl.length <= maxChars) return dataUrl;
+  if (!isSafePhotoData(dataUrl, 10_000_000)) return null;
+  if (isSafePhotoData(dataUrl, maxChars)) return dataUrl;
   const img = await loadImg(dataUrl);
   for (const [side, q] of [[PHOTO_SIDE, PHOTO_Q], [800, 0.5], [700, 0.45], [600, 0.4]]) {
     const out = encode(img, side, q);
-    if (out.length <= maxChars) return out;
+    if (isSafePhotoData(out, maxChars)) return out;
   }
   return null;
+}
+
+/** Decode a validated raster base64 data URL into a Blob without calling fetch(). */
+export function dataUrlToBlob(dataUrl) {
+  if (!isSafePhotoData(dataUrl)) return null;
+  const m = dataUrl.match(/^data:(image\/(?:webp|jpeg|png));base64,([A-Za-z0-9+/]+=*)$/);
+  if (!m) return null;
+  try {
+    const bin = atob(m[2]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: m[1] });
+  } catch { return null; }
 }
 
 /**

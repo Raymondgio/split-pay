@@ -13,6 +13,29 @@ export const GROUP_EDIT = ['name', 'type', 'simplify', 'whiteboard', 'tripStart'
 const ROW_META = ['updatedAt', 'updatedBy', 'createdBy', 'ids', 'kind'];
 
 export const isSlot = (id) => typeof id === 'string' && id.startsWith('s_');
+const dict = () => Object.create(null);
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const str = (v) => (typeof v === 'string' ? v : '');
+const hasOwn = (o, k) => !!o && Object.hasOwn(o, k);
+
+function cloneSafe(v, depth = 0) {
+  if (depth > 20 || v === null || typeof v === 'function' || typeof v === 'symbol') return null;
+  if (typeof v !== 'object') return v;
+  if (typeof v.toDate === 'function') { try { return v.toDate().toISOString(); } catch { return ''; } }
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? '' : v.toISOString();
+  if (Array.isArray(v)) return v.map((x) => cloneSafe(x, depth + 1));
+  const out = {};
+  for (const k of Object.keys(v)) {
+    if (k === '__proto__') continue;
+    const val = v[k];
+    if (typeof val === 'function' || typeof val === 'symbol' || val === undefined) continue;
+    out[k] = cloneSafe(val, depth + 1);
+  }
+  return out;
+}
+function deepCopy(v) {
+  try { return structuredClone(v); } catch { return cloneSafe(v); }
+}
 
 const pickRandom = (alphabet, n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => alphabet[b % alphabet.length]).join('');
 /** 20 characters, no look-alikes; used for group and slot links. */
@@ -23,7 +46,7 @@ export const newSlotId = () => 's_' + pickRandom('ABCDEFGHIJKLMNOPQRSTUVWXYZabcd
 export function toIso(v) {
   if (!v) return '';
   if (typeof v === 'string') return v;
-  if (typeof v.toDate === 'function') return v.toDate().toISOString();
+  if (typeof v.toDate === 'function') { try { return v.toDate().toISOString(); } catch { return ''; } }
   return '';
 }
 
@@ -35,31 +58,44 @@ export function stable(v) {
 }
 
 // ------------------------------------------------------------- slot aliases
+const MAX_SAFE_BI = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BI = BigInt(-Number.MAX_SAFE_INTEGER);
+function safeSum(a, b) {
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return Number.NaN;
+  const s = BigInt(a) + BigInt(b);
+  return s > MAX_SAFE_BI || s < MIN_SAFE_BI ? Number.NaN : Number(s);
+}
 function mergeAmts(list, sw) {
+  if (!Array.isArray(list)) return [];
   const out = [];
-  for (const a of list || []) {
+  for (const a of list) {
+    if (!isObj(a)) continue;
     const id = sw(a.id), hit = out.find((x) => x.id === id);
-    if (hit) hit.amount += a.amount; else out.push({ ...a, id });
+    if (hit) hit.amount = safeSum(hit.amount, a.amount); else out.push({ ...a, id });
   }
   return out;
 }
 function renameKeys(obj, from, to) {
-  if (!obj || typeof obj !== 'object' || !(from in obj)) return obj;
+  if (!isObj(obj) || !hasOwn(obj, from)) return obj;
   const out = { ...obj };
-  if (!(to in out)) out[to] = out[from];
+  if (!hasOwn(out, to)) out[to] = out[from];
   delete out[from];
   return out;
 }
 export function rowHas(row, pid) {
-  if (row.payers) return [...row.payers, ...row.shares].some((a) => a.id === pid) || row.input?.payerId === pid;
+  if (!isObj(row)) return false;
+  if (Array.isArray(row.payers) || Array.isArray(row.shares)) {
+    const items = [...(Array.isArray(row.payers) ? row.payers : []), ...(Array.isArray(row.shares) ? row.shares : [])];
+    return items.some((a) => isObj(a) && a.id === pid) || (isObj(row.input) && row.input.payerId === pid);
+  }
   return row.from === pid || row.to === pid;
 }
 export function renameInRow(row, from, to) {
   const sw = (id) => (id === from ? to : id);
-  if (row.payers) {
+  if (Array.isArray(row.payers) || Array.isArray(row.shares)) {
     row.payers = mergeAmts(row.payers, sw);
     row.shares = mergeAmts(row.shares, sw);
-    if (row.input) {
+    if (isObj(row.input)) {
       const i = row.input;
       i.payerId = sw(i.payerId);
       for (const k of ['inc', 'vals', 'payAmts', 'with']) i[k] = renameKeys(i[k], from, to);
@@ -78,58 +114,113 @@ const GROUP_DEFAULTS = { name: '', type: 'Other', simplify: false, whiteboard: '
 // ---------------------------------------------------------------- photos
 export const MAX_PHOTOS = 3;
 export const PHOTO_KEEP_MONTHS = 12;
+export const MAX_PHOTO_CHARS = 250_000;
+const SAFE_PHOTO_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SAFE_PHOTO_DATA_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/]+=*$/;
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+export const isSafePhotoId = (id) => typeof id === 'string' && SAFE_PHOTO_ID_RE.test(id);
+export const isSafePhotoData = (s, maxChars = MAX_PHOTO_CHARS) =>
+  typeof s === 'string' && s.length > 0 && s.length <= maxChars && SAFE_PHOTO_DATA_RE.test(s);
+
 /**
  * An item's photos as [{ id, at }] (at = when the photo was added, ISO). Up to 2.1 an expense had
  * one `photoId`; it reads as one photo added when the expense was created.
  */
 export function photoList(row) {
-  if (Array.isArray(row.photos)) return row.photos.filter((p) => p && typeof p.id === 'string').slice(0, MAX_PHOTOS).map((p) => ({ id: p.id, at: String(p.at || '') }));
-  return row.photoId ? [{ id: row.photoId, at: String(row.createdAt || row.updatedAt || '') }] : [];
+  if (!isObj(row)) return [];
+  if (Array.isArray(row.photos)) {
+    return row.photos
+      .filter((p) => isObj(p) && isSafePhotoId(p.id))
+      .slice(0, MAX_PHOTOS)
+      .map((p) => ({ id: p.id, at: str(p.at) }));
+  }
+  return isSafePhotoId(row.photoId) ? [{ id: row.photoId, at: str(row.createdAt) || str(row.updatedAt) }] : [];
 }
 /** Start of the window: photos added before this are removed online. */
 export function photoCutoff(now = new Date()) {
   const d = new Date(now); d.setMonth(d.getMonth() - PHOTO_KEEP_MONTHS);
   return d.toISOString();
 }
-export const photoExpired = (p, cutoff) => !!p.at && p.at < cutoff;
+export function photoExpired(p, cutoff) {
+  if (!isObj(p) || typeof p.at !== 'string' || !ISO_TS_RE.test(p.at) || !parseIsoDate(p.at.slice(0, 10))) return false;
+  const pt = Date.parse(p.at), ct = Date.parse(cutoff);
+  return !Number.isNaN(pt) && !Number.isNaN(ct) && pt < ct;
+}
 
 export function derive(raw, me, hints = {}) {
   const groups = [], expenses = [], payments = [];
   const people = new Map();
+  const rawProfiles = isObj(raw?.profiles) ? raw.profiles : dict();
+  const rawGroups = isObj(raw?.groups) ? raw.groups : dict();
+  const rawItems = isObj(raw?.items) ? raw.items : dict();
+  const safeHints = isObj(hints) ? hints : dict();
   const profile = (u) => {
-    const p = raw.profiles[u];
-    return p ? { id: u, name: p.name || 'Someone', color: p.color || '#888' } : { id: u, name: '…', color: '#888', loading: true };
+    const p = hasOwn(rawProfiles, u) && isObj(rawProfiles[u]) ? rawProfiles[u] : null;
+    return p ? { id: u, name: str(p.name) || 'Someone', color: str(p.color) || '#888' } : { id: u, name: '…', color: '#888', loading: true };
   };
   people.set(me, profile(me));
-  for (const [gid, r] of Object.entries(raw.groups)) {
-    const slots = r.slots || {}, claims = r.claims || {};
-    const memberUids = r.memberUids || [], pastUids = r.pastUids || [];
-    const open = Object.keys(slots).filter((s) => !slots[s].revoked && !claims[s]).sort((a, b) => (slots[a].n || 0) - (slots[b].n || 0));
-    const g = { id: gid, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt), ownerUid: r.ownerUid || '', inviteCode: r.inviteCode || '',
-      slots, claims, memberUids, pastUids, memberIds: [...memberUids, ...open], shared: true };
-    for (const k of GROUP_EDIT) g[k] = r[k] ?? GROUP_DEFAULTS[k];
-    groups.push(g);
-    for (const u of [...memberUids, ...pastUids, ...Object.values(claims)]) if (!people.has(u)) people.set(u, profile(u));
-    for (const s of Object.keys(slots)) {
-      if (claims[s] || people.has(s)) continue;
-      people.set(s, { id: s, name: hints[s] || `Invite ${slots[s].n || '?'}`, color: '#5B6170', slot: true, pending: !slots[s].revoked, revoked: !!slots[s].revoked, hint: !!hints[s] });
-    }
-    for (const [id, d] of Object.entries(raw.items[gid] || {})) {
-      const { updatedAt, kind, ids, ...rest } = d; // a Timestamp can't be copied with structuredClone
-      const row = structuredClone(rest);
-      row.id = id; row.groupId = gid;
-      row.updatedAt = toIso(updatedAt);
-      row.updatedBy = d.updatedBy || '';
-      row.photos = photoList(row);
-      delete row.photoId;
-      for (const [from, to] of Object.entries(claims)) if (rowHas(row, from)) renameInRow(row, from, to);
-      (kind === 'payment' ? payments : expenses).push(row);
-    }
+  for (const [gid, r] of Object.entries(rawGroups)) {
+    try {
+      if (!isObj(r)) continue;
+      const slots = {};
+      if (isObj(r.slots)) {
+        for (const [s, sv] of Object.entries(r.slots)) if (isObj(sv)) slots[s] = sv;
+      }
+      const claims = {};
+      if (isObj(r.claims)) {
+        for (const [s, cv] of Object.entries(r.claims)) if (typeof cv === 'string' && cv) claims[s] = cv;
+      }
+      const memberUids = Array.isArray(r.memberUids) ? r.memberUids.filter((u) => typeof u === 'string') : [];
+      const pastUids = Array.isArray(r.pastUids) ? r.pastUids.filter((u) => typeof u === 'string') : [];
+      const open = Object.keys(slots).filter((s) => !slots[s].revoked && !hasOwn(claims, s)).sort((a, b) => (slots[a].n || 0) - (slots[b].n || 0));
+      const g = {
+        id: gid, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt), ownerUid: str(r.ownerUid), inviteCode: str(r.inviteCode),
+        slots, claims, memberUids, pastUids, memberIds: [...memberUids, ...open], shared: true,
+        name: str(r.name), type: str(r.type) || 'Other', simplify: !!r.simplify, whiteboard: str(r.whiteboard),
+        tripStart: str(r.tripStart), tripEnd: str(r.tripEnd), deleted: !!r.deleted,
+      };
+      groups.push(g);
+      for (const u of [...memberUids, ...pastUids, ...Object.values(claims)]) if (!people.has(u)) people.set(u, profile(u));
+      for (const s of Object.keys(slots)) {
+        if (hasOwn(claims, s) || people.has(s)) continue;
+        const hint = hasOwn(safeHints, s) && typeof safeHints[s] === 'string' ? safeHints[s] : '';
+        people.set(s, { id: s, name: hint || `Invite ${slots[s].n || '?'}`, color: '#5B6170', slot: true, pending: !slots[s].revoked, revoked: !!slots[s].revoked, hint: !!hint });
+      }
+      const groupItems = hasOwn(rawItems, gid) && isObj(rawItems[gid]) ? rawItems[gid] : dict();
+      for (const [id, d] of Object.entries(groupItems)) {
+        try {
+          if (!isObj(d)) continue;
+          const { updatedAt, kind, ids, ...rest } = d; // a Timestamp can't be copied with structuredClone
+          const row = deepCopy(rest);
+          if (!isObj(row)) continue;
+          row.id = id; row.groupId = gid;
+          if (d.createdAt !== undefined) row.createdAt = toIso(d.createdAt);
+          if (d.createdBy !== undefined) row.createdBy = str(d.createdBy);
+          row.updatedAt = toIso(updatedAt);
+          row.updatedBy = str(d.updatedBy);
+          if (row.date !== undefined) row.date = str(row.date);
+          if (row.currency !== undefined) row.currency = str(row.currency);
+          if (row.note !== undefined) row.note = str(row.note);
+          row.photos = photoList(row);
+          delete row.photoId;
+          if (kind !== 'payment') {
+            row.payers = Array.isArray(row.payers) ? row.payers.filter((a) => isObj(a) && typeof a.id === 'string') : [];
+            row.shares = Array.isArray(row.shares) ? row.shares.filter((a) => isObj(a) && typeof a.id === 'string') : [];
+          }
+          for (const [from, to] of Object.entries(claims)) if (rowHas(row, from)) renameInRow(row, from, to);
+          (kind === 'payment' ? payments : expenses).push(row);
+        } catch { continue; }
+      }
+    } catch { continue; }
   }
   return { groups, people: [...people.values()], expenses, payments };
 }
 
 // ------------------------------------------------------ change detection
+export const groupKey = (gid) => 'g:' + encodeURIComponent(gid);
+export const itemKey = (gid, id) => `i:${encodeURIComponent(gid)}/${encodeURIComponent(id)}`;
+
 /** Fingerprint of what a person can change in a row (not who/when). */
 export function rowSig(row) {
   const o = {};
@@ -142,11 +233,11 @@ export function rowSig(row) {
 export const groupEdit = (g) => Object.fromEntries(GROUP_EDIT.map((k) => [k, g[k] ?? GROUP_DEFAULTS[k]]));
 export const groupSig = (g) => stable(groupEdit(g));
 
-/** Fingerprints of everything in a view: { 'g:<gid>': sig, '<itemId>': sig }. */
+/** Fingerprints of everything in a view: { 'g:<gid>': sig, 'i:<gid>/<itemId>': sig }. */
 export function sigs(view) {
-  const m = {};
-  for (const g of view.groups) m['g:' + g.id] = groupSig(g);
-  for (const r of [...view.expenses, ...view.payments]) m[r.id] = rowSig(r);
+  const m = dict();
+  for (const g of view.groups) m[groupKey(g.id)] = groupSig(g);
+  for (const r of [...view.expenses, ...view.payments]) m[itemKey(r.groupId, r.id)] = rowSig(r);
   return m;
 }
 
@@ -158,16 +249,17 @@ export function sigs(view) {
 export function overlay(next, prev, mirror, drop = new Set()) {
   if (!prev) return next;
   for (const g of prev.groups || []) {
-    const key = 'g:' + g.id;
-    if (mirror[key] === groupSig(g) || drop.has(key)) continue;
+    const key = groupKey(g.id);
+    if ((hasOwn(mirror, key) && mirror[key] === groupSig(g)) || drop.has(key)) continue;
     const n = next.groups.find((x) => x.id === g.id);
     if (n) Object.assign(n, groupEdit(g));
   }
   for (const [list, nlist] of [[prev.expenses || [], next.expenses], [prev.payments || [], next.payments]]) {
     for (const r of list) {
-      if (mirror[r.id] === rowSig(r) || drop.has(r.id)) continue;
+      const key = itemKey(r.groupId, r.id);
+      if ((hasOwn(mirror, key) && mirror[key] === rowSig(r)) || drop.has(key)) continue;
       if (!next.groups.some((g) => g.id === r.groupId)) continue; // group gone (left or removed)
-      const i = nlist.findIndex((x) => x.id === r.id);
+      const i = nlist.findIndex((x) => x.groupId === r.groupId && x.id === r.id);
       if (i >= 0) nlist[i] = r; else nlist.push(r);
     }
   }
@@ -178,13 +270,13 @@ export function overlay(next, prev, mirror, drop = new Set()) {
 export function pending(view, mirror, sent, onlineGroups) {
   const groups = [], items = [];
   for (const g of view.groups) {
-    const key = 'g:' + g.id, s = groupSig(g);
-    if (mirror[key] !== s && sent[key] !== s && onlineGroups.has(g.id)) groups.push({ key, sig: s, g });
+    const key = groupKey(g.id), s = groupSig(g);
+    if ((!hasOwn(mirror, key) || mirror[key] !== s) && (!hasOwn(sent, key) || sent[key] !== s) && onlineGroups.has(g.id)) groups.push({ key, sig: s, g });
   }
   for (const [kind, list] of [['expense', view.expenses], ['payment', view.payments]]) {
     for (const row of list) {
-      const s = rowSig(row);
-      if (mirror[row.id] !== s && sent[row.id] !== s && onlineGroups.has(row.groupId)) items.push({ key: row.id, sig: s, kind, row });
+      const key = itemKey(row.groupId, row.id), s = rowSig(row);
+      if ((!hasOwn(mirror, key) || mirror[key] !== s) && (!hasOwn(sent, key) || sent[key] !== s) && onlineGroups.has(row.groupId)) items.push({ key, sig: s, kind, row });
     }
   }
   return { groups, items };
@@ -195,18 +287,47 @@ export function itemDoc(row, kind, me) {
   const d = JSON.parse(JSON.stringify(row));
   for (const k of ROW_META) delete d[k];
   d.kind = kind;
-  d.ids = kind === 'payment' ? [...new Set([row.from, row.to])] : [...new Set([...row.payers, ...row.shares].map((a) => a.id))];
+  const rawIds = kind === 'payment'
+    ? [row.from, row.to]
+    : [...(Array.isArray(row.payers) ? row.payers : []), ...(Array.isArray(row.shares) ? row.shares : [])].map((a) => (isObj(a) ? a.id : ''));
+  d.ids = [...new Set(rawIds.filter((id) => typeof id === 'string' && id))];
   d.createdBy = row.createdBy || me;
   d.updatedBy = me;
   return d;
 }
 
+/** Basic client check matching firestore.rules itemOk, so malformed rows are never retried online. */
+export function itemDocValid(d) {
+  return isObj(d)
+    && (d.kind === 'expense' || d.kind === 'payment')
+    && typeof d.groupId === 'string' && d.groupId.length > 0
+    && Number.isInteger(d.amount) && d.amount > 0 && d.amount <= 1e15
+    && typeof d.currency === 'string' && /^[A-Z]{3}$/.test(d.currency)
+    && Array.isArray(d.ids) && d.ids.length >= 1 && d.ids.length <= 50;
+}
+
+/** Sum all matching entries for `id` in a payers/shares list safely. */
+export function sumFor(list, id) {
+  if (!Array.isArray(list)) return 0;
+  let total = 0n;
+  for (const x of list) {
+    if (!isObj(x) || x.id !== id) continue;
+    const amt = x.amount ?? 0;
+    if (!Number.isSafeInteger(amt)) return Number.NaN;
+    total += BigInt(amt);
+  }
+  return total > MAX_SAFE_BI || total < MIN_SAFE_BI ? Number.NaN : Number(total);
+}
+
 /** People listed in a group's settings and balances: members, then anyone else its items name. */
 export function groupPeople(g, rows) {
-  const ids = [...g.memberIds];
-  for (const r of rows) {
-    const named = r.payers ? [...r.payers, ...r.shares].map((a) => a.id) : [r.from, r.to];
-    for (const id of named) if (!ids.includes(id)) ids.push(id);
+  const ids = [...(Array.isArray(g?.memberIds) ? g.memberIds.filter((id) => typeof id === 'string' && id) : [])];
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!isObj(r)) continue;
+    const named = Array.isArray(r.payers) || Array.isArray(r.shares)
+      ? [...(Array.isArray(r.payers) ? r.payers : []), ...(Array.isArray(r.shares) ? r.shares : [])].map((a) => (isObj(a) ? a.id : ''))
+      : [r.from, r.to];
+    for (const id of named) if (typeof id === 'string' && id && !ids.includes(id)) ids.push(id);
   }
   return ids;
 }
@@ -216,10 +337,31 @@ const LEGACY_EVENT_RE = /^(You (created|left|deleted) the group|You joined a gro
 
 /** Your personal balance impact on one expense. */
 export function expenseImpact(e, me) {
-  const paid = (e.payers || []).filter((x) => x.id === me).reduce((s, x) => s + (x.amount || 0), 0);
-  const owed = (e.shares || []).filter((x) => x.id === me).reduce((s, x) => s + (x.amount || 0), 0);
-  const diff = paid - owed, total = e.amount || 0, currency = e.currency;
-  if (e.deleted) return { total, currency, paid, owed, diff, kind: 'deleted', tone: 'mut' };
+  const total = Number.isFinite(e?.amount) ? e.amount : 0, currency = str(e?.currency);
+  const payers = Array.isArray(e?.payers) ? e.payers : [];
+  const shares = Array.isArray(e?.shares) ? e.shares : [];
+  let paidAll = 0n, owedAll = 0n, paidBi = 0n, owedBi = 0n, valid = Array.isArray(e?.payers) && Array.isArray(e?.shares);
+  for (const x of payers) {
+    if (!isObj(x) || typeof x.id !== 'string' || !Number.isSafeInteger(x.amount) || x.amount < 0) { valid = false; continue; }
+    const v = BigInt(x.amount);
+    paidAll += v;
+    if (x.id === me) paidBi += v;
+  }
+  for (const x of shares) {
+    if (!isObj(x) || typeof x.id !== 'string' || !Number.isSafeInteger(x.amount) || x.amount < 0) { valid = false; continue; }
+    const v = BigInt(x.amount);
+    owedAll += v;
+    if (x.id === me) owedBi += v;
+  }
+  const fits = paidBi <= MAX_SAFE_BI && owedBi <= MAX_SAFE_BI;
+  if (e?.deleted) {
+    const paid = fits ? Number(paidBi) : 0, owed = fits ? Number(owedBi) : 0;
+    return { total, currency, paid, owed, diff: paid - owed, kind: 'deleted', tone: 'mut' };
+  }
+  if (!valid || !fits || paidAll !== owedAll) {
+    return { total, currency, paid: 0, owed: 0, diff: 0, kind: 'invalid', tone: 'neg' };
+  }
+  const paid = Number(paidBi), owed = Number(owedBi), diff = paid - owed;
   if (paid > 0 && diff > 0) return { total, currency, paid, owed, diff, kind: 'lent', tone: 'pos' };
   if (paid > 0 && diff < 0) return { total, currency, paid, owed, diff, kind: 'paid_owe', tone: 'neg' };
   if (paid === 0 && diff < 0) return { total, currency, paid, owed, diff, kind: 'owe', tone: 'neg' };
@@ -229,7 +371,7 @@ export function expenseImpact(e, me) {
 
 /** Your personal impact on one payment. */
 export function paymentImpact(p, me) {
-  const amount = p.amount || 0, currency = p.currency;
+  const amount = p.amount || 0, currency = str(p.currency);
   if (p.deleted) return { amount, currency, kind: 'deleted', tone: 'mut' };
   if (p.from === me) return { amount, currency, kind: 'paid', tone: 'pos' };
   if (p.to === me) return { amount, currency, kind: 'received', tone: 'pos' };
@@ -238,32 +380,43 @@ export function paymentImpact(p, me) {
 
 /** Whether an expense or payment row looks added, edited, or deleted. */
 export function itemAction(row) {
-  if (row.deleted) return 'deleted';
-  if (row.edited === true) return 'edited';
-  if (row.updatedBy && row.createdBy && row.updatedBy !== row.createdBy) return 'edited';
-  if (row.createdAt && row.updatedAt && (Date.parse(row.updatedAt) - Date.parse(row.createdAt)) > 120_000) return 'edited';
+  if (row?.deleted) return 'deleted';
+  if (row?.edited === true) return 'edited';
+  if (row?.updatedBy && row?.createdBy && row.updatedBy !== row.createdBy) return 'edited';
+  if (typeof row?.createdAt === 'string' && typeof row?.updatedAt === 'string' && row.createdAt && row.updatedAt) {
+    const dt = Date.parse(row.updatedAt) - Date.parse(row.createdAt);
+    if (dt > 120_000) return 'edited';
+  }
   return 'added';
 }
 
 /** Merged, newest-first Recent Activity feed from synced expenses/payments plus local group events. */
 export function activityFeed(state, me, limit = 150) {
-  const liveGroups = new Map((state.groups || []).filter((g) => !g.deleted).map((g) => [g.id, g]));
+  const liveGroups = new Map((state?.groups || []).filter((g) => isObj(g) && !g.deleted).map((g) => [g.id, g]));
   const out = [];
-  for (const e of state.expenses || []) {
-    if (!liveGroups.has(e.groupId)) continue;
-    const ts = e.updatedAt || e.createdAt || (e.date ? `${e.date}T00:00:00Z` : '');
-    const actor = e.updatedBy || e.createdBy || '';
-    out.push({ kind: 'expense', id: e.id, groupId: e.groupId, ts, actor, action: itemAction(e), deleted: !!e.deleted, item: e, impact: expenseImpact(e, me) });
+  for (const e of state?.expenses || []) {
+    try {
+      if (!isObj(e) || !liveGroups.has(e.groupId)) continue;
+      const dStr = str(e.date);
+      const ts = str(e.updatedAt) || str(e.createdAt) || (dStr ? `${dStr}T00:00:00Z` : '');
+      const actor = str(e.updatedBy) || str(e.createdBy);
+      out.push({ kind: 'expense', id: e.id, groupId: e.groupId, ts, actor, action: itemAction(e), deleted: !!e.deleted, item: e, impact: expenseImpact(e, me) });
+    } catch { continue; }
   }
-  for (const p of state.payments || []) {
-    if (!liveGroups.has(p.groupId)) continue;
-    const ts = p.updatedAt || p.createdAt || (p.date ? `${p.date}T00:00:00Z` : '');
-    const actor = p.updatedBy || p.createdBy || '';
-    out.push({ kind: 'payment', id: p.id, groupId: p.groupId, ts, actor, action: itemAction(p), deleted: !!p.deleted, item: p, impact: paymentImpact(p, me) });
+  for (const p of state?.payments || []) {
+    try {
+      if (!isObj(p) || !liveGroups.has(p.groupId)) continue;
+      const dStr = str(p.date);
+      const ts = str(p.updatedAt) || str(p.createdAt) || (dStr ? `${dStr}T00:00:00Z` : '');
+      const actor = str(p.updatedBy) || str(p.createdBy);
+      out.push({ kind: 'payment', id: p.id, groupId: p.groupId, ts, actor, action: itemAction(p), deleted: !!p.deleted, item: p, impact: paymentImpact(p, me) });
+    } catch { continue; }
   }
-  for (const a of state.activity || []) {
-    if (a.kind === 'event' || (!a.kind && LEGACY_EVENT_RE.test(a.text || ''))) {
-      out.push({ kind: 'event', id: a.id, ts: a.ts || '', text: a.text });
+  for (const a of state?.activity || []) {
+    if (!isObj(a)) continue;
+    const text = str(a.text);
+    if (a.kind === 'event' || (!a.kind && LEGACY_EVENT_RE.test(text))) {
+      out.push({ kind: 'event', id: a.id, ts: str(a.ts), text });
     }
   }
   return out.sort((a, b) => (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0, limit);
@@ -271,19 +424,96 @@ export function activityFeed(state, me, limit = 150) {
 
 // ---------------------------------------------------------------- screen safety
 /** Text from the shared database is written by other people: escape it before it goes into HTML. */
-export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-/** A photo may only be an embedded picture: never markup, never an outside address. */
-export const photoSrc = (s) => (typeof s === 'string' && s.startsWith('data:image/') ? esc(s) : '');
+export const esc = (s) => {
+  const safe = typeof s === 'string' ? s : typeof s === 'number' || typeof s === 'boolean' ? String(s) : '';
+  return safe.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+};
+/** A photo may only be an embedded raster base64 picture: never SVG, markup, or an outside address. */
+export const photoSrc = (s) => (isSafePhotoData(s) ? s : '');
 export const safeCur = (c) => (/^[A-Z]{3}$/.test(c) ? c : '???');
+/** Neutralize spreadsheet formula triggers in exported CSV text cells while keeping numeric cells intact. */
+export function csvCell(v, { numeric = false } = {}) {
+  let s = typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
+  if (!numeric && /^[\s]*[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
 
 /** 'ok', 'deleted' (by anyone), or 'missing' (not loaded). */
-export function viewState(list, id) {
-  const row = (list || []).find((x) => x.id === id);
+export function viewState(list, id, groupId = null) {
+  const row = (list || []).find((x) => x.id === id && (groupId === null || x.groupId === groupId));
   return !row ? 'missing' : row.deleted ? 'deleted' : 'ok';
 }
 
 /** The next copy of a repeating expense: a new item, so no photos and no "edited" mark. */
 export function repeatCopy(row, { id, date, now, me }) {
-  const { edited, ...rest } = structuredClone(row);
+  const { edited, ...rest } = deepCopy(row);
   return { ...rest, id, date, createdAt: now, updatedAt: now, photos: [], createdBy: me, updatedBy: me };
+}
+
+// ---------------------------------------------------------------- repeats
+export const REPEAT_KINDS = new Set(['weekly', 'fortnightly', 'monthly', 'yearly']);
+export const MAX_REPEAT_COPIES = 24;
+const REPEAT_WINDOW_DAYS = 731;
+
+/** Parse a real YYYY-MM-DD calendar date in 2000..=2100 without rollover. */
+export function parseIsoDate(dateStr) {
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const t = new Date(Date.UTC(y, m - 1, d));
+  if (t.getUTCFullYear() !== y || t.getUTCMonth() !== m - 1 || t.getUTCDate() !== d) return null;
+  return { y, m, d };
+}
+
+export function addInterval(dateStr, rep, anchor) {
+  if (!REPEAT_KINDS.has(rep)) return null;
+  const p = parseIsoDate(dateStr);
+  if (!p) return null;
+  const { y, m, d } = p;
+  if (rep === 'weekly' || rep === 'fortnightly') {
+    const t = new Date(Date.UTC(y, m - 1, d));
+    t.setUTCDate(t.getUTCDate() + (rep === 'weekly' ? 7 : 14));
+    const ny = t.getUTCFullYear();
+    if (ny < 2000 || ny > 2100) return null;
+    return t.toISOString().slice(0, 10);
+  }
+  const mi = m - 1 + (rep === 'monthly' ? 1 : 12);
+  const ny = y + Math.floor(mi / 12), nmo = mi % 12;
+  if (ny < 2000 || ny > 2100) return null;
+  const dim = new Date(Date.UTC(ny, nmo + 1, 0)).getUTCDate();
+  const anchorDay = Number.isInteger(anchor) && anchor >= 1 && anchor <= 31 ? anchor : d;
+  return `${ny}-${String(nmo + 1).padStart(2, '0')}-${String(Math.min(anchorDay, dim)).padStart(2, '0')}`;
+}
+
+export function repeatMinDate(todayStr) {
+  const p = parseIsoDate(todayStr);
+  if (!p) return null;
+  const t = new Date(Date.UTC(p.y, p.m - 1, p.d));
+  t.setUTCDate(t.getUTCDate() - REPEAT_WINDOW_DAYS);
+  return t.toISOString().slice(0, 10);
+}
+
+/** Expand due repeating expenses owned by `me` in live groups, bounded per item and total. */
+export function expandRepeats(state, { me, today, now, makeId, maxPerItem = MAX_REPEAT_COPIES, maxTotal = MAX_REPEAT_COPIES }) {
+  const minDate = repeatMinDate(today);
+  if (!minDate) return 0;
+  const liveGroups = new Set((state.groups || []).filter((g) => isObj(g) && !g.deleted).map((g) => g.id));
+  let made = 0;
+  for (const e of [...(state.expenses || [])]) {
+    if (made >= maxTotal) break;
+    if (!isObj(e) || e.deleted || !REPEAT_KINDS.has(e.repeat) || !liveGroups.has(e.groupId) || e.createdBy !== me) continue;
+    if (!parseIsoDate(e.date) || e.date < minDate) continue;
+    let cur = e, n = 0, next = addInterval(cur.date, cur.repeat, cur.repeatDay);
+    while (next && next <= today && n < maxPerItem && made < maxTotal) {
+      const id = makeId(`${cur.id}|${next}`);
+      if (state.expenses.some((x) => isObj(x) && x.groupId === cur.groupId && x.id === id)) { cur.repeat = 'none'; cur.updatedAt = now(); break; }
+      const copy = repeatCopy(cur, { id, date: next, now: now(), me });
+      cur.repeat = 'none'; cur.updatedAt = now();
+      state.expenses.push(copy);
+      cur = copy; n++; made++;
+      next = addInterval(cur.date, cur.repeat, cur.repeatDay);
+    }
+    if (n > 0 && next && next <= today) { cur.repeat = 'none'; cur.updatedAt = now(); }
+  }
+  return made;
 }

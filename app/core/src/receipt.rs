@@ -61,6 +61,9 @@ pub struct Check {
     pub unassigned: Vec<String>,
 }
 
+const CAP: i64 = 1_000_000_000_000_000;
+const MAX_WHO: usize = 50;
+
 fn validate(r: &Receipt) -> Result<(), String> {
     if r.items.is_empty() {
         return Err("Add at least one item.".into());
@@ -68,12 +71,14 @@ fn validate(r: &Receipt) -> Result<(), String> {
     if r.items.len() > MAX_ITEMS {
         return Err(format!("A receipt can have at most {MAX_ITEMS} items."));
     }
+    if r.items.iter().any(|i| i.who.len() > MAX_WHO) {
+        return Err(format!("An item can have at most {MAX_WHO} people."));
+    }
     if r.items.iter().any(|i| i.amount < 0) || r.service < 0 || r.tax < 0 || r.discount < 0 || r.total < 0 {
         return Err("Values cannot be negative.".into());
     }
     // Guard against overflow in later sums: 1e15 is the Firestore rules' cap too.
-    const CAP: i64 = 1_000_000_000_000_000;
-    let too_big = |v: i64| v.abs() > CAP;
+    let too_big = |v: i64| v.unsigned_abs() > CAP as u64;
     if r.items.iter().any(|i| too_big(i.amount))
         || [r.service, r.tax, r.discount, r.rounding, r.total].into_iter().any(too_big)
     {
@@ -85,12 +90,22 @@ fn validate(r: &Receipt) -> Result<(), String> {
 /// Does the receipt add up, and who is missing?
 pub fn check(r: &Receipt) -> Result<Check, String> {
     validate(r)?;
-    let subtotal: i64 = r.items.iter().map(|i| i.amount).sum();
-    let expected_total = subtotal + r.service + r.tax - r.discount + r.rounding;
+    let subtotal: i64 = r
+        .items
+        .iter()
+        .try_fold(0i64, |acc, i| acc.checked_add(i.amount))
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    let expected_total = subtotal
+        .checked_add(r.service)
+        .and_then(|v| v.checked_add(r.tax))
+        .and_then(|v| v.checked_sub(r.discount))
+        .and_then(|v| v.checked_add(r.rounding))
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    let diff = r.total.checked_sub(expected_total).ok_or_else(|| "Amount is too large.".to_string())?;
     Ok(Check {
         subtotal,
         expected_total,
-        diff: r.total - expected_total,
+        diff,
         unassigned: r.items.iter().filter(|i| i.who.is_empty()).map(|i| i.id.clone()).collect(),
     })
 }
@@ -122,6 +137,7 @@ fn spread(extra: i64, bases: &[i64]) -> Vec<i64> {
 /// Each person's share of the receipt total. People appear in the order
 /// they are first ticked. Only non-zero shares are returned.
 pub fn split(r: &Receipt) -> Result<Vec<Amt>, String> {
+    use std::collections::{HashMap, HashSet};
     let c = check(r)?;
     if c.diff != 0 {
         return Err(format!("diff:{}", c.diff));
@@ -138,43 +154,49 @@ pub fn split(r: &Receipt) -> Result<Vec<Amt>, String> {
 
     // 1. Items: equal parts among the ticked people.
     let mut ids: Vec<String> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
     let mut base: Vec<i64> = Vec::new();
     for item in &r.items {
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut who: Vec<&str> = Vec::new();
         for w in &item.who {
-            if !who.contains(&w.as_str()) {
-                who.push(w);
+            if seen.insert(w.as_str()) {
+                who.push(w.as_str());
             }
         }
         let n = who.len() as i64;
         let each = item.amount / n;
         let mut left = item.amount - each * n;
         for w in who {
-            let idx = match ids.iter().position(|x| x == w) {
-                Some(i) => i,
+            let idx = match index.get(w) {
+                Some(&i) => i,
                 None => {
+                    let i = ids.len();
                     ids.push(w.to_string());
+                    index.insert(w.to_string(), i);
                     base.push(0);
-                    ids.len() - 1
+                    i
                 }
             };
-            base[idx] += each;
+            base[idx] = base[idx].checked_add(each).ok_or_else(|| "Amount is too large.".to_string())?;
             if left > 0 {
-                base[idx] += 1;
+                base[idx] = base[idx].checked_add(1).ok_or_else(|| "Amount is too large.".to_string())?;
                 left -= 1;
             }
         }
     }
 
     // 2. Service, tax, discount and rounding: in proportion to each base.
-    let extra = r.total - c.subtotal;
+    let extra = r.total.checked_sub(c.subtotal).ok_or_else(|| "Amount is too large.".to_string())?;
     let add = spread(extra, &base);
-    Ok(ids
-        .into_iter()
-        .zip(base.iter().zip(add))
-        .map(|(id, (b, a))| Amt { id, amount: b + a })
-        .filter(|a| a.amount != 0)
-        .collect())
+    let mut out = Vec::new();
+    for (id, (b, a)) in ids.into_iter().zip(base.iter().zip(add)) {
+        let amount = b.checked_add(a).ok_or_else(|| "Amount is too large.".to_string())?;
+        if amount != 0 {
+            out.push(Amt { id, amount });
+        }
+    }
+    Ok(out)
 }
 
 /// Read a typed or printed amount into smallest units.
@@ -201,13 +223,21 @@ pub fn parse_amount(text: &str, decimals: u32) -> Result<i64, String> {
         return Err("Amount is too large.".into());
     }
     let whole: i64 = if digits.is_empty() { 0 } else { digits.parse().map_err(|_| "Not an amount.")? };
-    let scale = 10i64.pow(decimals);
+    let scale = 10i64.checked_pow(decimals).ok_or_else(|| "Amount is too large.".to_string())?;
     // Fraction: pad/cut to `decimals` digits, round half up on the first cut digit.
     let mut frac: Vec<i64> = frac_part.chars().map(|c| c as i64 - '0' as i64).collect();
     let round_up = frac.len() > decimals as usize && frac[decimals as usize] >= 5;
     frac.resize(decimals as usize, 0);
     let f = frac.iter().fold(0i64, |acc, d| acc * 10 + d);
-    Ok(whole * scale + f + i64::from(round_up))
+    let val = whole
+        .checked_mul(scale)
+        .and_then(|v| v.checked_add(f))
+        .and_then(|v| v.checked_add(i64::from(round_up)))
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    if val > CAP {
+        return Err("Amount is too large.".into());
+    }
+    Ok(val)
 }
 
 #[cfg(test)]
@@ -347,5 +377,20 @@ mod tests {
         assert!(parse_amount("-5.000", 0).is_err());
         assert!(parse_amount("9999999999999999", 0).is_err());
         assert!(parse_amount("1", 30).is_err());
+        assert!(parse_amount("999999999999999", 4).is_err());
+        assert_eq!(parse_amount("999999999999999", 0), Ok(999_999_999_999_999));
+        assert_eq!(parse_amount("999999999999999.9", 0), Ok(CAP));
+        assert!(parse_amount("99999999999999", 2).is_err());
+        assert!(parse_amount("1000000000000000", 0).is_err());
+    }
+
+    #[test]
+    fn rejects_i64_min_rounding_and_too_many_who() {
+        let mut r = bill();
+        r.rounding = i64::MIN;
+        assert!(check(&r).is_err());
+        let mut r2 = bill();
+        r2.items[0].who = (0..=MAX_WHO).map(|i| format!("p{i}")).collect();
+        assert!(check(&r2).is_err());
     }
 }

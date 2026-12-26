@@ -33,29 +33,52 @@ pub struct Amt {
     pub amount: i64,
 }
 
+fn add_i64(a: i64, b: i64) -> Result<i64, String> {
+    a.checked_add(b).ok_or_else(|| "Amount is too large.".into())
+}
+
+fn sub_i64(a: i64, b: i64) -> Result<i64, String> {
+    a.checked_sub(b).ok_or_else(|| "Amount is too large.".into())
+}
+
+fn neg_i64(a: i64) -> Result<i64, String> {
+    a.checked_neg().ok_or_else(|| "Amount is too large.".into())
+}
+
 /// Split `amount` by integer weights. Each person gets the floor of their
 /// proportional part; leftover units go to the first weighted people, one each.
-fn by_weight(amount: i64, ids: &[&str], weights: &[i64]) -> Vec<Amt> {
-    let total: i128 = weights.iter().map(|w| *w as i128).sum();
-    let mut out: Vec<Amt> = ids
+fn by_weight(amount: i64, ids: &[&str], weights: &[i64]) -> Result<Vec<Amt>, String> {
+    if amount < 0 || weights.iter().any(|w| *w < 0) {
+        return Err("Values cannot be negative.".into());
+    }
+    let total: i128 = weights
         .iter()
-        .zip(weights)
-        .map(|(id, w)| Amt {
-            id: (*id).to_string(),
-            amount: ((amount as i128) * (*w as i128) / total) as i64,
-        })
-        .collect();
-    let mut left = amount - out.iter().map(|a| a.amount).sum::<i64>();
+        .try_fold(0i128, |acc, w| acc.checked_add(*w as i128))
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    if total <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<Amt> = Vec::with_capacity(ids.len());
+    let mut out_sum: i128 = 0;
+    for (id, w) in ids.iter().zip(weights) {
+        let num = (amount as i128)
+            .checked_mul(*w as i128)
+            .ok_or_else(|| "Amount is too large.".to_string())?;
+        let share = i64::try_from(num / total).map_err(|_| "Amount is too large.".to_string())?;
+        out_sum = out_sum.checked_add(share as i128).ok_or_else(|| "Amount is too large.".to_string())?;
+        out.push(Amt { id: (*id).to_string(), amount: share });
+    }
+    let mut left = (amount as i128) - out_sum;
     for (a, w) in out.iter_mut().zip(weights) {
         if left == 0 {
             break;
         }
         if *w > 0 {
-            a.amount += 1;
+            a.amount = add_i64(a.amount, 1)?;
             left -= 1;
         }
     }
-    out
+    Ok(out)
 }
 
 pub fn split(req: &SplitReq) -> Result<Vec<Amt>, String> {
@@ -70,13 +93,17 @@ pub fn split(req: &SplitReq) -> Result<Vec<Amt>, String> {
     }
     let ids: Vec<&str> = req.parts.iter().map(|p| p.id.as_str()).collect();
     let vals: Vec<i64> = req.parts.iter().map(|p| p.value).collect();
-    let sum: i64 = vals.iter().sum();
+    let sum: i128 = vals
+        .iter()
+        .try_fold(0i128, |acc, v| acc.checked_add(*v as i128))
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    let amount_i128 = req.amount as i128;
 
     let shares = match req.method.as_str() {
-        "equal" => by_weight(req.amount, &ids, &vec![1; ids.len()]),
+        "equal" => by_weight(req.amount, &ids, &vec![1; ids.len()])?,
         "exact" => {
-            if sum != req.amount {
-                return Err(format!("diff:{}", req.amount - sum));
+            if sum != amount_i128 {
+                return Err(format!("diff:{}", amount_i128 - sum));
             }
             ids.iter()
                 .zip(&vals)
@@ -84,26 +111,28 @@ pub fn split(req: &SplitReq) -> Result<Vec<Amt>, String> {
                 .collect()
         }
         "percent" => {
-            if sum != 10_000 {
-                return Err(format!("pct:{}", 10_000 - sum));
+            if sum != 10_000i128 {
+                return Err(format!("pct:{}", 10_000i128 - sum));
             }
-            by_weight(req.amount, &ids, &vals)
+            by_weight(req.amount, &ids, &vals)?
         }
         "shares" => {
             if sum == 0 {
                 return Err("Give at least one share.".into());
             }
-            by_weight(req.amount, &ids, &vals)
+            by_weight(req.amount, &ids, &vals)?
         }
         "adjust" => {
-            if sum > req.amount {
-                return Err(format!("diff:{}", req.amount - sum));
+            if sum > amount_i128 {
+                return Err(format!("diff:{}", amount_i128 - sum));
             }
-            let base = by_weight(req.amount - sum, &ids, &vec![1; ids.len()]);
-            base.into_iter()
-                .zip(&vals)
-                .map(|(a, v)| Amt { id: a.id, amount: a.amount + v })
-                .collect()
+            let rem = i64::try_from(amount_i128 - sum).map_err(|_| "Amount is too large.".to_string())?;
+            let base = by_weight(rem, &ids, &vec![1; ids.len()])?;
+            let mut out = Vec::with_capacity(base.len());
+            for (a, v) in base.into_iter().zip(&vals) {
+                out.push(Amt { id: a.id, amount: add_i64(a.amount, *v)? });
+            }
+            out
         }
         other => return Err(format!("Unknown split method: {other}")),
     };
@@ -154,11 +183,16 @@ pub struct CurBal {
 
 /// Match people who owe (negative) with people who are owed (positive).
 /// `largest_first` gives the fewest payments; otherwise order is by id.
-fn settle(nets: &BTreeMap<String, i64>, largest_first: bool) -> Vec<Debt> {
-    let mut debtors: Vec<(String, i64)> =
-        nets.iter().filter(|(_, v)| **v < 0).map(|(k, v)| (k.clone(), -*v)).collect();
-    let mut creditors: Vec<(String, i64)> =
-        nets.iter().filter(|(_, v)| **v > 0).map(|(k, v)| (k.clone(), *v)).collect();
+fn settle(nets: &BTreeMap<String, i64>, largest_first: bool) -> Result<Vec<Debt>, String> {
+    let mut debtors: Vec<(String, i64)> = Vec::new();
+    let mut creditors: Vec<(String, i64)> = Vec::new();
+    for (k, v) in nets {
+        if *v < 0 {
+            debtors.push((k.clone(), neg_i64(*v)?));
+        } else if *v > 0 {
+            creditors.push((k.clone(), *v));
+        }
+    }
     if largest_first {
         debtors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         creditors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -168,8 +202,8 @@ fn settle(nets: &BTreeMap<String, i64>, largest_first: bool) -> Vec<Debt> {
     while i < debtors.len() && j < creditors.len() {
         let pay = debtors[i].1.min(creditors[j].1);
         out.push(Debt { from: debtors[i].0.clone(), to: creditors[j].0.clone(), amount: pay });
-        debtors[i].1 -= pay;
-        creditors[j].1 -= pay;
+        debtors[i].1 = sub_i64(debtors[i].1, pay)?;
+        creditors[j].1 = sub_i64(creditors[j].1, pay)?;
         if debtors[i].1 == 0 {
             i += 1;
         }
@@ -177,7 +211,27 @@ fn settle(nets: &BTreeMap<String, i64>, largest_first: bool) -> Vec<Debt> {
             j += 1;
         }
     }
-    out
+    Ok(out)
+}
+
+fn check_expense_balanced(e: &Expense) -> Result<i64, String> {
+    if e.payers.iter().any(|a| a.amount < 0) || e.shares.iter().any(|a| a.amount < 0) {
+        return Err("Values cannot be negative.".into());
+    }
+    let paid: i128 = e
+        .payers
+        .iter()
+        .try_fold(0i128, |acc, a| acc.checked_add(a.amount as i128))
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    let owed: i128 = e
+        .shares
+        .iter()
+        .try_fold(0i128, |acc, a| acc.checked_add(a.amount as i128))
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    if paid != owed {
+        return Err(format!("An expense does not add up: paid {paid}, split {owed}."));
+    }
+    i64::try_from(paid).map_err(|_| "Amount is too large.".to_string())
 }
 
 pub fn balances(req: &BalReq) -> Result<Vec<CurBal>, String> {
@@ -186,64 +240,70 @@ pub fn balances(req: &BalReq) -> Result<Vec<CurBal>, String> {
     let mut owes: BTreeMap<String, BTreeMap<(String, String), i64>> = BTreeMap::new();
 
     for e in &req.expenses {
-        let paid: i64 = e.payers.iter().map(|a| a.amount).sum();
-        let owed: i64 = e.shares.iter().map(|a| a.amount).sum();
-        if paid != owed {
-            return Err(format!("An expense does not add up: paid {paid}, split {owed}."));
-        }
+        check_expense_balanced(e)?;
         let mut local: BTreeMap<String, i64> = BTreeMap::new();
         for p in &e.payers {
-            *local.entry(p.id.clone()).or_default() += p.amount;
+            let entry = local.entry(p.id.clone()).or_default();
+            *entry = add_i64(*entry, p.amount)?;
         }
         for s in &e.shares {
-            *local.entry(s.id.clone()).or_default() -= s.amount;
+            let entry = local.entry(s.id.clone()).or_default();
+            *entry = sub_i64(*entry, s.amount)?;
         }
         let n = nets.entry(e.currency.clone()).or_default();
         for (id, v) in &local {
-            *n.entry(id.clone()).or_default() += v;
+            let entry = n.entry(id.clone()).or_default();
+            *entry = add_i64(*entry, *v)?;
         }
         let o = owes.entry(e.currency.clone()).or_default();
-        for d in settle(&local, false) {
-            *o.entry((d.from, d.to)).or_default() += d.amount;
+        for d in settle(&local, false)? {
+            let entry = o.entry((d.from, d.to)).or_default();
+            *entry = add_i64(*entry, d.amount)?;
         }
     }
     for p in &req.payments {
-        if p.amount <= 0 || p.from == p.to {
+        if p.amount < 0 {
+            return Err("Values cannot be negative.".into());
+        }
+        if p.amount == 0 || p.from == p.to {
             continue;
         }
         let n = nets.entry(p.currency.clone()).or_default();
-        *n.entry(p.from.clone()).or_default() += p.amount;
-        *n.entry(p.to.clone()).or_default() -= p.amount;
+        let from_entry = n.entry(p.from.clone()).or_default();
+        *from_entry = add_i64(*from_entry, p.amount)?;
+        let to_entry = n.entry(p.to.clone()).or_default();
+        *to_entry = sub_i64(*to_entry, p.amount)?;
         // paying someone is the same as them owing you that amount back
         let o = owes.entry(p.currency.clone()).or_default();
-        *o.entry((p.to.clone(), p.from.clone())).or_default() += p.amount;
+        let owe_entry = o.entry((p.to.clone(), p.from.clone())).or_default();
+        *owe_entry = add_i64(*owe_entry, p.amount)?;
     }
 
     let mut out = Vec::new();
     for (currency, n) in nets {
         let debts = if req.simplify {
-            settle(&n, true)
+            settle(&n, true)?
         } else {
             let o = owes.remove(&currency).unwrap_or_default();
             let mut pairs: BTreeMap<(String, String), i64> = BTreeMap::new();
             for ((a, b), v) in o {
                 if a < b {
-                    *pairs.entry((a, b)).or_default() += v;
+                    let entry = pairs.entry((a, b)).or_default();
+                    *entry = add_i64(*entry, v)?;
                 } else {
-                    *pairs.entry((b, a)).or_default() -= v;
+                    let entry = pairs.entry((b, a)).or_default();
+                    *entry = sub_i64(*entry, v)?;
                 }
             }
-            pairs
-                .into_iter()
-                .filter(|(_, v)| *v != 0)
-                .map(|((a, b), v)| {
-                    if v > 0 {
-                        Debt { from: a, to: b, amount: v }
-                    } else {
-                        Debt { from: b, to: a, amount: -v }
-                    }
-                })
-                .collect()
+            let mut ds = Vec::new();
+            for ((a, b), v) in pairs {
+                if v > 0 {
+                    ds.push(Debt { from: a, to: b, amount: v });
+                } else if v < 0 {
+                    ds.push(Debt { from: b, to: a, amount: neg_i64(v)? });
+                }
+            }
+            ds
         };
         let nets_out: Vec<Amt> = n
             .into_iter()
@@ -283,10 +343,29 @@ pub fn convert(amount: i64, from: &str, to: &str, fx: &Fx) -> Result<i64, String
     let (rf, rt) = (rate(from)?, rate(to)?);
     let df = *fx.decimals.get(from).unwrap_or(&2);
     let dt = *fx.decimals.get(to).unwrap_or(&2);
-    let num = (amount as i128) * rf * 10i128.pow(dt);
-    let den = 10i128.pow(df) * rt;
-    let q = if num >= 0 { (num + den / 2) / den } else { -((-num + den / 2) / den) };
-    Ok(q as i64)
+    if df > 4 || dt > 4 {
+        return Err("Unknown currency.".into());
+    }
+    let scale_t = 10i128.checked_pow(dt).ok_or_else(|| "Amount is too large.".to_string())?;
+    let scale_f = 10i128.checked_pow(df).ok_or_else(|| "Amount is too large.".to_string())?;
+    let num = (amount as i128)
+        .checked_mul(rf)
+        .and_then(|v| v.checked_mul(scale_t))
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    let den = scale_f.checked_mul(rt).ok_or_else(|| "Amount is too large.".to_string())?;
+    let den_u = den as u128;
+    let q_u = num
+        .unsigned_abs()
+        .checked_add(den_u / 2)
+        .ok_or_else(|| "Amount is too large.".to_string())?
+        / den_u;
+    if num >= 0 {
+        i64::try_from(q_u).map_err(|_| "Amount is too large.".to_string())
+    } else if q_u == (i64::MAX as u128) + 1 {
+        Ok(i64::MIN)
+    } else {
+        i64::try_from(q_u).map(|v| -v).map_err(|_| "Amount is too large.".to_string())
+    }
 }
 
 #[derive(Deserialize)]
@@ -310,13 +389,20 @@ pub struct ConvBalReq {
 
 /// Re-split a converted total by the original amounts, so every converted
 /// expense still adds up exactly.
-fn reweigh(total: i64, parts: &[Amt]) -> Vec<Amt> {
+fn reweigh(total: i64, parts: &[Amt]) -> Result<Vec<Amt>, String> {
+    if parts.iter().any(|a| a.amount < 0) {
+        return Err("Values cannot be negative.".into());
+    }
     let ids: Vec<&str> = parts.iter().map(|a| a.id.as_str()).collect();
     let w: Vec<i64> = parts.iter().map(|a| a.amount).collect();
-    if total == 0 || w.iter().sum::<i64>() <= 0 {
-        return Vec::new();
+    let sum: i128 = w
+        .iter()
+        .try_fold(0i128, |acc, v| acc.checked_add(*v as i128))
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    if total == 0 || sum <= 0 {
+        return Ok(Vec::new());
     }
-    by_weight(total, &ids, &w).into_iter().filter(|a| a.amount != 0).collect()
+    Ok(by_weight(total, &ids, &w)?.into_iter().filter(|a| a.amount != 0).collect())
 }
 
 /// Balances with every expense and payment converted into `fx.target`.
@@ -324,12 +410,22 @@ pub fn balances_converted(req: &ConvBalReq) -> Result<Vec<CurBal>, String> {
     let t = req.fx.target.as_str();
     let mut expenses = Vec::new();
     for e in &req.expenses {
-        let total: i64 = e.shares.iter().map(|a| a.amount).sum();
+        let total = check_expense_balanced(e)?;
         let conv = convert(total, &e.currency, t, &req.fx)?;
-        expenses.push(Expense { currency: t.to_string(), payers: reweigh(conv, &e.payers), shares: reweigh(conv, &e.shares) });
+        expenses.push(Expense {
+            currency: t.to_string(),
+            payers: reweigh(conv, &e.payers)?,
+            shares: reweigh(conv, &e.shares)?,
+        });
     }
     let mut payments = Vec::new();
     for p in &req.payments {
+        if p.amount < 0 {
+            return Err("Values cannot be negative.".into());
+        }
+        if p.amount == 0 || p.from == p.to {
+            continue;
+        }
         payments.push(Payment {
             currency: t.to_string(),
             from: p.from.clone(),
@@ -649,5 +745,51 @@ mod tests {
         assert_eq!(call_json(5, r), r#"{"data":{"diff":0,"expected_total":34650,"subtotal":30000,"unassigned":[]},"ok":true}"#);
         assert_eq!(call_json(6, r), r#"{"data":[{"amount":17325,"id":"a"},{"amount":17325,"id":"b"}],"ok":true}"#);
         assert_eq!(call_json(7, r#"{"text":"Rp 45.000","decimals":0}"#), r#"{"data":45000,"ok":true}"#);
+    }
+
+    #[test]
+    fn rejects_overflow_negative_and_unbalanced_inputs() {
+        let half = 1i64 << 62;
+        assert!(sp(100, "exact", &[("a", half), ("b", half)]).is_err());
+        assert!(sp(i64::MAX, "adjust", &[("a", i64::MAX), ("b", 1)]).is_err());
+        assert!(balances(&BalReq {
+            expenses: vec![exp("IDR", &[("a", half), ("b", half)], &[("a", half), ("b", half)])],
+            payments: vec![],
+            simplify: false,
+        }).is_err());
+        assert!(balances(&BalReq {
+            expenses: vec![exp("IDR", &[("a", -50), ("b", 50)], &[])],
+            payments: vec![],
+            simplify: false,
+        }).is_err());
+        assert!(balances(&BalReq {
+            expenses: vec![],
+            payments: vec![Payment { currency: "IDR".into(), from: "a".into(), to: "b".into(), amount: -10 }],
+            simplify: false,
+        }).is_err());
+        let mut min_nets = BTreeMap::new();
+        min_nets.insert("a".into(), i64::MIN);
+        assert!(settle(&min_nets, false).is_err());
+
+        let mut bad_fx = fx("IDR");
+        bad_fx.decimals.insert("USD".into(), 128);
+        bad_fx.rates.insert("USD".into(), 1_000_000);
+        assert!(convert(100, "USD", "IDR", &bad_fx).is_err());
+
+        let mut big_fx = fx("IDR");
+        big_fx.rates.insert("SGD".into(), i64::MAX);
+        assert!(convert(i64::MAX, "SGD", "IDR", &big_fx).is_err());
+
+        assert!(balances_converted(&ConvBalReq {
+            expenses: vec![exp("SGD", &[("a", 100)], &[("b", 200)])],
+            payments: vec![],
+            simplify: false,
+            fx: fx("IDR"),
+        }).is_err());
+
+        let mut ext_fx = fx("IDR");
+        ext_fx.rates.insert("SGD".into(), 1_000_000_000_000_000);
+        assert!(convert(1_000_000_000_000_000, "SGD", "IDR", &ext_fx).is_err());
+        assert_eq!(convert(-2400, "SGD", "IDR", &fx("IDR")), Ok(-288_000));
     }
 }

@@ -6,7 +6,7 @@ This project is **separate from VION**. Nothing here reads from or writes to `C:
 
 ## Status
 
-Current: **version 2.4.3** (25 Dec 2026). Details and open items: [docs/HANDOFF.md](docs/HANDOFF.md).
+Current: **version 2.4.4** (25 Dec 2026). Details and open items: [docs/HANDOFF.md](docs/HANDOFF.md).
 
 - Firebase (Firestore) is the only source of truth: every person is an account and every phone sees the same data. Design: [docs/08-central-db.md](docs/08-central-db.md).
 - Groups with one invite link, email verification, five split methods, several payers, six currencies, balances, simplify debts, settle up, Friends and detailed Activity.
@@ -27,6 +27,7 @@ Start with [AGENTS.md](AGENTS.md) (works with Codex, Antigravity, Cursor, Claude
 | File | What it is |
 |---|---|
 | [AGENTS.md](AGENTS.md) | Instructions for any AI coding agent (`CLAUDE.md` and `GEMINI.md` point to it) |
+| [THREAT-MODEL.md](THREAT-MODEL.md) | Security threat model and trust boundaries |
 | [docs/HANDOFF.md](docs/HANDOFF.md) | Start here: live version, open items, how Raymond works |
 | [docs/PROJECT-MEMORY.md](docs/PROJECT-MEMORY.md) | Decisions log and facts saved by AI sessions |
 | [app/](app/) | The app itself: Rust core and web screens ([app/README.md](app/README.md)) |
