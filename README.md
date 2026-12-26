@@ -6,7 +6,7 @@ This project is **separate from VION**. Nothing here reads from or writes to `C:
 
 ## Status
 
-Current: **version 2.4.5** (26 Dec 2026). Details and open items: [docs/HANDOFF.md](docs/HANDOFF.md).
+Current: **version 2.4.6** (26 Dec 2026). Details and open items: [docs/HANDOFF.md](docs/HANDOFF.md).
 
 - Firebase (Firestore) is the only source of truth: every person is an account and every phone sees the same data. Design: [docs/08-central-db.md](docs/08-central-db.md).
 - Groups with one invite link, email verification, five split methods, several payers, six currencies, balances, simplify debts, settle up, Friends and detailed Activity.
