@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -468,6 +468,38 @@ test('vJoin requires explicit confirmation and exposes join-go and join-cancel a
   assert.equal(/setTimeout\([^)]*join-go/.test(src), false);
   assert.equal(src.includes('data-act="join-go"'), true);
   assert.equal(src.includes('data-act="join-cancel"'), true);
+});
+
+test('expensePayerIds and activityFeed showPayer follow Option 1 rules', () => {
+  assert.deepEqual(
+    expensePayerIds({ payers: [{ id: A, amount: 10 }, { id: B, amount: 0 }, { id: C, amount: -5 }, null, { id: A, amount: 20 }, { id: B, amount: 5 }] }),
+    [A, B],
+  );
+  assert.deepEqual(expensePayerIds({ payers: 'bad' }), []);
+
+  const state = {
+    groups: [{ id: 'g1', name: 'Bali', deleted: false }],
+    expenses: [
+      { id: 'same', groupId: 'g1', desc: 'Coffee', amount: 100, currency: 'IDR', payers: [{ id: A, amount: 100 }], shares: [{ id: A, amount: 50 }, { id: B, amount: 50 }], createdBy: A, updatedBy: A, createdAt: '2026-12-01T01:00:00Z', updatedAt: '2026-12-01T01:00:00Z' },
+      { id: 'diff', groupId: 'g1', desc: 'Dinner', amount: 100, currency: 'IDR', payers: [{ id: B, amount: 100 }], shares: [{ id: A, amount: 50 }, { id: B, amount: 50 }], createdBy: A, updatedBy: A, createdAt: '2026-12-01T02:00:00Z', updatedAt: '2026-12-01T02:00:00Z' },
+      { id: 'multi', groupId: 'g1', desc: 'Villa', amount: 100, currency: 'IDR', payers: [{ id: A, amount: 40 }, { id: B, amount: 60 }], shares: [{ id: A, amount: 50 }, { id: B, amount: 50 }], createdBy: A, updatedBy: A, createdAt: '2026-12-01T03:00:00Z', updatedAt: '2026-12-01T03:00:00Z' },
+      { id: 'delDiff', groupId: 'g1', desc: 'Tour', amount: 100, currency: 'IDR', deleted: true, payers: [{ id: B, amount: 100 }], shares: [{ id: A, amount: 100 }], createdBy: B, updatedBy: C, createdAt: '2026-12-01T04:00:00Z', updatedAt: '2026-12-01T04:01:00Z' },
+      { id: 'editedByPayer', groupId: 'g1', desc: 'Taxi', amount: 100, currency: 'IDR', payers: [{ id: B, amount: 100 }], shares: [{ id: A, amount: 50 }, { id: B, amount: 50 }], createdBy: A, updatedBy: B, createdAt: '2026-12-01T05:00:00Z', updatedAt: '2026-12-01T05:01:00Z' },
+      { id: 'invalid', groupId: 'g1', desc: 'Bad', amount: 100, currency: 'IDR', payers: [{ id: B, amount: 100 }], shares: [{ id: A, amount: 50 }], createdBy: A, updatedBy: A, createdAt: '2026-12-01T06:00:00Z', updatedAt: '2026-12-01T06:00:00Z' },
+    ],
+    payments: [],
+    activity: [],
+  };
+  const byId = Object.fromEntries(activityFeed(state, A).map((x) => [x.id, x]));
+  assert.equal(byId.same.showPayer, false);
+  assert.deepEqual(byId.same.payerIds, [A]);
+  assert.equal(byId.diff.showPayer, true);
+  assert.deepEqual(byId.diff.payerIds, [B]);
+  assert.equal(byId.multi.showPayer, true);
+  assert.deepEqual(byId.multi.payerIds, [A, B]);
+  assert.equal(byId.delDiff.showPayer, true);
+  assert.equal(byId.editedByPayer.showPayer, true);
+  assert.equal(byId.invalid.showPayer, false);
 });
 
 console.log(`\n${n} tests passed`);
