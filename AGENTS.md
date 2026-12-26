@@ -2,6 +2,7 @@
 
 Instructions for any AI coding agent (Codex, Antigravity, Cursor, Claude Code, Gemini, Copilot...).
 Read this file first, then [docs/HANDOFF.md](docs/HANDOFF.md) for the latest state and open items.
+Design (architecture, database, UI rules): [docs/DESIGN.md](docs/DESIGN.md). Update it when any of these change.
 Project memory (decisions and facts saved across AI sessions): [docs/PROJECT-MEMORY.md](docs/PROJECT-MEMORY.md).
 
 ## What this is

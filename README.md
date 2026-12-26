@@ -28,6 +28,7 @@ Start with [AGENTS.md](AGENTS.md) (works with Codex, Antigravity, Cursor, Claude
 |---|---|
 | [AGENTS.md](AGENTS.md) | Instructions for any AI coding agent (`CLAUDE.md` and `GEMINI.md` point to it) |
 | [THREAT-MODEL.md](THREAT-MODEL.md) | Security threat model and trust boundaries |
+| [docs/DESIGN.md](docs/DESIGN.md) | **New contributor? Start with this:** architecture, database diagram, who can see the data, UI rules |
 | [docs/HANDOFF.md](docs/HANDOFF.md) | Start here: live version, open items, how Raymond works |
 | [docs/PROJECT-MEMORY.md](docs/PROJECT-MEMORY.md) | Decisions log and facts saved by AI sessions |
 | [app/](app/) | The app itself: Rust core and web screens ([app/README.md](app/README.md)) |
