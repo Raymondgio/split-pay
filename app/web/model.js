@@ -335,6 +335,18 @@ export function groupPeople(g, rows) {
 // ---------------------------------------------------------------- activity
 const LEGACY_EVENT_RE = /^(You (created|left|deleted) the group|You joined a group|You are now in|You added .+ to “|Your data from Split Pay 1\.x)/;
 
+/** Deduplicated positive-amount payer IDs on an expense, in order. */
+export function expensePayerIds(e) {
+  if (!Array.isArray(e?.payers)) return [];
+  const ids = [];
+  for (const x of e.payers) {
+    if (!isObj(x) || typeof x.id !== 'string' || !x.id) continue;
+    if (!Number.isSafeInteger(x.amount) || x.amount <= 0) continue;
+    if (!ids.includes(x.id)) ids.push(x.id);
+  }
+  return ids;
+}
+
 /** Your personal balance impact on one expense. */
 export function expenseImpact(e, me) {
   const total = Number.isFinite(e?.amount) ? e.amount : 0, currency = str(e?.currency);
@@ -400,7 +412,14 @@ export function activityFeed(state, me, limit = 150) {
       const dStr = str(e.date);
       const ts = str(e.updatedAt) || str(e.createdAt) || (dStr ? `${dStr}T00:00:00Z` : '');
       const actor = str(e.updatedBy) || str(e.createdBy);
-      out.push({ kind: 'expense', id: e.id, groupId: e.groupId, ts, actor, action: itemAction(e), deleted: !!e.deleted, item: e, impact: expenseImpact(e, me) });
+      const payerIds = expensePayerIds(e);
+      const impact = expenseImpact(e, me);
+      const createdBy = str(e.createdBy);
+      const showPayer = impact.kind !== 'invalid' && (
+        payerIds.length > 1
+        || (payerIds.length === 1 && (payerIds[0] !== actor || (createdBy !== '' && payerIds[0] !== createdBy)))
+      );
+      out.push({ kind: 'expense', id: e.id, groupId: e.groupId, ts, actor, action: itemAction(e), deleted: !!e.deleted, item: e, impact, payerIds, showPayer });
     } catch { continue; }
   }
   for (const p of state?.payments || []) {

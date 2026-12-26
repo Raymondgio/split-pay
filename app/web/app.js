@@ -37,7 +37,7 @@ let S = null;
 let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so it can be downloaded)
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, conv: {},
   auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
-  join: null, amQ: '', verify: '', pinBusy: false };
+  join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false };
 const $app = document.getElementById('app');
 
 async function saveQuiet() { if (S) await kvPut('state', S); }
@@ -672,7 +672,8 @@ function expenseHint(d) {
 }
 function vExpense() {
   const d = ui.draft, g = group(d.groupId), h = expenseHint(d);
-  const payer = d.payerMode === 'single' ? (d.payerId === S.me ? 'you' : person(d.payerId).name) : 'multiple people';
+  const m = draftMembers(d), pid = m.includes(d.payerId) ? d.payerId : S.me;
+  const payer = d.payerMode === 'single' ? (pid === S.me ? 'you' : person(pid).name) : 'multiple people';
   const label = (x) => `${typeIcon(x.type)} All of ${x.name}`;
   const choices = realGroups();
   const cats = S.settings.categories.some((c) => c.e === d.category) ? S.settings.categories : [{ e: d.category, n: catName(d.category) }, ...S.settings.categories];
@@ -689,14 +690,14 @@ function vExpense() {
       <input data-in="d" data-k="desc" value="${esc(d.desc)}" placeholder="What was it for?" maxlength="60" autocomplete="off"></div>
     <div class="field"><div class="tile cur"><select data-in="x-cur" aria-label="Currency">${curOpts(d.currency)}</select></div>
       ${rcp ? `<input class="big" value="${esc(toInput(d.receipt.total, d.currency))}" readonly aria-label="Amount from the receipt">` : `<input class="big" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off">`}</div>
-    <div class="sentence">Paid by <button class="chip pri" data-act="go" data-to="#/expense/split">${esc(payer)}</button> and split <button class="chip pri" data-act="go" data-to="${esc(rcp ? '#/expense/receipt/assign' : '#/expense/split')}">${esc(methodLabel)}</button></div>
+    <div class="sentence">Paid by <button type="button" class="chip pri" data-act="payer-open">${esc(payer)}</button> and split <button class="chip pri" data-act="go" data-to="${esc(rcp ? '#/expense/receipt/assign' : '#/expense/split')}">${esc(methodLabel)}</button></div>
     <div class="hint ${h.err ? 'err' : ''}" id="x-hint">${esc(h.text)}</div>${rRow}
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
     <div class="tools" style="margin-top:8px"><label>↻<select data-in="d" data-k="repeat">${Object.entries(REPEATS).map(([k, v]) => opt(k, v, d.repeat)).join('')}</select></label></div>
     ${photoStrip(d)}
     ${d.id ? `<button class="btn danger" style="margin-top:26px" data-act="delete-expense">Delete expense</button>` : ''}
     <div class="bottom"><button class="btn" data-act="save-expense">Save expense</button></div>
-    ${ui.scan ? vScanning() : ui.scanSheet ? vScanSheet() : ''}</div>`;
+    ${ui.scan ? vScanning() : ui.scanSheet ? vScanSheet() : ui.payerSheet ? vPayerSheet(d) : ''}</div>`;
 }
 /** The editable draft for an existing expense (shared by Edit and the receipt screens). */
 function expenseDraft(e) {
@@ -765,17 +766,46 @@ function vSplit() {
   const people = list.map((id) => equal
     ? `<button class="person" data-act="x-inc" data-id="${esc(id)}">${av(id)}<div class="n">${who(id)}${tag(id)}</div><div class="amt" data-share="${esc(id)}"></div><div class="check ${d.inc[id] !== false ? 'on' : ''}">✓</div></button>`
     : `<label class="person">${av(id)}<div class="n">${who(id)}${tag(id)}<small data-share="${esc(id)}"></small></div><input class="num" data-in="x-val" data-id="${esc(id)}" value="${esc(d.vals[id] ?? '')}" placeholder="${ph}" inputmode="decimal" autocomplete="off"></label>`).join('');
-  const multi = d.payerMode === 'multi' ? m.map((id) => `<label class="person">${av(id)}<div class="n">${esc(nm(id))}</div><input class="num" data-in="x-pay" data-id="${esc(id)}" value="${esc(d.payAmts[id] ?? '')}" placeholder="0" inputmode="decimal" autocomplete="off"></label>`).join('') : '';
+  const pid = m.includes(d.payerId) ? d.payerId : S.me;
+  const payerTrigger = d.payerMode === 'multi'
+    ? `<span class="payer-val"><span class="av sm multi-av" aria-hidden="true">👥</span><span>Multiple people</span><span class="mut chev" aria-hidden="true">›</span></span>`
+    : `<span class="payer-val">${av(pid, 'sm')}<span>${who(pid)}</span><span class="mut chev" aria-hidden="true">›</span></span>`;
+  const multi = d.payerMode === 'multi'
+    ? `<div class="lbl">Amounts paid</div>${list.map((id) => `<label class="person">${av(id)}<div class="n">${who(id)}${tag(id)}</div><input class="num" data-in="x-pay" data-id="${esc(id)}" value="${esc(d.payAmts[id] ?? '')}" placeholder="0" inputmode="decimal" autocomplete="off"></label>`).join('')}`
+    : '';
   const help = { equal: 'Tick who shares this cost.', exact: 'Type how much each person owes.', percent: 'Type each person’s percentage. Must total 100.', shares: 'Type shares, e.g. 2 nights = 2 shares.', adjust: 'Type who owes extra. The rest is split equally.' }[d.method];
   const presets = d.method === 'equal' ? `<div class="chips wrap">${S.settings.presets.map((p) => `<button class="chip" data-act="x-preset" data-id="${esc(p.id)}">${esc(p.name)}</button>`).join('')}
       <button class="chip" data-act="x-preset-save">+ Save as preset</button></div>` : '';
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button class="act" data-act="back" ${equal && none ? 'disabled' : ''}>Done</button></div>
-    <div class="boxrow"><span class="mut">Paid by</span><select data-in="x-payer">${m.map((id) => opt(id, nm(id), d.payerMode === 'single' ? d.payerId : '')).join('')}${opt('*', 'Multiple people', d.payerMode === 'multi' ? '*' : '')}</select></div>
+    <button type="button" class="boxrow payer-row" data-act="payer-open"><span class="mut">Paid by</span>${payerTrigger}</button>
     ${multi}<div class="hint err" id="pay-hint" style="margin-top:6px"></div>
     <div class="lbl">Split method</div><div class="seg">${METHODS.filter(([k]) => k !== 'receipt' || d.receipt).map(([k, label]) => `<button class="${d.method === k ? 'on' : ''}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
     <div class="hint" style="margin:10px 0 2px">${help}</div>
     ${presets}
-    ${master}${people}<div class="hint" id="split-hint" style="margin-top:14px"></div></div>`;
+    ${master}${people}<div class="hint" id="split-hint" style="margin-top:14px"></div>
+    ${ui.payerSheet ? vPayerSheet(d) : ''}</div>`;
+}
+function vPayerSheet(d) {
+  const m = draftMembers(d);
+  const list = [...m.filter((id) => id === S.me), ...m.filter((id) => id !== S.me)];
+  const pid = m.includes(d.payerId) ? d.payerId : S.me;
+  const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
+  const multi = d.payerMode === 'multi';
+  const rows = list.map((id) => {
+    const sel = !multi && pid === id;
+    return `<button type="button" class="person payer-opt" data-act="payer-pick" data-id="${esc(id)}" aria-pressed="${sel}" ${sel ? 'autofocus' : ''}>${av(id)}<div class="n">${who(id)}${tag(id)}</div>${sel ? '<span class="payer-check" aria-hidden="true">✓</span>' : ''}</button>`;
+  }).join('');
+  return `<dialog id="payer-sheet" class="psheet" closedby="any" aria-labelledby="payer-sheet-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="payer-sheet-title">Who paid?</h1><button type="button" class="act" data-act="payer-close" style="color:var(--muted)">Cancel</button></div>
+    <div class="payer-list">${rows}
+      <button type="button" class="person payer-opt" data-act="payer-pick" data-id="*" aria-pressed="${multi}" ${multi ? 'autofocus' : ''}>
+        <div class="av multi-av" aria-hidden="true">👥</div>
+        <div class="n">Multiple people<small>Enter how much each person paid</small></div>
+        ${multi ? '<span class="payer-check" aria-hidden="true">✓</span>' : '<span class="mut chev" aria-hidden="true">›</span>'}
+      </button>
+    </div>
+  </dialog>`;
 }
 function refreshSplit() {
   const d = ui.draft;
@@ -1126,17 +1156,23 @@ function vActivity() {
     const gname = groupTitle(group(a.groupId) || {});
     const actor = a.actor ? nm(a.actor) : 'Someone';
     if (a.kind === 'expense') {
-      const e = a.item, im = a.impact;
+      const e = a.item, im = a.impact, pids = a.payerIds || [];
       const verb = a.action === 'deleted' ? 'deleted' : a.action === 'edited' ? 'updated' : 'added';
       const title = `${esc(actor)} ${verb} “${esc(e.desc)}” in “${esc(gname)}”`;
-      const detail = im.kind === 'deleted' ? `Total ${fmt(im.total, im.currency)}`
+      const payerText = pids.length === 1 ? nm(pids[0])
+        : pids.length === 2 ? `${nm(pids[0])} & ${nm(pids[1])}`
+          : `${pids.length} people`;
+      const metaLine = a.showPayer ? `<div class="act-meta">Paid by ${esc(payerText)} · Total ${fmt(im.total, im.currency)}</div>` : '';
+      const soleMe = a.showPayer && pids.length === 1 && pids[0] === S.me;
+      const detail = im.kind === 'deleted' ? (a.showPayer ? '' : `Total ${fmt(im.total, im.currency)}`)
         : im.kind === 'invalid' ? 'Invalid expense · tap to check'
-          : im.kind === 'lent' ? `You paid ${fmt(im.paid, im.currency)} · You get back ${fmt(im.diff, im.currency)}`
-            : im.kind === 'paid_owe' ? `You paid ${fmt(im.paid, im.currency)} · You owe ${fmt(-im.diff, im.currency)}`
-              : im.kind === 'owe' ? `Total ${fmt(im.total, im.currency)} · You owe ${fmt(-im.diff, im.currency)}`
-                : im.kind === 'even' ? `You paid ${fmt(im.paid, im.currency)} · No balance`
-                  : `Total ${fmt(im.total, im.currency)} · Not involved`;
-      const inner = `<div class="tile" aria-hidden="true">${esc(e.category || '🧾')}</div><div class="act-body"><div class="act-title">${title}</div><div class="act-detail ${im.tone}">${detail}</div>${when ? `<small>${when}</small>` : ''}</div>`;
+          : im.kind === 'lent' ? (soleMe ? `You get back ${fmt(im.diff, im.currency)}` : `You paid ${fmt(im.paid, im.currency)} · You get back ${fmt(im.diff, im.currency)}`)
+            : im.kind === 'paid_owe' ? (soleMe ? `You owe ${fmt(-im.diff, im.currency)}` : `You paid ${fmt(im.paid, im.currency)} · You owe ${fmt(-im.diff, im.currency)}`)
+              : im.kind === 'owe' ? (a.showPayer ? `You owe ${fmt(-im.diff, im.currency)}` : `Total ${fmt(im.total, im.currency)} · You owe ${fmt(-im.diff, im.currency)}`)
+                : im.kind === 'even' ? (soleMe ? 'No balance' : `You paid ${fmt(im.paid, im.currency)} · No balance`)
+                  : a.showPayer ? 'Not involved' : `Total ${fmt(im.total, im.currency)} · Not involved`;
+      const detailLine = detail ? `<div class="act-detail ${im.tone}">${detail}</div>` : '';
+      const inner = `<div class="tile" aria-hidden="true">${esc(e.category || '🧾')}</div><div class="act-body"><div class="act-title">${title}</div>${metaLine}${detailLine}${when ? `<small>${when}</small>` : ''}</div>`;
       return a.deleted ? `<div class="act-item act-row is-del">${inner}</div>`
         : `<button type="button" class="act-item act-row" data-act="view-expense" data-gid="${esc(e.groupId)}" data-id="${esc(e.id)}">${inner}</button>`;
     }
@@ -1276,6 +1312,17 @@ function render() {
       <span>${n > 1 ? 'Swipe for the next photo · ' : ''}Tap the photo to close</span></div>`;
   }
   $app.innerHTML = html;
+  const dlg = document.getElementById('payer-sheet');
+  if (dlg && !dlg.open) {
+    if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
+    dlg.addEventListener('close', () => { if (ui.payerSheet) { ui.payerSheet = false; render(); } }, { once: true });
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      const outside = (e) => { const r = dlg.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
+      let downOut = false;
+      dlg.addEventListener('pointerdown', (e) => { downOut = outside(e); });
+      dlg.addEventListener('pointerup', (e) => { if (downOut && outside(e)) dlg.close(); });
+    }
+  }
   refreshSplit();
   if (parts[0] === 'search') { const b = document.getElementById('search-box'); b?.focus(); b?.setSelectionRange(b.value.length, b.value.length); }
 }
@@ -1295,7 +1342,7 @@ function navKind(oldHash, newHash) {
 }
 window.addEventListener('hashchange', (ev) => {
   const swap = () => {
-    ui.viewer = null; ui.rs = null; ui.scanSheet = false;
+    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false;
     if (!/\/add$/.test(location.hash)) ui.amQ = '';
     if (!invitedHash()) ui.join = null;
     if (ui.draft?.id && /^#\/(expense|payment)\/view$/.test(location.hash)) {
@@ -1440,7 +1487,7 @@ document.addEventListener('visibilitychange', () => {
 
 // ------------------------------------------------------ online data hooks
 function resetUiTransient() {
-  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, locked: false, pinBusy: false });
+  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, locked: false, pinBusy: false });
 }
 /** Someone logged in: their own (empty or saved) view on this phone. */
 function onAccount(uid) {
@@ -1610,6 +1657,21 @@ const actions = {
     const d = ui.draft;
     d.method = 'receipt'; d.amountStr = toInput(d.receipt.total, d.currency);
     if (location.hash.endsWith('/assign')) history.go(-2); else go('#/expense');
+  },
+  'payer-open': () => { if (!ui.draft) return; ui.payerSheet = true; render(); },
+  'payer-close': () => { ui.payerSheet = false; render(); },
+  'payer-pick': (d) => {
+    const x = ui.draft;
+    if (!x) return;
+    ui.payerSheet = false;
+    if (d.id === '*') {
+      x.payerMode = 'multi';
+      if (!location.hash.endsWith('/split')) { go('#/expense/split'); return; }
+    } else {
+      x.payerMode = 'single';
+      x.payerId = d.id;
+    }
+    render();
   },
   'x-method': (d) => { const x = ui.draft; x.method = d.m; x.vals = {}; if (d.m === 'shares') draftMembers(x).forEach((id) => { x.vals[id] = '1'; }); render(); },
   'x-inc': (d) => { const x = ui.draft; x.inc[d.id] = x.inc[d.id] === false; render(); },
@@ -1948,7 +2010,6 @@ const inputs = {
   'x-group': (v) => { const x = ui.draft; x.groupId = v; x.keep = []; x.inc = freshInc(v); x.vals = {}; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = 'equal'; render(); },
   'x-val': (v, ds) => { ui.draft.vals[ds.id] = v; refreshSplit(); },
   'x-pay': (v, ds) => { ui.draft.payAmts[ds.id] = v; refreshSplit(); },
-  'x-payer': (v) => { const x = ui.draft; if (v === '*') x.payerMode = 'multi'; else { x.payerMode = 'single'; x.payerId = v; } render(); },
   // Typing changes the screen at once; the upload waits until typing pauses.
   'g-name': (v, ds) => { const g = group(ds.gid); if (v.trim()) { g.name = v.trim().slice(0, 30); clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 600); } },
   'g-type': async (v, ds) => { const g = group(ds.gid); g.type = v; await commit(); },
