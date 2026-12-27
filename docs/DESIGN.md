@@ -1,6 +1,6 @@
 # Split Pay design guide
 
-Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.4.4.
+Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.4.6.
 
 **If this page and the code disagree, the code is right.** Please fix this page in the same pull request.
 
@@ -247,7 +247,7 @@ Font: Space Grotesk. Page width: 520 px at most, designed for a phone first.
 | `.btn` (`.ghost`, `.danger`), `.bottom` | Main buttons, fixed at the bottom of forms |
 | `nav.tabs`, `.fab` | Four tabs (Groups, Friends, Activity, Account) and the Add button |
 | `.field`, `.input`, `.seg`, `.check`, `.switch` | Form controls |
-| `.rsheet`, `.backdrop` | Bottom sheet |
+| `dialog.psheet`, `.rsheet`, `.backdrop` | Bottom sheet |
 | `.empty`, `.hint`, `.banner`, `.toast` | Empty state, help or error text, messages |
 
 ### 4.3 Screen map

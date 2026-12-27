@@ -502,4 +502,16 @@ test('expensePayerIds and activityFeed showPayer follow Option 1 rules', () => {
   assert.equal(byId.invalid.showPayer, false);
 });
 
+test('Phase 1 & 2 security and accessibility contracts stay intact', () => {
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const htmlSrc = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+  assert.equal(appSrc.includes("prompt('Type your current PIN"), false);
+  for (const token of ['id="pin-off-sheet"', 'data-modal="pin-off"', 'id="person-sheet"', 'id="scan-sheet"', 'id="receipt-sheet"']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.equal(htmlSrc.includes('<meta http-equiv="Content-Security-Policy"'), true);
+  assert.equal(htmlSrc.includes('<main id="app"'), true);
+  assert.equal(htmlSrc.includes('aria-live="polite"'), true);
+});
+
 console.log(`\n${n} tests passed`);
