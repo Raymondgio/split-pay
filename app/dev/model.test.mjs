@@ -402,13 +402,24 @@ test('addInterval and expandRepeats enforce ownership, live groups, valid dates,
   assert.equal(expandRepeats(dup, { me: A, today: '2026-12-25', now: () => '2026-12-25T00:00:00Z', makeId: () => 'fixed' }), 1);
 });
 
-test('itemDocValid enforces basic itemOk rules and viewState scopes by groupId', () => {
-  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 100, currency: 'IDR', ids: [A] }), true);
-  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 100, currency: 'IDR', ids: [] }), false);
-  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 100, currency: 'IDR', ids: Array.from({ length: 51 }, (_, i) => 'u' + i) }), false);
-  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 0, currency: 'IDR', ids: [A] }), false);
-  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 1e16, currency: 'IDR', ids: [A] }), false);
-  assert.equal(itemDocValid({ kind: 'expense', groupId: 'g1', amount: 100, currency: 'usd', ids: [A] }), false);
+test('itemDocValid enforces itemOk rules and viewState scopes by groupId', () => {
+  const exp = { kind: 'expense', id: 'e1', groupId: 'g1', desc: 'Dinner', amount: 100, currency: 'IDR', ids: [A], payers: [{ id: A, amount: 100 }], shares: [{ id: A, amount: 100 }] };
+  const pay = { kind: 'payment', id: 'p1', groupId: 'g1', from: A, to: B, amount: 100, currency: 'IDR', ids: [A, B] };
+  assert.equal(itemDocValid(exp), true);
+  assert.equal(itemDocValid(pay), true);
+  assert.equal(itemDocValid({ ...exp, id: 'bad/id' }), false);
+  assert.equal(itemDocValid({ ...exp, id: 'constructor' }), false);
+  assert.equal(itemDocValid({ ...exp, desc: '' }), false);
+  assert.equal(itemDocValid({ ...exp, desc: 'x'.repeat(121) }), false);
+  assert.equal(itemDocValid({ ...exp, payers: [] }), false);
+  assert.equal(itemDocValid({ ...exp, shares: [] }), false);
+  assert.equal(itemDocValid({ ...exp, ids: [] }), false);
+  assert.equal(itemDocValid({ ...exp, ids: Array.from({ length: 51 }, (_, i) => 'u' + i) }), false);
+  assert.equal(itemDocValid({ ...exp, amount: 0 }), false);
+  assert.equal(itemDocValid({ ...exp, amount: 1e16 }), false);
+  assert.equal(itemDocValid({ ...exp, currency: 'usd' }), false);
+  assert.equal(itemDocValid({ ...pay, to: A }), false);
+  assert.equal(itemDocValid({ ...pay, ids: [A, C] }), false);
 
   const list = [{ id: 'same', groupId: 'g1', deleted: true }, { id: 'same', groupId: 'g2', deleted: false }];
   assert.equal(viewState(list, 'same', 'g1'), 'deleted');
@@ -512,6 +523,26 @@ test('Phase 1 & 2 security and accessibility contracts stay intact', () => {
   assert.equal(htmlSrc.includes('<meta http-equiv="Content-Security-Policy"'), true);
   assert.equal(htmlSrc.includes('<main id="app"'), true);
   assert.equal(htmlSrc.includes('aria-live="polite"'), true);
+});
+
+test('Phase 3 & 4 rules hooks, native dialogs, accessibility, and hygiene contracts stay intact', () => {
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const syncSrc = readFileSync(new URL('../web/sync.js', import.meta.url), 'utf8');
+  const mediaSrc = readFileSync(new URL('../web/media.js', import.meta.url), 'utf8');
+  const rulesSrc = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
+  assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
+  for (const token of ['data-modal="confirm"', 'data-modal="prompt"', 'data-modal="viewer"', 'resetGroupLink', 'rotateSlotCode', 'role="switch"', 'aria-current="page"', 'class="bars" role="group"', 'maxlength="10000"']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.equal(appSrc.includes('withRow'), false);
+  assert.equal(appSrc.includes('realGroups'), false);
+  assert.equal(mediaSrc.includes('photoReplaceAll'), false);
+  assert.equal(syncSrc.includes('export function resetGroupLink'), true);
+  assert.equal(syncSrc.includes('export function rotateSlotCode'), true);
+  assert.equal(syncSrc.includes('slots: {}'), true);
+  assert.equal(syncSrc.includes('leftAt.'), true);
+  assert.equal(rulesSrc.includes('/users/{userId}/{document=**}'), false);
+  assert.equal(rulesSrc.includes('allow update: if false;'), true);
 });
 
 console.log(`\n${n} tests passed`);

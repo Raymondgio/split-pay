@@ -57,7 +57,7 @@ export function stable(v) {
   return `{${Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(',')}}`;
 }
 
-// ------------------------------------------------------------- slot aliases
+// Slot aliases
 const MAX_SAFE_BI = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE_BI = BigInt(-Number.MAX_SAFE_INTEGER);
 function safeSum(a, b) {
@@ -103,7 +103,7 @@ export function renameInRow(row, from, to) {
   } else { row.from = sw(row.from); row.to = sw(row.to); }
 }
 
-// ---------------------------------------------------------------- derive
+// Derive
 const GROUP_DEFAULTS = { name: '', type: 'Other', simplify: false, whiteboard: '', tripStart: '', tripEnd: '', deleted: false };
 
 /**
@@ -111,7 +111,7 @@ const GROUP_DEFAULTS = { name: '', type: 'Other', simplify: false, whiteboard: '
  * raw = { groups: {gid: doc}, items: {gid: {id: doc}}, profiles: {uid: doc} }, hints = {slotId: text}
  * Returns { groups, people, expenses, payments }.
  */
-// ---------------------------------------------------------------- photos
+// Photos
 export const MAX_PHOTOS = 3;
 export const PHOTO_KEEP_MONTHS = 12;
 export const MAX_PHOTO_CHARS = 250_000;
@@ -217,7 +217,7 @@ export function derive(raw, me, hints = {}) {
   return { groups, people: [...people.values()], expenses, payments };
 }
 
-// ------------------------------------------------------ change detection
+// Change detection
 export const groupKey = (gid) => 'g:' + encodeURIComponent(gid);
 export const itemKey = (gid, id) => `i:${encodeURIComponent(gid)}/${encodeURIComponent(id)}`;
 
@@ -296,14 +296,27 @@ export function itemDoc(row, kind, me) {
   return d;
 }
 
-/** Basic client check matching firestore.rules itemOk, so malformed rows are never retried online. */
+/** Client check mirroring firestore.rules itemOk, so malformed rows are never retried online. */
+const RESERVED_IDS = new Set(['constructor', '__proto__', 'prototype']);
 export function itemDocValid(d) {
-  return isObj(d)
-    && (d.kind === 'expense' || d.kind === 'payment')
-    && typeof d.groupId === 'string' && d.groupId.length > 0
-    && Number.isInteger(d.amount) && d.amount > 0 && d.amount <= 1e15
-    && typeof d.currency === 'string' && /^[A-Z]{3}$/.test(d.currency)
-    && Array.isArray(d.ids) && d.ids.length >= 1 && d.ids.length <= 50;
+  if (!isObj(d)) return false;
+  if (d.id !== undefined && (!isSafePhotoId(d.id) || RESERVED_IDS.has(d.id))) return false;
+  if (typeof d.groupId !== 'string' || !d.groupId) return false;
+  if (!Number.isInteger(d.amount) || d.amount <= 0 || d.amount > 1e15) return false;
+  if (typeof d.currency !== 'string' || !/^[A-Z]{3}$/.test(d.currency)) return false;
+  if (!Array.isArray(d.ids) || d.ids.length < 1 || d.ids.length > 50) return false;
+  if (d.kind === 'expense') {
+    return typeof d.desc === 'string' && d.desc.length >= 1 && d.desc.length <= 120
+      && Array.isArray(d.payers) && d.payers.length >= 1 && d.payers.length <= 50
+      && Array.isArray(d.shares) && d.shares.length >= 1 && d.shares.length <= 50;
+  }
+  if (d.kind === 'payment') {
+    return typeof d.from === 'string' && d.from.length > 0
+      && typeof d.to === 'string' && d.to.length > 0
+      && d.from !== d.to && d.ids.length === 2
+      && d.ids.includes(d.from) && d.ids.includes(d.to);
+  }
+  return false;
 }
 
 /** Sum all matching entries for `id` in a payers/shares list safely. */
@@ -332,7 +345,7 @@ export function groupPeople(g, rows) {
   return ids;
 }
 
-// ---------------------------------------------------------------- activity
+// Activity
 const LEGACY_EVENT_RE = /^(You (created|left|deleted) the group|You joined a group|You are now in|You added .+ to “|Your data from Split Pay 1\.x)/;
 
 /** Deduplicated positive-amount payer IDs on an expense, in order. */
@@ -441,7 +454,7 @@ export function activityFeed(state, me, limit = 150) {
   return out.sort((a, b) => (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0, limit);
 }
 
-// ---------------------------------------------------------------- screen safety
+// Screen safety
 /** Text from the shared database is written by other people: escape it before it goes into HTML. */
 export const esc = (s) => {
   const safe = typeof s === 'string' ? s : typeof s === 'number' || typeof s === 'boolean' ? String(s) : '';
@@ -469,7 +482,7 @@ export function repeatCopy(row, { id, date, now, me }) {
   return { ...rest, id, date, createdAt: now, updatedAt: now, photos: [], createdBy: me, updatedBy: me };
 }
 
-// ---------------------------------------------------------------- repeats
+// Repeats
 export const REPEAT_KINDS = new Set(['weekly', 'fortnightly', 'monthly', 'yearly']);
 export const MAX_REPEAT_COPIES = 24;
 const REPEAT_WINDOW_DAYS = 731;

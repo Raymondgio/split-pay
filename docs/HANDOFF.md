@@ -1,10 +1,10 @@
-# Split Pay: handoff (state on 26 Dec 2026)
+# Split Pay: handoff (state on 27 Dec 2026)
 
 Short summary for a new chat. Read this instead of the old conversation. Agent rules: [../AGENTS.md](../AGENTS.md). Saved decisions: [PROJECT-MEMORY.md](PROJECT-MEMORY.md).
 
 ## Where things are
 - Code: `C:\Claude\split-pay` (GitHub `Raymondgio/split-pay`, branch `main`). Live: https://raymondgio.github.io/split-pay/
-- Live version: **2.4.6** once its PR is merged (offline cache `split-pay-v18`, receipt reader cache `split-pay-ocr-tess7.0.0`). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
+- Live version: **2.4.7** once its PR is merged (offline cache `split-pay-v19`, receipt reader cache `split-pay-ocr-tess7.0.0`). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
 - Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Email/Password auth.
 - Main files: `app/web/app.js` (screens, actions), `sync.js` (Firestore), `model.js` (pure logic, tested), `media.js` (photos), `styles.css`, `sw.js`, `firestore.rules`.
 - Release notes: `docs/releases/"dd-Mmm vX.Y.Z.md"`, one per push. 2.0 design: `docs/08-central-db.md`.
@@ -21,13 +21,13 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 - 2.4.4 (25 Dec): security hardening across Rust/WASM (`core.wasm`, `serde`/`serde_json` patch), `core.js`, `model.js`, `media.js`, `sync.js`, and `app.js` (safe CSV export, bounded repeats/retries, full sign-out/account-switch wipe, PIN cooldown, allowlisted expense drafts); `#/join` and `#/slot` invite confirmation screen; added `THREAT-MODEL.md`.
 - 2.4.5 (26 Dec): Ink & Lime "Who paid?" bottom sheet (`<dialog>`) from Add expense and Adjust split with You first, avatars, pending tags, and Multiple people; Recent Activity shows a muted `Paid by … · Total …` line when payer differs from creator/editor or multiple people paid.
 - 2.4.6 (26 Dec): Content Security Policy `<meta>` tag; masked `<dialog>` PIN-off sheet replacing plaintext `prompt()`; unified `<dialog>` sheets for Scan receipt, Edit/Add item, and Payment From/To picker (with auto-swap); `<main id="app">`, live `#toast`, `<label for>` bindings, expanded `:focus-visible`, `tabular-nums`, wrapped group action bar, `Delete` clearance, 44 px touch targets, and singular `1 expense` footer.
+- 2.4.7 (27 Dec): hardened `firestore.rules` verified with 70/70 real Firestore Emulator assertions (explicit `users/{uid}` subcollections, owner-only group delete & link reset, `leftAt` + `pastUids` rejoin gating, slot `rotate`/`purge`, write-once raster `photos`, strict item schemas, receipt `r['service']` + 1,000-expression optimization); owner/creator **Reset link** UI; replaced all 11 native browser popups with Ink & Lime `<dialog>` sheets; upgraded Photo Viewer to `<dialog>`; ARIA switches/tabs/checkboxes/bars, Whiteboard live counter, `1 category` singular, and code hygiene.
 
 ## Open items
-- **Raymond must publish `firestore.rules`** (2.2: members may delete photos). Console → Firestore → Rules → paste whole file → Publish.
-- Phase 2 security audit (`firestore.rules` hardening) is deferred until Firebase Console access is available to confirm and publish rules.
+- **Raymond must publish the hardened `firestore.rules` (2.4.7)** in Firebase Console → Firestore → Rules → paste whole file → Publish (needed for the new server rules and **Reset link** buttons to work live; also covers 2.2 photo deletes).
 - Receipt scan accuracy: clean restaurant bills are near perfect; crumpled, small or blue-ink receipts need manual edits (3 real receipts tested 12-14 Dec). Next idea: Gemini as main reader through a Rust Worker (needs Google AI Pro + API key, only after Raymond says go); Tesseract stays as offline fallback. The reader is swappable.
 - Real-phone tests not done yet: verify email (spam?), mail app invite, Android contact picker, camera/gallery, WebP on iPhone, swipe, Share.
-- Known gaps: no "reset group link" (needs rules change); any member can delete a group; 12-month cleanup runs only when a member opens the group.
+- Known gap: 12-month photo cleanup runs only when a member opens the group; Finding #40 simple path leaves pending slot codes readable by current group members.
 
 ## How we work (Raymond)
 - English replies. Ask questions one at a time with options and a recommendation. Show a wireframe before any change. Push only after Raymond says so. Never use his real account.
@@ -35,6 +35,6 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 
 ## Testing on this PC
 - `python -m http.server 8767 --bind 127.0.0.1 --directory C:\Claude\split-pay\app` → `http://localhost:8767/web/?fake` = pretend Firebase in localStorage; two tabs = two phones.
-- In test tabs: `document.startViewTransition = undefined; window.confirm = () => true;`. `fakeVerify('a@b.co')` marks an email verified.
-- Unit tests: `node app/dev/model.test.mjs` (29 tests), `node app/dev/core.test.mjs` (10, built wasm), `cargo test` in `app/core` (47). `gh` is not installed; check CI via the public GitHub API.
+- In test tabs: `document.startViewTransition = undefined;`. `fakeVerify('a@b.co')` marks an email verified.
+- Unit tests: `node app/dev/model.test.mjs` (30 tests), `node app/dev/core.test.mjs` (10, built wasm), `cargo test` in `app/core` (47). `gh` is not installed; check CI via the public GitHub API.
 - PowerShell: use full paths with `[IO.File]` (a relative path once emptied `sw.js`); write commit messages to a file and use `git commit -F`.

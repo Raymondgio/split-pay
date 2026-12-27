@@ -1,0 +1,24 @@
+# Split Pay 2.4.7 (27 Dec 2026)
+
+## Changed
+- **Phase 3 (Firestore rules hardening & link reset):**
+  - Hardened `firestore.rules`: removed the `users/{userId}/{document=**}` wildcard in favor of explicit owner-only `hints/{slotId}` (`<= 60` chars), `backups/{backupId}` (`parts` 1..20, `size` 0..16,000,000), and `backups/{backupId}/parts/{partId}` (`0..19`, `data <= 850,000`); enforced `gid` regex and `slots == {}` on group create; restricted group soft-delete and `inviteCode` reset to the group owner; blocked editing deleted groups and writing items/photos in deleted groups; added `leftAt` + `pastUids` rejoin gating (only allowed via group link after an owner link reset post-departure); added `rotate` (`canManage`) and `purge` (owner-only, revoked, unclaimed) slot actions; tightened `addFriendOk` (valid non-self live `via` group, blocks `pastUids`); enforced strict `expense`/`payment` allowlists, non-reserved `itemId`/`photoId`, immutable `createdBy`/`kind`/`groupId`/`createdAt`, `payment` `from != to` and `ids.size() == 2`; and made `photos/{photoId}` write-once raster base64 WebP/JPEG/PNG (`<= 250,000` chars).
+  - Fixed two real issues caught by the Firestore Emulator and red-team audit: bracket notation `r['service']` (`service` is a reserved rules keyword), mandatory `leftAt[me()] == request.time` on leave so departing members cannot skip `leftAt` to bypass rejoin gating, and single-`grp(gid)` evaluation + compact `.get()`/key checks to stay safely under Firestore's 1,000-expression cap on expenses with receipts and 3 photos.
+  - Added owner-only **Reset link** for the group link (`g-reset-link`) and creator/owner **Reset link** (`slot-rotate`) plus gated slot controls in `app/web/app.js` and `app/web/sync.js`; excluded departed members from 1-tap **Add** in `#/g/{gid}/add` with a hint to share the group link; added `leftAt[me()]` on `leaveGroup`, `slots: {}` on `createGroup`, `isSafePhotoId` guard in `pushPhotos`, and `parts <= 20` check in `backupOnline`.
+  - Kept the simple path for Finding #40 (pending slot codes stay in `groups2/{gid}.slots[s].code`, readable by current group members).
+  - Mirrored Phase 3 checks in `app/dev/fake-firebase.js` and tightened `itemDocValid()` in `app/web/model.js`.
+- **Phase 4 (Ink & Lime dialogs, A11y polish, and hygiene):**
+  - Replaced all 11 native browser `confirm()` / `prompt()` / `alert()` popups with reusable Ink & Lime `<dialog>` sheets (`#confirm-sheet` focusing **Cancel** first, `#prompt-sheet` with `Enter` submit), including pre-app render paths so PIN lockout and multi-tab sign-out notices still show.
+  - Upgraded the Photo Viewer to `<dialog id="photo-viewer">` with a 44×44 px `×` close button, `ArrowLeft`/`ArrowRight` navigation, `Escape` and backdrop dismiss, and `:modal { overscroll-behavior: contain; }`.
+  - Added `role="switch" aria-checked` on toggles, `aria-current="page"` on the active tab, `aria-label="Main"` on `<nav class="tabs">`, `aria-pressed` on segmented/chart controls, `role="checkbox"` (`true`/`false`/`mixed`) on Adjust split rows and **Select all**, `.bars[role="group"]`, Whiteboard `maxlength="10000"` with live counter (`#wb-count`, warning at `>= 9,500`), expanded `:focus-visible`, `tabular-nums`, `prefers-reduced-motion` transition timing, and fixed singular `1 category` on Account.
+  - Removed unused `photoReplaceAll`, `realGroups`, and `withRow`, and replaced dashed section banners with plain single-line comments.
+
+## Checked
+- Real Firestore Emulator (`cloud-firestore-emulator-v1.23.0.jar`, OpenJDK 25, `firebase-tools@16.0.1`): **70/70** allow/deny assertions passed (exit 0), including expenses with `receipt` + `input` + 3 `photos`, reserved IDs, immutable raster photos, mandatory `leftAt`, rejoin block/rotate, and deleted `via` group block.
+- `firebase-security-rules-auditor` red-team review: **4/5** (no critical/major/moderate findings; residual CEL limits noted: list elements `[1..]` and `input` map values cannot be iterated in CEL, `items` update does not check `resource.data.deleted == false`, `purge` cannot verify item refs, and Finding #40 keeps `slots[s].code` readable by current members).
+- Two-account Playwright mobile test (`390×844`, `?fake`): **14/14** checks passed with 0 native dialogs, 0 CSP violations, and 0 console/page errors.
+- `impeccable detect --json app/web/index.html app/web/styles.css app/web/app.js`: exit 0, zero new antipatterns (only the intentional `Space Grotesk` font warning).
+- JS syntax check (`app/web/*.js`, 8 files), Rust tests (47 passed), JS model tests (30 passed), built WASM core tests (10 passed).
+
+## Firebase rules
+**Changed — Raymond must paste and Publish `firestore.rules` in the Firebase Console (`Firestore → Rules`)** before the new server rules and **Reset link** buttons take effect live.
