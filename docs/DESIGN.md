@@ -1,6 +1,6 @@
 # Split Pay design guide
 
-Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.4.6.
+Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.4.7.
 
 **If this page and the code disagree, the code is right.** Please fix this page in the same pull request.
 
@@ -118,10 +118,12 @@ erDiagram
         string ownerUid FK
         list memberUids
         list pastUids
+        map leftAt "when departed members left"
         map slots "🔑 one code per invite"
         map claims "slot to uid"
         map joins "proof of each join"
         string inviteCode "🔑 group link"
+        time inviteRotatedAt "when owner reset link"
         bool deleted
     }
     ITEM {
@@ -175,19 +177,19 @@ erDiagram
 | `profiles/{uid}` | 🔒 name, colour | Any signed-in user who knows the uid. No listing | Only that person |
 | `users/{uid}/hints/{slotId}` | 🔒 private notes | Only that person | Only that person |
 | `users/{uid}/backups/{id}` and `/parts/{n}` | 🔒 old 1.x data | Only that person | Only that person |
-| `groups2/{gid}` | group, members, 🔑 invite codes | Members | Members, limited by the rules. Joiners may add only themselves |
-| `groups2/{gid}/items/{id}` | 🔒 expenses and payments | Members | Members. The rules check amount, currency, names and time |
-| `groups2/{gid}/photos/{photoId}` | 🔒 photos | Members | Members can add, change and delete |
+| `groups2/{gid}` | group, members, 🔑 invite codes, `leftAt`, `inviteRotatedAt` | Members | Members, limited by rules. Owner-only delete & link reset; joiners add only themselves |
+| `groups2/{gid}/items/{id}` | 🔒 expenses and payments | Members | Members (live group only). Strict allowlist, amount, currency, names and server time |
+| `groups2/{gid}/photos/{photoId}` | 🔒 photos | Members | Members can add (write-once raster WebP/JPEG/PNG) and delete; no updates |
 | `meta/app` | minimum app version | Anyone | Console only |
 | `groups/{id}` | 1.x groups | Their old members | Nobody (read-only) |
 
 What this means in practice:
 
 - **The Firebase project owner can see all data** in the console. There is no end-to-end encryption.
-- **A link is a key.** Anyone who has a group link or slot link can join, so share it only with the intended people.
-- **All members are trusted.** Any member can edit or delete any expense, photo or the group itself.
+- **A link is a key.** Anyone who has a group link or slot link can join, so share it only with the intended people. The owner can reset the group link; the slot creator or owner can reset a pending slot link.
+- **All members are trusted for items.** Any member can edit or soft-delete any expense or delete a photo; only the **group owner** can soft-delete the group or reset the group link.
 - **Deleting is soft** for groups and items (`deleted: true`), so the data stays in the database. A photo is really deleted when you remove it or delete its expense or payment. Deleting a whole group does not remove its photos right away.
-- **Leaving a group** removes your access. Your uid moves to `pastUids`, so old expenses can still name you.
+- **Leaving a group** removes your access, adds your uid to `pastUids`, and records `leftAt[uid]` at server time. You cannot claim a slot or rejoin via the old group link; you can rejoin via the group link only after the owner resets it.
 
 ### 3.3 Data kept on the phone
 
@@ -244,10 +246,10 @@ Font: Space Grotesk. Page width: 520 px at most, designed for a phone first.
 | `.page`, `.top` | A screen and its title bar (`topBack()` in `app.js`) |
 | `.row`, `.tile`, `.av` | List row, icon square, round avatar |
 | `.card`, `.chip`, `.chips` | Boxed content and small pill buttons |
-| `.btn` (`.ghost`, `.danger`), `.bottom` | Main buttons, fixed at the bottom of forms |
+| `.btn` (`.ghost`, `.danger`, `.danger-solid`), `.bottom` | Main buttons, fixed at the bottom of forms |
 | `nav.tabs`, `.fab` | Four tabs (Groups, Friends, Activity, Account) and the Add button |
 | `.field`, `.input`, `.seg`, `.check`, `.switch` | Form controls |
-| `dialog.psheet`, `.rsheet`, `.backdrop` | Bottom sheet |
+| `dialog.psheet`, `dialog.viewer`, `.rsheet`, `.backdrop` | Bottom sheets, `#confirm-sheet` / `#prompt-sheet` dialogs (replacing browser popups), and photo viewer |
 | `.empty`, `.hint`, `.banner`, `.toast` | Empty state, help or error text, messages |
 
 ### 4.3 Screen map
