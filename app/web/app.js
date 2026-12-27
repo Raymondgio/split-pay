@@ -1,12 +1,12 @@
 import { loadCore, split, balances, balancesConverted, receiptCheck, receiptSplit, parseAmount, parseReceiptText } from './core.js';
 import { kvGet, kvPut, kvDel, photoGet, photoPut, photoDel, photoClear, photoAll, compressImage, summaryImage, shareFile, dataUrlToBlob } from './media.js';
 import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
-  createGroup, addFriend, revokeSlot, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos,
+  createGroup, addFriend, revokeSlot, rotateSlotCode, resetGroupLink, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos,
   markLocalPhoto, clearLocalSyncStorage } from './sync.js';
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed,
   esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats, sumFor, csvCell, isSafePhotoData } from './model.js';
 
-// ------------------------------------------------------------ constants
+// Constants
 const APP_VERSION = '2.4.6';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
@@ -30,14 +30,14 @@ const I = {
   account: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 18.5c1-2.3 3-3.5 5.5-3.5s4.5 1.2 5.5 3.5"/></svg>',
 };
 
-// ---------------------------------------------------------------- state
+// State
 // S = this phone's view of the online data (rebuilt from Firestore by sync.js) plus its own settings.
 // Groups, people, expenses and payments live in Firebase; settings, activity and the PIN stay on this phone.
 let S = null;
 let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so it can be downloaded)
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, conv: {},
   auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
-  join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null };
+  join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null };
 const $app = document.getElementById('app');
 
 async function saveQuiet() { if (S) await kvPut('state', S); }
@@ -49,7 +49,7 @@ function softRender() {
   const h = location.hash;
   // Don't redraw under someone typing. A select that just changed doesn't count, so picks like "This is…" show at once.
   const typing = document.activeElement?.matches?.('textarea, input:not([type=checkbox]):not([type=radio])');
-  const busy = (/^#\/(expense|payment|new-group)/.test(h) && !/\/view$/.test(h)) || /\/wb$/.test(h) || typing;
+  const busy = (/^#\/(expense|payment|new-group)/.test(h) && !/\/view$/.test(h)) || /\/wb$/.test(h) || typing || !!ui.modal;
   if (!busy) render();
 }
 
@@ -71,7 +71,7 @@ function migrate(s) {
 /** An empty view for an account; keeps the theme of whoever used the phone before. */
 const freshState = (uid, theme = 'dark') => migrate({ version: 3, me: uid, named: false, settings: { theme, currency: 'IDR' } });
 
-// -------------------------------------------------------------- helpers
+// Helpers
 const uid = () => crypto.randomUUID();
 const nowIso = () => new Date().toISOString();
 const today = () => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
@@ -79,7 +79,6 @@ const person = (id) => S.people.find((p) => p.id === id) || { id, name: 'Someone
 const nm = (id) => (id === S.me ? 'You' : person(id).name);
 const group = (id) => S.groups.find((g) => g.id === id && !g.deleted);
 const liveGroups = () => S.groups.filter((g) => !g.deleted);
-const realGroups = liveGroups;
 /** Friends = accounts you share at least one group with. Pending invites are not friends yet. */
 const friends = () => {
   const ids = new Set();
@@ -160,7 +159,7 @@ const colorFor = (id) => COLORS[[...id].reduce((a, c) => (a * 31 + c.charCodeAt(
 const go = (hash) => { location.hash = hash; };
 const back = () => history.back();
 
-// ------------------------------------------------------- balance helpers
+// Balance helpers
 function groupReq(g) {
   return {
     expenses: S.expenses.filter((e) => e.groupId === g.id && !e.deleted).map((e) => ({ currency: e.currency, payers: Array.isArray(e.payers) ? e.payers : [], shares: Array.isArray(e.shares) ? e.shares : [] })),
@@ -211,7 +210,7 @@ function netsHtml(nets, zeroText) {
 }
 const hasItems = (g) => S.expenses.some((e) => e.groupId === g.id && !e.deleted) || S.payments.some((p) => p.groupId === g.id && !p.deleted);
 
-// ------------------------------------------------------------- repeats
+// Repeats
 /** Same input → same ID, so two phones that both make a repeat copy make the same one. */
 function stableId(text) {
   let h1 = 0xdeadbeef, h2 = 0x41c6ce57, h3 = 0x9e3779b9, h4 = 0x85ebca6b;
@@ -227,14 +226,14 @@ function runRepeats() {
   return expandRepeats(S, { me: S.me, today: today(), now: nowIso, makeId: stableId });
 }
 
-// ------------------------------------------------------------- screens
+// Screens
 function tabs(on) {
   const t = [['groups', 'Groups', '#/'], ['friends', 'Friends', '#/friends'], ['activity', 'Activity', '#/activity'], ['account', 'Account', '#/account']];
-  return `<nav class="tabs">${t.map(([k, label, h]) => `<button class="${k === on ? 'on' : ''}" data-act="go" data-to="${esc(h)}">${I[k]}${label}</button>`).join('')}</nav>`;
+  return `<nav class="tabs" aria-label="Main">${t.map(([k, label, h]) => `<button type="button" class="${k === on ? 'on' : ''}"${k === on ? ' aria-current="page"' : ''} data-act="go" data-to="${esc(h)}">${I[k]}${label}</button>`).join('')}</nav>`;
 }
-const fab = (gid = '') => `<button class="fab" data-act="new-expense" data-gid="${esc(gid)}" aria-label="Add expense">+</button>`;
+const fab = (gid = '') => `<button type="button" class="fab" data-act="new-expense" data-gid="${esc(gid)}" aria-label="Add expense">+</button>`;
 const topBack = (title, right = '<span style="width:28px"></span>', icon = I.back) =>
-  `<div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${icon}</button><h1>${title}</h1>${right}</div>`;
+  `<div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${icon}</button><h1>${title}</h1>${right}</div>`;
 
 const peopleCount = (n) => (n === 1 ? '1 person' : `${n} people`);
 /** Reminder until this account's email is verified. Nothing is blocked meanwhile. */
@@ -244,8 +243,8 @@ function verifyBanner() {
   const text = ui.verify === 'sent' ? `Link sent to ${email}. Open it, then tap Done. Check spam too.`
     : `Open the link we emailed to ${email} (check spam too).`;
   return `<div class="card" style="margin-top:12px"><b>Verify your email</b><p class="hint" style="text-align:left;margin:4px 0 10px">${text}</p>
-    <div class="acts" style="margin-left:0"><button class="chip" data-act="verify-send" ${ui.verify === 'busy' ? 'disabled' : ''}>${ui.verify === 'sent' ? 'Send again' : 'Send link'}</button>
-    <button class="chip pri" data-act="verify-check">Done</button></div></div>`;
+    <div class="acts" style="margin-left:0"><button type="button" class="chip" data-act="verify-send" ${ui.verify === 'busy' ? 'disabled' : ''}>${ui.verify === 'sent' ? 'Send again' : 'Send link'}</button>
+    <button type="button" class="chip pri" data-act="verify-check">Done</button></div></div>`;
 }
 
 const invitedHash = () => /^#\/(join|slot)\//.test(location.hash);
@@ -257,8 +256,8 @@ function vOnboard() {
     <p class="mut" style="margin:10px 0 22px">${invited ? 'A friend invited you to a group. First, type your name.' : 'Split costs with friends. No ads.'} Friends see this name in every group you share, and only you can change it.</p>
     <label class="lbl" for="ob-name">Your name</label>
     <input class="input" id="ob-name" placeholder="e.g. Raymond" autocomplete="off" maxlength="30">
-    <div class="bottom"><button class="btn" data-act="onboard" ${ui.obBusy ? 'disabled' : ''}>${ui.obBusy ? 'Saving…' : 'Start'}</button></div>
-    <p class="hint" style="margin-top:14px">Logged in as ${esc(sync.user?.email || '')} · <button class="link" data-act="sign-out">Log out</button></p></div>`;
+    <div class="bottom"><button type="button" class="btn" data-act="onboard" ${ui.obBusy ? 'disabled' : ''}>${ui.obBusy ? 'Saving…' : 'Start'}</button></div>
+    <p class="hint" style="margin-top:14px">Logged in as ${esc(sync.user?.email || '')} · <button type="button" class="link" data-act="sign-out">Log out</button></p></div>`;
 }
 /** Step 1: nobody may use the app without logging in. */
 function vGate() {
@@ -273,7 +272,7 @@ function vNoConnection() {
   return `<div class="page"><div style="height:20vh"></div>
     <h2 class="title center">No internet</h2>
     <p class="mut center" style="margin:10px 0 22px">Split Pay needs the internet the first time, to log in. After that it also works offline.</p>
-    <button class="btn" data-act="reload">Try again</button></div>`;
+    <button type="button" class="btn" data-act="reload">Try again</button></div>`;
 }
 
 function vLock() {
@@ -284,13 +283,13 @@ function vLock() {
     <label class="lbl center" for="lock-pin">Enter your PIN</label>
     <input class="input center pin" id="lock-pin" type="password" inputmode="numeric" autocomplete="off" maxlength="8">
     <div class="hint err" id="lock-err"></div>
-    <button class="btn" style="margin-top:14px" data-act="unlock" ${ui.pinBusy ? 'disabled' : ''}>${ui.pinBusy ? 'Checking…' : 'Unlock'}</button>
-    ${bio ? `<button class="btn ghost" style="margin-top:10px" data-act="unlock-bio">Use fingerprint</button>` : ''}
-    <button class="link center" style="margin-top:26px" data-act="forgot-pin">Forgot PIN?</button></div>`;
+    <button type="button" class="btn" style="margin-top:14px" data-act="unlock" ${ui.pinBusy ? 'disabled' : ''}>${ui.pinBusy ? 'Checking…' : 'Unlock'}</button>
+    ${bio ? `<button type="button" class="btn ghost" style="margin-top:10px" data-act="unlock-bio">Use fingerprint</button>` : ''}
+    <button type="button" class="link center" style="margin-top:26px" data-act="forgot-pin">Forgot PIN?</button></div>`;
 }
 
 function vGroups() {
-  const gs = realGroups();
+  const gs = liveGroups();
   const total = Object.create(null);
   let anyErr = false;
   const add = (nets) => { for (const c of Object.keys(nets)) total[c] = (total[c] || 0) + nets[c]; };
@@ -304,7 +303,7 @@ function vGroups() {
       const nets = myNets(res.data); add(nets);
       end = netsHtml(nets, 'settled up');
     }
-    return `<button class="row" data-act="go" data-to="#/g/${esc(g.id)}"><div class="tile">${typeIcon(g.type)}</div>
+    return `<button type="button" class="row" data-act="go" data-to="#/g/${esc(g.id)}"><div class="tile">${typeIcon(g.type)}</div>
       <div class="mid"><b>${esc(g.name)}</b><small>${peopleCount(g.memberIds.length)} · ${esc(g.type)}${tripText(g)}</small></div>${end}</button>`;
   }).join('');
   const keys = Object.keys(total).filter((c) => total[c] !== 0).sort((a, b) => Math.abs(total[b]) - Math.abs(total[a]));
@@ -318,11 +317,11 @@ function vGroups() {
   const canAdd = gs.length;
   const waiting = !gs.length && !sync.groupsReady && sync.user;
   return `<div class="page"><div class="top"><h1>Split Pay</h1>
-      <button class="icon-btn" data-act="go" data-to="#/search" aria-label="Search">${I.search}</button>
-      <button class="icon-btn right" data-act="new-group" aria-label="New group">${I.plus}</button></div>
+      <button type="button" class="icon-btn" data-act="go" data-to="#/search" aria-label="Search">${I.search}</button>
+      <button type="button" class="icon-btn right" data-act="new-group" aria-label="New group">${I.plus}</button></div>
     ${verifyBanner()}${hero}<div class="lbl">Groups</div>
     ${cards || (waiting ? '<div class="hint" style="text-align:left">Loading your groups…</div>' : `<div class="empty"><b>No groups yet</b>Create a group, then invite your friends with a link.</div>`)}
-    <button class="btn ghost" style="margin-top:18px" data-act="new-group">+ Create a group</button>
+    <button type="button" class="btn ghost" style="margin-top:18px" data-act="new-group">+ Create a group</button>
     </div>${canAdd ? fab() : ''}${tabs('groups')}`;
 }
 
@@ -427,12 +426,12 @@ function vBalances(g) {
   const multiCur = baseRes.data.length > 1;
   return `<div class="page sheet">${topBack('Balances')}
     <div class="mut center" style="font-size:13px">${esc(groupTitle(g))}</div>
-    ${multiCur || conv ? `<button class="setrow" data-act="toggle-conv" data-gid="${esc(g.id)}"><div><b>Show all in ${S.settings.currency}</b><small>${showConv ? 'Converted with your exchange rates. Turn off to settle up.' : 'Uses the rates in Account → Exchange rates'}</small></div><div class="switch ${conv ? 'on' : ''}"></div></button>` : ''}
+    ${multiCur || conv ? `<button type="button" role="switch" aria-checked="${conv}" class="setrow" data-act="toggle-conv" data-gid="${esc(g.id)}"><div><b>Show all in ${S.settings.currency}</b><small>${showConv ? 'Converted with your exchange rates. Turn off to settle up.' : 'Uses the rates in Account → Exchange rates'}</small></div><div class="switch ${conv ? 'on' : ''}" aria-hidden="true"></div></button>` : ''}
     ${convErr ? `<div class="hint err" style="margin-top:8px">${esc(convErr)}</div>` : ''}
     ${cards}
-    <button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${esc(g.id)}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>
-    <button class="btn ghost" style="margin-top:14px" data-act="new-payment" data-gid="${esc(g.id)}">Record a payment</button>
-    <div class="bottom two"><button class="btn ghost" data-act="share-image" data-gid="${esc(g.id)}">As picture</button><button class="btn" data-act="share-summary" data-gid="${esc(g.id)}">Share to WhatsApp</button></div></div>`;
+    <button type="button" role="switch" aria-checked="${!!g.simplify}" class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${esc(g.id)}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}" aria-hidden="true"></div></button>
+    <button type="button" class="btn ghost" style="margin-top:14px" data-act="new-payment" data-gid="${esc(g.id)}">Record a payment</button>
+    <div class="bottom two"><button type="button" class="btn ghost" data-act="share-image" data-gid="${esc(g.id)}">As picture</button><button type="button" class="btn" data-act="share-summary" data-gid="${esc(g.id)}">Share to WhatsApp</button></div></div>`;
 }
 
 function vGroupSettings(g) {
@@ -446,25 +445,28 @@ function vGroupSettings(g) {
     }
     const canManage = g.slots[id]?.createdBy === S.me || owner;
     return `<div class="card" style="padding:10px 12px"><div class="person" style="padding:0">${av(id)}<div class="n">${esc(p.name)}${tag(id)}<small>${p.hint ? 'Only you see this name' : 'Waiting for this person to join'}${used.has(id) ? ' · has expenses' : ''}</small></div></div>
-      <div class="acts" style="margin-top:8px"><button class="chip pri" data-act="send-slot" data-gid="${esc(g.id)}" data-id="${esc(id)}">Send their link</button>
-      ${canManage && accounts.length ? `<select class="chip" data-in="slot-link" data-gid="${esc(g.id)}" data-id="${esc(id)}" aria-label="This is"><option value="">This is…</option>${accounts.map((u) => opt(u, person(u).name, '')).join('')}</select>` : ''}
-      ${canManage && !used.has(id) ? `<button class="chip" data-act="slot-revoke" data-gid="${esc(g.id)}" data-id="${esc(id)}">Remove</button>` : ''}</div></div>`;
+      ${canManage ? `<div class="acts" style="margin-top:8px"><button type="button" class="chip pri" data-act="send-slot" data-gid="${esc(g.id)}" data-id="${esc(id)}">Send their link</button>
+      ${accounts.length ? `<select class="chip" data-in="slot-link" data-gid="${esc(g.id)}" data-id="${esc(id)}" aria-label="This is"><option value="">This is…</option>${accounts.map((u) => opt(u, person(u).name, '')).join('')}</select>` : ''}
+      <button type="button" class="chip" data-act="slot-rotate" data-gid="${esc(g.id)}" data-id="${esc(id)}">Reset link</button>
+      ${!used.has(id) ? `<button type="button" class="chip" data-act="slot-revoke" data-gid="${esc(g.id)}" data-id="${esc(id)}">Remove</button>` : ''}</div>`
+      : `<p class="hint" style="text-align:left;margin:6px 0 0">Only the invite creator or group owner can share, link, or reset this invite.</p>`}</div>`;
   };
   return `<div class="page sheet">${topBack('Group settings')}
-    <div class="lbl">Name</div><input class="input" data-in="g-name" data-gid="${esc(g.id)}" value="${esc(g.name)}" maxlength="30">
-    <div class="lbl">Type</div><select class="input" data-in="g-type" data-gid="${esc(g.id)}">${Object.keys(TYPES).map((t) => opt(t, `${typeIcon(t)}  ${t}`, g.type)).join('')}</select>
+    <label class="lbl" for="gs-name">Name</label><input id="gs-name" class="input" data-in="g-name" data-gid="${esc(g.id)}" value="${esc(g.name)}" maxlength="30">
+    <label class="lbl" for="gs-type">Type</label><select id="gs-type" class="input" data-in="g-type" data-gid="${esc(g.id)}">${Object.keys(TYPES).map((t) => opt(t, `${typeIcon(t)}  ${t}`, g.type)).join('')}</select>
     <div class="lbl">Dates (optional)</div>
     <div class="tools" style="margin-top:0"><label>From<input type="date" data-in="g-date" data-k="tripStart" data-gid="${esc(g.id)}" value="${esc(g.tripStart)}"></label>
       <label>To<input type="date" data-in="g-date" data-k="tripEnd" data-gid="${esc(g.id)}" value="${esc(g.tripEnd)}"></label></div>
     <div class="lbl">Members</div>
     ${g.memberIds.map(memberRow).join('')}
-    <button class="btn ghost" style="margin-top:10px" data-act="go" data-to="#/g/${esc(g.id)}/add">+ Add group members</button>
+    <button type="button" class="btn ghost" style="margin-top:10px" data-act="go" data-to="#/g/${esc(g.id)}/add">+ Add group members</button>
     <div class="lbl">Group link</div>
-    <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">Anyone with this link can join this group.</p>
-      <button class="btn ghost" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button></div>
-    <button class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${esc(g.id)}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}"></div></button>
-    ${owner ? `<button class="btn danger" style="margin-top:22px" data-act="g-delete" data-gid="${esc(g.id)}">Delete group</button>`
-      : `<button class="btn danger" style="margin-top:22px" data-act="g-leave" data-gid="${esc(g.id)}">Leave group</button>`}</div>`;
+    <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">Anyone with this link can join. Resetting stops the old link from working.</p>
+      <div class="acts" style="margin:0"><button type="button" class="chip pri" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button>
+      ${owner ? `<button type="button" class="chip" data-act="g-reset-link" data-gid="${esc(g.id)}">Reset link</button>` : ''}</div></div>
+    <button type="button" role="switch" aria-checked="${!!g.simplify}" class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${esc(g.id)}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}" aria-hidden="true"></div></button>
+    ${owner ? `<button type="button" class="btn danger" style="margin-top:22px" data-act="g-delete" data-gid="${esc(g.id)}">Delete group</button>`
+      : `<button type="button" class="btn danger" style="margin-top:22px" data-act="g-leave" data-gid="${esc(g.id)}">Leave group</button>`}</div>`;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -473,23 +475,26 @@ function vAddMembers(g) {
   const contacts = 'contacts' in navigator && typeof navigator.contacts?.select === 'function';
   return `<div class="page sheet">${topBack('Add group members')}
     <div class="mut center" style="font-size:13px">${esc(groupTitle(g))}</div>
-    <input class="input" style="margin-top:12px" id="am-q" data-in="am-q" data-gid="${esc(g.id)}" value="${esc(ui.amQ)}" placeholder="Name or email" inputmode="email" autocapitalize="off" autocomplete="off">
+    <input class="input" style="margin-top:12px" id="am-q" aria-label="Name or email" data-in="am-q" data-gid="${esc(g.id)}" value="${esc(ui.amQ)}" placeholder="Name or email" inputmode="email" autocapitalize="off" autocomplete="off">
     <div id="am-mail">${mailRow(g)}</div>
-    ${contacts ? `<button class="setrow" style="margin-top:10px" data-act="am-contacts" data-gid="${esc(g.id)}"><div><b>Pick from contacts</b><small>Choose people, then send the email</small></div><span class="mut">›</span></button>` : ''}
-    <button class="setrow" style="margin-top:10px" data-act="send-invite" data-gid="${esc(g.id)}"><div><b>Share group link</b><small>WhatsApp, Telegram, or copy the link</small></div><span class="mut">›</span></button>
+    ${contacts ? `<button type="button" class="setrow" style="margin-top:10px" data-act="am-contacts" data-gid="${esc(g.id)}"><div><b>Pick from contacts</b><small>Choose people, then send the email</small></div><span class="mut">›</span></button>` : ''}
+    <button type="button" class="setrow" style="margin-top:10px" data-act="send-invite" data-gid="${esc(g.id)}"><div><b>Share group link</b><small>WhatsApp, Telegram, or copy the link</small></div><span class="mut">›</span></button>
     <div id="am-results">${addResults(g)}</div>
     <p class="hint" style="margin-top:16px">Anyone with the group link can join. Their name shows here once they join.</p></div>`;
 }
 function mailRow(g) {
   const q = ui.amQ.trim();
-  return EMAIL_RE.test(q) ? `<button class="setrow" style="margin-top:10px" data-act="am-email" data-gid="${esc(g.id)}" data-email="${esc(q)}"><div><b>Invite ${esc(q)} by email</b><small>Opens your mail app with the group link</small></div><span class="mut">›</span></button>` : '';
+  return EMAIL_RE.test(q) ? `<button type="button" class="setrow" style="margin-top:10px" data-act="am-email" data-gid="${esc(g.id)}" data-email="${esc(q)}"><div><b>Invite ${esc(q)} by email</b><small>Opens your mail app with the group link</small></div><span class="mut">›</span></button>` : '';
 }
 function addResults(g) {
   const q = ui.amQ.trim(), ql = q.toLowerCase(), isEmail = EMAIL_RE.test(q);
-  const fr = friends().filter((p) => !g.memberUids.includes(p.id) && (!ql || isEmail || p.name.toLowerCase().includes(ql)));
-  const list = fr.map((p) => `<div class="person">${av(p.id)}<div class="n">${esc(p.name)}</div><button class="chip pri" data-act="am-add" data-gid="${esc(g.id)}" data-id="${esc(p.id)}">Add</button></div>`).join('');
-  const none = q && !isEmail && !fr.length ? `<p class="hint" style="text-align:left;margin-top:10px">No friend called “${esc(q)}”. Type their full email to invite them.</p>` : '';
-  return (fr.length ? `<div class="lbl">Friends from your groups</div>${list}` : '') + none;
+  const pastIds = new Set(Array.isArray(g.pastUids) ? g.pastUids : []);
+  const fr = friends().filter((p) => !g.memberUids.includes(p.id) && !pastIds.has(p.id) && (!ql || isEmail || p.name.toLowerCase().includes(ql)));
+  const past = q && !isEmail ? friends().filter((p) => pastIds.has(p.id) && !g.memberUids.includes(p.id) && p.name.toLowerCase().includes(ql)) : [];
+  const list = fr.map((p) => `<div class="person">${av(p.id)}<div class="n">${esc(p.name)}</div><button type="button" class="chip pri" data-act="am-add" data-gid="${esc(g.id)}" data-id="${esc(p.id)}">Add</button></div>`).join('');
+  const pastList = past.map((p) => `<div class="person">${av(p.id)}<div class="n">${esc(p.name)}<small class="neg">Left this group — share the group link to invite them back.</small></div></div>`).join('');
+  const none = q && !isEmail && !fr.length && !past.length ? `<p class="hint" style="text-align:left;margin-top:10px">No friend called “${esc(q)}”. Type their full email to invite them.</p>` : '';
+  return (fr.length ? `<div class="lbl">Friends from your groups</div>${list}` : '') + pastList + none;
 }
 /** Opens the phone's own mail app with the invite filled in. You press Send, from your own address. */
 function mailInvite(emails, g) {
@@ -554,22 +559,24 @@ function syncErrorText(code) {
 }
 
 function vWhiteboard(g) {
+  const len = (g.whiteboard || '').length;
   return `<div class="page sheet">${topBack('Whiteboard')}
     <div class="mut center" style="font-size:13px">${esc(g.name)}</div>
-    <textarea class="input wb" data-in="wb" data-gid="${esc(g.id)}" placeholder="Notes for this group: addresses, booking codes, Wi-Fi passwords, who brings what…">${esc(g.whiteboard)}</textarea>
-    <div class="hint">Saved automatically.</div></div>`;
+    <label class="visually-hidden" for="wb-box">Group whiteboard</label>
+    <textarea id="wb-box" class="input wb" data-in="wb" data-gid="${esc(g.id)}" maxlength="10000" placeholder="Notes for this group: addresses, booking codes, Wi-Fi passwords, who brings what…">${esc(g.whiteboard)}</textarea>
+    <div class="wb-meta${len >= 9500 ? ' warn' : ''}" id="wb-meta"><span>Saved automatically.</span><span id="wb-count">${len.toLocaleString('en-US')} / 10,000</span></div></div>`;
 }
 
 function vNewGroup() {
   const d = ui.draft;
   return `<div class="page sheet">${topBack('Create a group', undefined, I.close)}
-    <div class="lbl">Group name</div><input class="input" data-in="d" data-k="name" value="${esc(d.name)}" placeholder="e.g. Bali Trip" maxlength="30">
-    <div class="lbl">Type</div><div class="seg">${Object.keys(TYPES).map((t) => `<button class="${d.gtype === t ? 'on' : ''}" data-act="ng-type" data-t="${t}">${TYPES[t]} ${t}</button>`).join('')}</div>
+    <label class="lbl" for="ng-name">Group name</label><input id="ng-name" class="input" data-in="d" data-k="name" value="${esc(d.name)}" placeholder="e.g. Bali Trip" maxlength="30">
+    <div class="lbl">Type</div><div class="seg" role="group" aria-label="Group type">${Object.keys(TYPES).map((t) => `<button type="button" class="${d.gtype === t ? 'on' : ''}" aria-pressed="${d.gtype === t}" data-act="ng-type" data-t="${t}">${TYPES[t]} ${t}</button>`).join('')}</div>
     <div class="hint" style="margin-top:12px">Next you can add friends or share the group link. Anyone can join later.</div>
-    <div class="bottom"><button class="btn" data-act="ng-save">Create group</button></div></div>`;
+    <div class="bottom"><button type="button" class="btn" data-act="ng-save">Create group</button></div></div>`;
 }
 
-// --------------------------------------------------------------- totals
+// Totals
 function monthKey(offset) {
   const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() + offset);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
@@ -606,8 +613,8 @@ function vTotals(g) {
   const sel = months[t.sel] || months[5];
   return `<div class="page sheet">${topBack('Totals')}
     <div class="mut center" style="font-size:13px">${esc(groupTitle(g))}</div>
-    <div class="seg" style="margin-top:12px">${periods.map(([k, l]) => `<button class="${t.period === k ? 'on' : ''}" data-act="tot-period" data-gid="${esc(g.id)}" data-p="${k}">${l}</button>`).join('')}</div>
-    ${curs.length > 1 ? `<div class="chips">${curs.map((c) => `<button class="chip ${c === t.cur ? 'pri' : ''}" data-act="tot-cur" data-gid="${esc(g.id)}" data-c="${esc(c)}">${c}</button>`).join('')}</div>` : ''}
+    <div class="seg" role="group" aria-label="Time period" style="margin-top:12px">${periods.map(([k, l]) => `<button type="button" class="${t.period === k ? 'on' : ''}" aria-pressed="${t.period === k}" data-act="tot-period" data-gid="${esc(g.id)}" data-p="${k}">${l}</button>`).join('')}</div>
+    ${curs.length > 1 ? `<div class="chips">${curs.map((c) => `<button type="button" class="chip ${c === t.cur ? 'pri' : ''}" aria-pressed="${c === t.cur}" data-act="tot-cur" data-gid="${esc(g.id)}" data-c="${esc(c)}">${c}</button>`).join('')}</div>` : ''}
     <div class="stats">
       <div class="stat"><small>Group spending</small><b>${fmtSigned(spent, t.cur)}</b></div>
       <div class="stat"><small>Your share</small><b>${fmtSigned(share, t.cur)}</b></div>
@@ -619,11 +626,11 @@ function vTotals(g) {
       : '<div class="hint" style="text-align:left">No expenses in this period.</div>'}
     <div class="lbl">Group spending by month</div>
     <div class="readout"><span class="mut">${new Date(sel.k + '-01T00:00').toLocaleString('en-US', { month: 'long', year: 'numeric' })}</span><b>${fmtSigned(sel.v, t.cur)}</b></div>
-    <div class="bars" role="img" aria-label="Group spending for the last six months">${months.map((m, i) => `<button class="bar ${m === sel ? 'on' : ''}" data-act="tot-month" data-gid="${esc(g.id)}" data-i="${i}" aria-label="${m.label}: ${fmtSigned(m.v, t.cur)}"><div class="col"><span style="height:${m.v ? Math.max(3, (Math.max(0, m.v) / mMax) * 100) : 0}%"></span></div><small>${m.label}</small></button>`).join('')}</div>
+    <div class="bars" role="group" aria-label="Group spending for the last six months">${months.map((m, i) => `<button type="button" class="bar ${m === sel ? 'on' : ''}" aria-pressed="${m === sel}" data-act="tot-month" data-gid="${esc(g.id)}" data-i="${i}" aria-label="${m.label}: ${fmtSigned(m.v, t.cur)}"><div class="col"><span style="height:${m.v ? Math.max(3, (Math.max(0, m.v) / mMax) * 100) : 0}%"></span></div><small>${m.label}</small></button>`).join('')}</div>
     <div class="hint" style="margin-top:6px">Tap a month to see its total. All periods count only ${esc(t.cur)} expenses.</div></div>`;
 }
 
-// ------------------------------------------------------- expense form
+// Expense form
 // Current members, plus anyone already on the item being edited (they may have left the group since).
 const draftMembers = (d) => [...new Set([...group(d.groupId).memberIds, ...(d.keep || [])])];
 /** An invite nobody has used yet ("Invite 3"). */
@@ -631,7 +638,7 @@ const isPending = (id) => { const p = person(id); return !!(p.slot && p.pending)
 /** New expenses tick everyone except pending invites, so people who haven't joined don't take a share. */
 const freshInc = (gid) => { const inc = {}; for (const id of group(gid)?.memberIds || []) if (isPending(id)) inc[id] = false; return inc; };
 function newExpenseDraft(gid) {
-  const g = group(gid) || realGroups()[0];
+  const g = group(gid) || liveGroups()[0];
   return { type: 'expense', id: null, groupId: g.id, desc: '', category: S.settings.categories[0]?.e || '🧾', amountStr: '', currency: S.settings.currency, date: today(), note: '',
     method: 'equal', inc: freshInc(g.id), vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, with: {}, repeat: 'none', photos: [] };
 }
@@ -675,28 +682,26 @@ function vExpense() {
   const m = draftMembers(d), pid = m.includes(d.payerId) ? d.payerId : S.me;
   const payer = d.payerMode === 'single' ? (pid === S.me ? 'you' : person(pid).name) : 'multiple people';
   const label = (x) => `${typeIcon(x.type)} All of ${x.name}`;
-  const choices = realGroups();
+  const choices = liveGroups();
   const cats = S.settings.categories.some((c) => c.e === d.category) ? S.settings.categories : [{ e: d.category, n: catName(d.category) }, ...S.settings.categories];
-  const withRow = '';
   const rcp = d.method === 'receipt' && d.receipt;
   const methodLabel = (METHODS.find((x) => x[0] === d.method) || METHODS[0])[2];
-  const scanCard = !d.id && !d.receipt ? `<button class="scan-card" data-act="scan-open"><span style="font-size:24px" aria-hidden="true">🧾</span><span class="mid"><b>Scan receipt</b><small>Photo of the bill. We list the items for you.</small></span><span aria-hidden="true">›</span></button>` : '';
-  const rRow = d.receipt ? `<button class="boxrow" style="width:100%;margin-top:12px" data-act="go" data-to="#/expense/receipt"><span>Receipt items (${esc(d.receipt.items.length)})${rcp ? '' : ' <span class="mut">not used: pick “Items” in the split</span>'}</span><b class="pos">Edit</b></button>` : '';
-  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit expense' : 'Add expense'}</h1><button class="act" data-act="save-expense">Save</button></div>
+  const scanCard = !d.id && !d.receipt ? `<button type="button" class="scan-card" data-act="scan-open"><span style="font-size:24px" aria-hidden="true">🧾</span><span class="mid"><b>Scan receipt</b><small>Photo of the bill. We list the items for you.</small></span><span aria-hidden="true">›</span></button>` : '';
+  const rRow = d.receipt ? `<button type="button" class="boxrow" style="width:100%;margin-top:12px" data-act="go" data-to="#/expense/receipt"><span>Receipt items (${esc(d.receipt.items.length)})${rcp ? '' : ' <span class="mut">not used: pick “Items” in the split</span>'}</span><b class="pos">Edit</b></button>` : '';
+  return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit expense' : 'Add expense'}</h1><button type="button" class="act" data-act="save-expense">Save</button></div>
     ${scanCard}<div class="boxrow" style="margin-top:4px"><span class="mut">With you and</span>${d.id || choices.length < 2 ? `<b>${esc(label(g))}</b>`
-      : `<select data-in="x-group">${choices.map((x) => opt(x.id, label(x), d.groupId)).join('')}</select>`}</div>
-    ${withRow}
+      : `<select data-in="x-group" aria-label="Group">${choices.map((x) => opt(x.id, label(x), d.groupId)).join('')}</select>`}</div>
     <div class="field" style="margin-top:10px"><div class="tile pick"><span>${esc(d.category)}</span><select data-in="d" data-k="category" data-re="1" aria-label="Category">${cats.map((c) => opt(c.e, `${c.e} ${c.n}`, d.category)).join('')}</select></div>
-      <input data-in="d" data-k="desc" value="${esc(d.desc)}" placeholder="What was it for?" maxlength="60" autocomplete="off"></div>
+      <input data-in="d" data-k="desc" aria-label="What was it for?" value="${esc(d.desc)}" placeholder="What was it for?" maxlength="60" autocomplete="off"></div>
     <div class="field"><div class="tile cur"><select data-in="x-cur" aria-label="Currency">${curOpts(d.currency)}</select></div>
-      ${rcp ? `<input class="big" value="${esc(toInput(d.receipt.total, d.currency))}" readonly aria-label="Amount from the receipt">` : `<input class="big" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off">`}</div>
-    <div class="sentence">Paid by <button type="button" class="chip pri" data-act="payer-open">${esc(payer)}</button> and split <button class="chip pri" data-act="go" data-to="${esc(rcp ? '#/expense/receipt/assign' : '#/expense/split')}">${esc(methodLabel)}</button></div>
+      ${rcp ? `<input class="big" value="${esc(toInput(d.receipt.total, d.currency))}" readonly aria-label="Amount from the receipt">` : `<input class="big" aria-label="Amount" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off">`}</div>
+    <div class="sentence">Paid by <button type="button" class="chip pri" data-act="payer-open">${esc(payer)}</button> and split <button type="button" class="chip pri" data-act="go" data-to="${esc(rcp ? '#/expense/receipt/assign' : '#/expense/split')}">${esc(methodLabel)}</button></div>
     <div class="hint ${h.err ? 'err' : ''}" id="x-hint">${esc(h.text)}</div>${rRow}
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
-    <div class="tools" style="margin-top:8px"><label>↻<select data-in="d" data-k="repeat">${Object.entries(REPEATS).map(([k, v]) => opt(k, v, d.repeat)).join('')}</select></label></div>
+    <div class="tools" style="margin-top:8px"><label>↻<select data-in="d" data-k="repeat" aria-label="Repeat">${Object.entries(REPEATS).map(([k, v]) => opt(k, v, d.repeat)).join('')}</select></label></div>
     ${photoStrip(d)}
-    ${d.id ? `<button class="btn danger" style="margin-top:26px" data-act="delete-expense">Delete expense</button>` : ''}
-    <div class="bottom"><button class="btn" data-act="save-expense">Save expense</button></div>
+    ${d.id ? `<button type="button" class="btn danger" style="margin-top:26px" data-act="delete-expense">Delete expense</button>` : ''}
+    <div class="bottom"><button type="button" class="btn" data-act="save-expense">Save expense</button></div>
     ${ui.scan ? vScanning() : ui.scanSheet ? vScanSheet() : ui.payerSheet ? vPayerSheet(d) : ''}</div>`;
 }
 /** The editable draft for an existing expense (shared by Edit and the receipt screens). */
@@ -762,9 +767,9 @@ function vSplit() {
   const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
   const ticked = m.filter((id) => d.inc[id] !== false).length, all = ticked === m.length, none = !ticked;
   const equal = d.method === 'equal';
-  const master = equal ? `<button class="person master" data-act="x-all"><div class="n mut">${ticked} of ${m.length} ticked</div><span class="pick">${all ? 'Deselect all' : 'Select all'}</span><div class="check ${all ? 'on' : none ? '' : 'some'}">${all ? '✓' : none ? '' : '–'}</div></button>` : '';
+  const master = equal ? `<button type="button" role="checkbox" aria-checked="${all ? 'true' : none ? 'false' : 'mixed'}" class="person master" data-act="x-all"><div class="n mut">${ticked} of ${m.length} ticked</div><span class="pick">${all ? 'Deselect all' : 'Select all'}</span><div class="check ${all ? 'on' : none ? '' : 'some'}" aria-hidden="true">${all ? '✓' : none ? '' : '–'}</div></button>` : '';
   const people = list.map((id) => equal
-    ? `<button class="person" data-act="x-inc" data-id="${esc(id)}">${av(id)}<div class="n">${who(id)}${tag(id)}</div><div class="amt" data-share="${esc(id)}"></div><div class="check ${d.inc[id] !== false ? 'on' : ''}">✓</div></button>`
+    ? `<button type="button" role="checkbox" aria-checked="${d.inc[id] !== false}" class="person" data-act="x-inc" data-id="${esc(id)}">${av(id)}<div class="n">${who(id)}${tag(id)}</div><div class="amt" data-share="${esc(id)}"></div><div class="check ${d.inc[id] !== false ? 'on' : ''}" aria-hidden="true">✓</div></button>`
     : `<label class="person">${av(id)}<div class="n">${who(id)}${tag(id)}<small data-share="${esc(id)}"></small></div><input class="num" data-in="x-val" data-id="${esc(id)}" value="${esc(d.vals[id] ?? '')}" placeholder="${ph}" inputmode="decimal" autocomplete="off"></label>`).join('');
   const pid = m.includes(d.payerId) ? d.payerId : S.me;
   const payerTrigger = d.payerMode === 'multi'
@@ -774,12 +779,12 @@ function vSplit() {
     ? `<div class="lbl">Amounts paid</div>${list.map((id) => `<label class="person">${av(id)}<div class="n">${who(id)}${tag(id)}</div><input class="num" data-in="x-pay" data-id="${esc(id)}" value="${esc(d.payAmts[id] ?? '')}" placeholder="0" inputmode="decimal" autocomplete="off"></label>`).join('')}`
     : '';
   const help = { equal: 'Tick who shares this cost.', exact: 'Type how much each person owes.', percent: 'Type each person’s percentage. Must total 100.', shares: 'Type shares, e.g. 2 nights = 2 shares.', adjust: 'Type who owes extra. The rest is split equally.' }[d.method];
-  const presets = d.method === 'equal' ? `<div class="chips wrap">${S.settings.presets.map((p) => `<button class="chip" data-act="x-preset" data-id="${esc(p.id)}">${esc(p.name)}</button>`).join('')}
-      <button class="chip" data-act="x-preset-save">+ Save as preset</button></div>` : '';
-  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button class="act" data-act="back" ${equal && none ? 'disabled' : ''}>Done</button></div>
+  const presets = d.method === 'equal' ? `<div class="chips wrap">${S.settings.presets.map((p) => `<button type="button" class="chip" data-act="x-preset" data-id="${esc(p.id)}">${esc(p.name)}</button>`).join('')}
+      <button type="button" class="chip" data-act="x-preset-save">+ Save as preset</button></div>` : '';
+  return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button type="button" class="act" data-act="back" ${equal && none ? 'disabled' : ''}>Done</button></div>
     <button type="button" class="boxrow payer-row" data-act="payer-open"><span class="mut">Paid by</span>${payerTrigger}</button>
     ${multi}<div class="hint err" id="pay-hint" style="margin-top:6px"></div>
-    <div class="lbl">Split method</div><div class="seg">${METHODS.filter(([k]) => k !== 'receipt' || d.receipt).map(([k, label]) => `<button class="${d.method === k ? 'on' : ''}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
+    <div class="lbl">Split method</div><div class="seg" role="group" aria-label="Split method">${METHODS.filter(([k]) => k !== 'receipt' || d.receipt).map(([k, label]) => `<button type="button" class="${d.method === k ? 'on' : ''}" aria-pressed="${d.method === k}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
     <div class="hint" style="margin:10px 0 2px">${help}</div>
     ${presets}
     ${master}${people}<div class="hint" id="split-hint" style="margin-top:14px"></div>
@@ -822,7 +827,7 @@ function refreshSplit() {
   if (xh) { const h = expenseHint(d); xh.textContent = h.text; xh.classList.toggle('err', h.err); }
 }
 
-// -------------------------------------------------------------- receipt
+// Receipt
 // Split by receipt items. d.receipt = { items: [{ id, name, qty, amount, who: [ids] }], service, tax, tax_label,
 // discount, rounding, total, unclear: [lines] }. The Rust core checks it adds up and works out each share
 // (service, tax and discount in proportion to what each person had). Saved on the expense as `receipt`.
@@ -991,7 +996,7 @@ async function scanFile(file) {
   }
 }
 
-// --------------------------------------------------------------- photos
+// Photos
 // In a form, d.photos = [{ id, at, data, loaded, isNew }]: up to 3, saved as photos: [{ id, at }].
 const draftPhotos = (row) => photoList(row || {}).map((p) => ({ ...p, data: null, loaded: false }));
 /** Load the pictures of the item being edited: this phone's copy, else Firebase (unless removed after 12 months). */
@@ -1048,7 +1053,7 @@ const photoMark = (r) => {
   return ps.every((p) => photoExpired(p, cutoff)) ? ' · photo removed (12+ months)' : ` · 📷${ps.length > 1 ? ` ${ps.length}` : ''}`;
 };
 
-// ------------------------------------------------------- payment form
+// Payment form
 function paymentDraft(p) {
   return { type: 'payment', id: p.id, groupId: p.groupId, from: p.from, to: p.to, amountStr: toInput(p.amount, p.currency), currency: p.currency, date: p.date, note: p.note || '', keep: [p.from, p.to], photos: draftPhotos(p) };
 }
@@ -1081,17 +1086,17 @@ function vPayment() {
   const d = ui.draft;
   const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
   const rowBtn = (field, label, id) => `<button type="button" class="boxrow payer-row" data-act="person-open" data-field="${field}"><span class="mut">${label}</span><span class="payer-val">${av(id, 'sm')}<span>${who(id)}</span><span class="mut chev" aria-hidden="true">›</span></span></button>`;
-  return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit payment' : 'Record a payment'}</h1><button class="act" data-act="save-payment">Save</button></div>
+  return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit payment' : 'Record a payment'}</h1><button type="button" class="act" data-act="save-payment">Save</button></div>
     <div class="flow">${av(d.from, 'lg')}<div class="arrow">→</div>${av(d.to, 'lg')}</div>
     ${rowBtn('from', 'From', d.from)}
     ${rowBtn('to', 'To', d.to)}
     <div class="field" style="margin-top:10px"><div class="tile cur"><select data-in="d" data-k="currency" aria-label="Currency">${curOpts(d.currency)}</select></div>
-      <input class="big" data-in="d" data-k="amountStr" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off"></div>
+      <input class="big" aria-label="Amount" data-in="d" data-k="amountStr" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off"></div>
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
     ${photoStrip(d, 'For example the bank transfer screenshot.')}
     <div class="hint" style="margin-top:18px">This only records the payment.<br>No money moves inside the app.</div>
-    ${d.id ? `<button class="btn danger" style="margin-top:22px" data-act="delete-payment">Delete payment</button>` : ''}
-    <div class="bottom"><button class="btn" data-act="save-payment">Save payment</button></div>
+    ${d.id ? `<button type="button" class="btn danger" style="margin-top:22px" data-act="delete-payment">Delete payment</button>` : ''}
+    <div class="bottom"><button type="button" class="btn" data-act="save-payment">Save payment</button></div>
     ${ui.personSheet ? vPersonSheet(d) : ''}</div>`;
 }
 function vPersonSheet(d) {
@@ -1110,7 +1115,7 @@ function vPersonSheet(d) {
   </dialog>`;
 }
 
-// ------------------------------------------------------------- search
+// Search
 function searchResults() {
   const q = ui.q.trim().toLowerCase();
   if (!q) return '<div class="hint" style="margin-top:20px">Type a word, a friend’s name, a category or an amount.</div>';
@@ -1136,7 +1141,7 @@ function vSearch() {
     <div id="results">${searchResults()}</div></div>`;
 }
 
-// ------------------------------------------------ friends / activity / account
+// Friends / activity / account
 function vFriends() {
   const per = Object.create(null);
   let anyErr = false;
@@ -1159,7 +1164,7 @@ function vFriends() {
     ${anyErr ? '<div class="banner warn">Some group balances could not be calculated.</div>' : ''}
     ${rows || `<div class="empty"><b>No friends yet</b>Friends appear here, with their own name, once they join one of your groups.</div>`}
     ${rows ? '<p class="hint" style="margin-top:14px">Everyone who joined a group with you. Pending invites show only inside their group.</p>' : ''}
-    </div>${realGroups().length ? fab() : ''}${tabs('friends')}`;
+    </div>${liveGroups().length ? fab() : ''}${tabs('friends')}`;
 }
 function actTime(ts) {
   if (!ts) return '';
@@ -1213,22 +1218,23 @@ function vActivity() {
 function vAccount() {
   const light = S.settings.theme === 'light';
   const rateCount = Object.keys(CUR).filter((c) => c !== BASE && Object.hasOwn(S.settings.rates, c) && parseFloat(S.settings.rates[c]) > 0).length;
+  const catCount = S.settings.categories.length;
   return `<div class="page"><div class="top"><h1>Account</h1></div>
     ${verifyBanner()}
-    <div class="card"><div class="head">${av(S.me, 'lg')}<div style="flex:1"><div class="mut" style="font-size:12px">Your name</div><input class="input" data-in="me-name" value="${esc(person(S.me).name)}" maxlength="30"></div></div></div>
+    <div class="card"><div class="head">${av(S.me, 'lg')}<div style="flex:1"><label class="mut" for="me-name-input" style="font-size:12px">Your name</label><input id="me-name-input" class="input" data-in="me-name" value="${esc(person(S.me).name)}" maxlength="30"></div></div></div>
     <div class="lbl">Preferences</div>
-    <button class="setrow" data-act="toggle-theme"><div><b>Light theme</b><small>Switch between dark and light</small></div><div class="switch ${light ? 'on' : ''}"></div></button>
-    <div class="setrow"><div><b>Default currency</b><small>Used for new expenses and conversions</small></div><select data-in="set-cur">${curOpts(S.settings.currency)}</select></div>
-    <button class="setrow" data-act="go" data-to="#/account/rates"><div><b>Exchange rates</b><small>${rateCount ? `${rateCount} of ${Object.keys(CUR).length - 1} set` : 'Not set yet'}</small></div><span class="mut">›</span></button>
-    <button class="setrow" data-act="go" data-to="#/account/categories"><div><b>Categories</b><small>${S.settings.categories.length} categories</small></div><span class="mut">›</span></button>
-    <button class="setrow" data-act="go" data-to="#/account/presets"><div><b>People presets</b><small>${S.settings.presets.length ? `${S.settings.presets.length} saved` : 'Save one from “Adjust split”'}</small></div><span class="mut">›</span></button>
+    <button type="button" role="switch" aria-checked="${light}" class="setrow" data-act="toggle-theme"><div><b>Light theme</b><small>Switch between dark and light</small></div><div class="switch ${light ? 'on' : ''}" aria-hidden="true"></div></button>
+    <div class="setrow"><div><b>Default currency</b><small>Used for new expenses and conversions</small></div><select aria-label="Default currency" data-in="set-cur">${curOpts(S.settings.currency)}</select></div>
+    <button type="button" class="setrow" data-act="go" data-to="#/account/rates"><div><b>Exchange rates</b><small>${rateCount ? `${rateCount} of ${Object.keys(CUR).length - 1} set` : 'Not set yet'}</small></div><span class="mut">›</span></button>
+    <button type="button" class="setrow" data-act="go" data-to="#/account/categories"><div><b>Categories</b><small>${catCount} ${catCount === 1 ? 'category' : 'categories'}</small></div><span class="mut">›</span></button>
+    <button type="button" class="setrow" data-act="go" data-to="#/account/presets"><div><b>People presets</b><small>${S.settings.presets.length ? `${S.settings.presets.length} saved` : 'Save one from “Adjust split”'}</small></div><span class="mut">›</span></button>
     <div class="lbl">Account</div>
-    <div class="setrow"><div><b>Logged in</b><small>${esc(sync.user?.email || '')}${sync.error ? ` · <span class="neg">${esc(syncErrorText(sync.error))}</span>` : ''}</small></div><button class="chip" data-act="sign-out">Log out</button></div>
+    <div class="setrow"><div><b>Logged in</b><small>${esc(sync.user?.email || '')}${sync.error ? ` · <span class="neg">${esc(syncErrorText(sync.error))}</span>` : ''}</small></div><button type="button" class="chip" data-act="sign-out">Log out</button></div>
     <div class="lbl">Security</div>
-    <button class="setrow" data-act="go" data-to="#/account/lock"><div><b>App lock</b><small>${S.settings.lock ? `On${S.settings.lock.bio ? ', with fingerprint' : ''}` : 'Off'}</small></div><span class="mut">›</span></button>
+    <button type="button" class="setrow" data-act="go" data-to="#/account/lock"><div><b>App lock</b><small>${S.settings.lock ? `On${S.settings.lock.bio ? ', with fingerprint' : ''}` : 'Off'}</small></div><span class="mut">›</span></button>
     <div class="lbl">Your data</div>
-    <button class="setrow" data-act="backup"><div><b>Download a copy</b><small>All your groups and expenses as one file</small></div><span class="pos">Save</span></button>
-    ${legacy ? `<button class="setrow" data-act="legacy-download"><div><b>Download your 1.x data</b><small>What was on this phone before 2.0 (also saved online when you logged in)</small></div><span class="pos">Save</span></button>` : ''}
+    <button type="button" class="setrow" data-act="backup"><div><b>Download a copy</b><small>All your groups and expenses as one file</small></div><span class="pos">Save</span></button>
+    ${legacy ? `<button type="button" class="setrow" data-act="legacy-download"><div><b>Download your 1.x data</b><small>What was on this phone before 2.0 (also saved online when you logged in)</small></div><span class="pos">Save</span></button>` : ''}
     <p class="hint" style="margin-top:22px">Split Pay ${APP_VERSION} · ${(() => { const n = S.expenses.filter((e) => !e.deleted).length; return `${n} ${n === 1 ? 'expense' : 'expenses'}`; })()} · stored online in Firebase, with a copy on this phone for offline use</p>
     </div>${tabs('account')}`;
 }
@@ -1241,15 +1247,15 @@ function vRates() {
 function vCategories() {
   const cats = S.settings.categories;
   return `<div class="page sheet">${topBack('Categories')}
-    ${cats.map((c, i) => `<div class="person"><div class="tile">${esc(c.e)}</div><div class="n">${esc(c.n)}</div>${cats.length > 1 ? `<button class="chip" data-act="cat-del" data-i="${i}">Remove</button>` : ''}</div>`).join('')}
+    ${cats.map((c, i) => `<div class="person"><div class="tile">${esc(c.e)}</div><div class="n">${esc(c.n)}</div>${cats.length > 1 ? `<button type="button" class="chip" data-act="cat-del" data-i="${i}">Remove</button>` : ''}</div>`).join('')}
     <div class="lbl">Add a category</div>
-    <div class="inline"><input class="input emoji" id="cat-e" placeholder="🎤" maxlength="4" autocomplete="off"><input class="input" id="cat-n" placeholder="Name, e.g. Karaoke" maxlength="20"><button class="chip pri" data-act="cat-add">Add</button></div>
+    <div class="inline"><input class="input emoji" id="cat-e" aria-label="Category emoji" placeholder="🎤" maxlength="4" autocomplete="off"><input class="input" id="cat-n" aria-label="Category name" placeholder="Name, e.g. Karaoke" maxlength="20"><button type="button" class="chip pri" data-act="cat-add">Add</button></div>
     <div class="hint" style="margin-top:10px">Removing a category does not change old expenses.</div></div>`;
 }
 function vPresets() {
   const ps = S.settings.presets;
   return `<div class="page sheet">${topBack('People presets')}
-    ${ps.map((p) => `<div class="person"><div class="n">${esc(p.name)}<small>${p.ids.map((id) => esc(nm(id))).join(', ')}</small></div><button class="chip" data-act="preset-del" data-id="${esc(p.id)}">Remove</button></div>`).join('')
+    ${ps.map((p) => `<div class="person"><div class="n">${esc(p.name)}<small>${p.ids.map((id) => esc(nm(id))).join(', ')}</small></div><button type="button" class="chip" data-act="preset-del" data-id="${esc(p.id)}">Remove</button></div>`).join('')
       || '<div class="empty"><b>No presets yet</b>In “Adjust split”, tick the usual people and tap “Save as preset”.</div>'}</div>`;
 }
 function vLockSetup() {
@@ -1261,12 +1267,12 @@ function vLockSetup() {
       <label class="lbl" for="pin1">New PIN (4 to 8 digits)</label><input class="input pin" id="pin1" type="password" inputmode="numeric" maxlength="8" autocomplete="off">
       <label class="lbl" for="pin2">Type it again</label><input class="input pin" id="pin2" type="password" inputmode="numeric" maxlength="8" autocomplete="off">
       <div class="hint err" id="pin-err" style="margin-top:8px"></div>
-      <div class="bottom"><button class="btn" data-act="lock-on">Turn on app lock</button></div></div>`;
+      <div class="bottom"><button type="button" class="btn" data-act="lock-on">Turn on app lock</button></div></div>`;
   }
   return `<div class="page sheet">${topBack('App lock')}
     <div class="setrow"><div><b>App lock is on</b><small>Locks on open and after one minute in the background</small></div><span class="pos">On</span></div>
-    ${bioOk ? `<button class="setrow" data-act="toggle-bio"><div><b>Unlock with fingerprint</b><small>Uses the phone’s own fingerprint or face unlock</small></div><div class="switch ${L.bio ? 'on' : ''}"></div></button>` : ''}
-    <button class="btn danger" style="margin-top:22px" data-act="lock-off">Turn off app lock</button>
+    ${bioOk ? `<button type="button" role="switch" aria-checked="${!!L.bio}" class="setrow" data-act="toggle-bio"><div><b>Unlock with fingerprint</b><small>Uses the phone’s own fingerprint or face unlock</small></div><div class="switch ${L.bio ? 'on' : ''}" aria-hidden="true"></div></button>` : ''}
+    <button type="button" class="btn danger" style="margin-top:22px" data-act="lock-off">Turn off app lock</button>
     <p class="hint" style="margin-top:14px">If you forget the PIN, tap “Forgot PIN?” to log out, then log in again with your email and password. Your groups are online, so nothing is lost.</p>
     ${ui.pinOff ? vPinOffSheet() : ''}</div>`;
 }
@@ -1280,8 +1286,43 @@ function vPinOffSheet() {
     <div class="hint err" id="pin-off-err" style="text-align:left">${esc(err)}</div>
     <button type="button" class="btn" id="pin-off-submit" data-act="lock-off-confirm">Turn off lock</button></dialog>`;
 }
+function vConfirmSheet() {
+  const m = ui.modal;
+  const okCls = m.danger ? 'btn danger-solid' : 'btn';
+  return `<dialog id="confirm-sheet" class="psheet form-sheet" data-modal="confirm" closedby="any" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="confirm-title">${esc(m.title)}</h1></div>
+    <p id="confirm-body" class="mut" style="font-size:14px;margin:0">${esc(m.body)}</p>
+    <div style="display:grid;gap:8px;margin-top:4px">
+      <button type="button" class="${okCls}" id="confirm-ok" data-act="modal-ok"${m.noticeOnly ? ' autofocus' : ''}>${esc(m.okLabel || 'Confirm')}</button>
+      ${m.noticeOnly ? '' : '<button type="button" class="btn ghost" id="confirm-cancel" data-act="modal-cancel" autofocus>Cancel</button>'}
+    </div></dialog>`;
+}
+function vPromptSheet() {
+  const m = ui.modal;
+  return `<dialog id="prompt-sheet" class="psheet form-sheet" data-modal="prompt" closedby="any" aria-labelledby="prompt-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="prompt-title">${esc(m.title)}</h1><button type="button" class="act" data-act="modal-cancel" style="color:var(--muted)">Cancel</button></div>
+    <label class="lbl" for="prompt-input" style="margin-top:0">${esc(m.label || 'Name')}</label>
+    <input class="input" id="prompt-input" value="${esc(m.value || '')}" maxlength="${m.maxLength || 30}" autocomplete="off" autofocus>
+    <div class="hint err" id="prompt-err" style="text-align:left">${esc(m.err || '')}</div>
+    <button type="button" class="btn" id="prompt-ok" data-act="modal-ok">${esc(m.okLabel || 'Save')}</button></dialog>`;
+}
+const vModal = () => (!ui.modal ? '' : ui.modal.kind === 'prompt' ? vPromptSheet() : vConfirmSheet());
+function openConfirm({ title, body, okLabel = 'Confirm', danger = false, noticeOnly = false }) {
+  return new Promise((resolve) => {
+    ui.modal = { kind: 'confirm', title, body, okLabel, danger, noticeOnly, resolve };
+    render();
+  });
+}
+function openPrompt({ title, label, value = '', okLabel = 'Save', maxLength = 30 }) {
+  return new Promise((resolve) => {
+    ui.modal = { kind: 'prompt', title, label, value, okLabel, maxLength, err: '', resolve };
+    render();
+  });
+}
 
-// ---------------------------------------------------------------- router
+// Router
 /** The open expense or payment was deleted elsewhere: close it and say so. */
 function leaveDeleted(d) {
   ui.draft = null; ui.fromView = false; ui.viewer = null;
@@ -1289,20 +1330,57 @@ function leaveDeleted(d) {
   render();
   toast(d.type === 'payment' ? 'This payment was deleted.' : 'This expense was deleted.');
 }
+function settleModal(val) {
+  const m = ui.modal;
+  if (!m) return;
+  ui.modal = null;
+  render();
+  m.resolve(val);
+}
+function dismissModal() {
+  if (!ui.modal) return;
+  settleModal(ui.modal.kind === 'prompt' ? null : false);
+}
+function mountModal() {
+  const dlg = $app.querySelector('dialog[data-modal]');
+  if (!dlg || dlg.open) return;
+  if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
+  const kind = dlg.dataset.modal;
+  dlg.addEventListener('close', () => {
+    const open = (kind === 'payer' && ui.payerSheet) || (kind === 'person' && ui.personSheet)
+      || (kind === 'scan' && ui.scanSheet) || (kind === 'receipt' && ui.rs) || (kind === 'pin-off' && ui.pinOff)
+      || (kind === 'confirm' && ui.modal?.kind === 'confirm') || (kind === 'prompt' && ui.modal?.kind === 'prompt')
+      || (kind === 'viewer' && ui.viewer);
+    if (!open) return;
+    if (kind === 'payer') ui.payerSheet = false;
+    else if (kind === 'person') ui.personSheet = null;
+    else if (kind === 'scan') ui.scanSheet = false;
+    else if (kind === 'receipt') ui.rs = null;
+    else if (kind === 'pin-off') ui.pinOff = null;
+    else if (kind === 'viewer') ui.viewer = null;
+    else if (kind === 'confirm' || kind === 'prompt') { dismissModal(); return; }
+    render();
+  }, { once: true });
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const outside = (e) => { const r = dlg.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
+    let downOut = false;
+    dlg.addEventListener('pointerdown', (e) => { downOut = outside(e); });
+    dlg.addEventListener('pointerup', (e) => { if (downOut && outside(e)) dlg.close(); });
+  }
+}
 function render() {
   document.documentElement.dataset.theme = S?.settings?.theme || 'dark';
   document.querySelector('meta[name=theme-color]').content = S?.settings?.theme === 'light' ? '#F6F7F2' : '#0E0F11';
-  // Log-in first, for everyone.
   if (!sync.ready) {
-    if (!S?.named) { $app.innerHTML = ui.authFailed ? vNoConnection() : '<div class="boot">Split Pay</div>'; return; }
+    if (!S?.named) { $app.innerHTML = (ui.authFailed ? vNoConnection() : '<div class="boot">Split Pay</div>') + vModal(); mountModal(); return; }
     // Logged in before: show this phone's copy right away while Firebase loads (or while offline).
-  } else if (!sync.user) { $app.innerHTML = vGate(); return; }
-  if (!S) { $app.innerHTML = '<div class="boot">Split Pay</div>'; return; }
+  } else if (!sync.user) { $app.innerHTML = vGate() + vModal(); mountModal(); return; }
+  if (!S) { $app.innerHTML = '<div class="boot">Split Pay</div>' + vModal(); mountModal(); return; }
   if (!S.named) {
-    if (sync.profile === undefined || (sync.profile && !sync.groupsReady)) { $app.innerHTML = '<div class="boot">Split Pay</div>'; return; }
-    $app.innerHTML = vOnboard(); return;
+    if (sync.profile === undefined || (sync.profile && !sync.groupsReady)) { $app.innerHTML = '<div class="boot">Split Pay</div>' + vModal(); mountModal(); return; }
+    $app.innerHTML = vOnboard() + vModal(); mountModal(); return;
   }
-  if (ui.locked) { $app.innerHTML = vLock(); document.getElementById('lock-pin')?.focus(); return; }
+  if (ui.locked) { $app.innerHTML = vLock() + vModal(); mountModal(); if (!ui.modal) document.getElementById('lock-pin')?.focus(); return; }
   const parts = location.hash.replace(/^#\/?/, '').split('/');
   const d = ui.draft;
   // Someone deleted the item you are looking at: back to its group, not an empty edit form.
@@ -1336,34 +1414,16 @@ function render() {
   }
   if (ui.viewer) {
     const v = ui.viewer, n = v.list.length;
-    html += `<div class="viewer" data-act="close-viewer"><img src="${photoSrc(v.list[v.i])}" alt="Photo ${v.i + 1} of ${n}">
-      <div class="vbar">${n > 1 ? `<button data-act="viewer-step" data-d="-1" aria-label="Previous photo">‹</button><b>${v.i + 1} of ${n}</b><button data-act="viewer-step" data-d="1" aria-label="Next photo">›</button>` : ''}
-        <button data-act="viewer-share">Share</button></div>
-      <span>${n > 1 ? 'Swipe for the next photo · ' : ''}Tap the photo to close</span></div>`;
+    html += `<dialog id="photo-viewer" class="viewer" data-modal="viewer" closedby="any" aria-label="Photo viewer">
+      <button type="button" class="viewer-close" data-act="close-viewer" aria-label="Close photo" autofocus>×</button>
+      <img src="${photoSrc(v.list[v.i])}" alt="Photo ${v.i + 1} of ${n}">
+      <div class="vbar">${n > 1 ? `<button type="button" data-act="viewer-step" data-d="-1" aria-label="Previous photo">‹</button><b>${v.i + 1} of ${n}</b><button type="button" data-act="viewer-step" data-d="1" aria-label="Next photo">›</button>` : ''}
+        <button type="button" data-act="viewer-share">Share</button></div>
+      <span>${n > 1 ? 'Use ← / → keys, swipe, or press Esc to close' : 'Press Esc or tap × to close'}</span></dialog>`;
   }
+  html += vModal();
   $app.innerHTML = html;
-  const dlg = $app.querySelector('dialog[data-modal]');
-  if (dlg && !dlg.open) {
-    if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
-    const kind = dlg.dataset.modal;
-    dlg.addEventListener('close', () => {
-      const open = (kind === 'payer' && ui.payerSheet) || (kind === 'person' && ui.personSheet)
-        || (kind === 'scan' && ui.scanSheet) || (kind === 'receipt' && ui.rs) || (kind === 'pin-off' && ui.pinOff);
-      if (!open) return;
-      if (kind === 'payer') ui.payerSheet = false;
-      else if (kind === 'person') ui.personSheet = null;
-      else if (kind === 'scan') ui.scanSheet = false;
-      else if (kind === 'receipt') ui.rs = null;
-      else if (kind === 'pin-off') ui.pinOff = null;
-      render();
-    }, { once: true });
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      const outside = (e) => { const r = dlg.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
-      let downOut = false;
-      dlg.addEventListener('pointerdown', (e) => { downOut = outside(e); });
-      dlg.addEventListener('pointerup', (e) => { if (downOut && outside(e)) dlg.close(); });
-    }
-  }
+  mountModal();
   refreshSplit();
   if (parts[0] === 'search') { const b = document.getElementById('search-box'); b?.focus(); b?.setSelectionRange(b.value.length, b.value.length); }
 }
@@ -1383,6 +1443,9 @@ function navKind(oldHash, newHash) {
 }
 window.addEventListener('hashchange', (ev) => {
   const swap = () => {
+    const staleModal = ui.modal;
+    ui.modal = null;
+    if (staleModal) staleModal.resolve(staleModal.kind === 'prompt' ? null : false);
     ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null;
     if (!/\/add$/.test(location.hash)) ui.amQ = '';
     if (!invitedHash()) ui.join = null;
@@ -1407,7 +1470,7 @@ window.addEventListener('hashchange', (ev) => {
   t.finished.finally(() => { if (mine === navSeq) delete root.dataset.nav; });
 });
 
-// ------------------------------------------------------ sharing / export
+// Sharing / export
 function summaryLines(bal) {
   return bal.flatMap((c) => c.debts.map((d) => ({ d, cur: c.currency })));
 }
@@ -1450,7 +1513,7 @@ function groupCsv(g) {
 }
 const fileSafe = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'group';
 
-// ---------------------------------------------------------------- backup
+// Backup
 /** Your groups, expenses and settings as one file (a copy: the real data is online). */
 async function backupText() {
   return JSON.stringify({ app: 'split-pay', version: 3, exportedAt: nowIso(), state: S, photos: await photoAll() });
@@ -1478,7 +1541,7 @@ async function keepLegacy() {
     await saveQuiet();
   } catch { /* tries again next start */ }
 }
-// ---------------------------------------------------------------- lock
+// Lock
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -1503,7 +1566,12 @@ async function checkPinWithLimit(pin) {
     L.fails = (L.fails || 0) + 1;
     if (L.fails >= 10) {
       await saveQuiet();
-      alert('Too many wrong PIN attempts. Please log in again.');
+      await openConfirm({
+        title: 'Too many wrong PIN attempts',
+        body: 'Please log in again with your email and password.',
+        okLabel: 'Log out',
+        noticeOnly: true,
+      });
       await doSignOut();
       return { ok: false, signedOut: true };
     }
@@ -1526,8 +1594,11 @@ document.addEventListener('visibilitychange', () => {
   else if (ui.hiddenAt && Date.now() - ui.hiddenAt > LOCK_AFTER_MS) { ui.locked = true; render(); }
 });
 
-// ------------------------------------------------------ online data hooks
+// Online data hooks
 function resetUiTransient() {
+  const stale = ui.modal;
+  ui.modal = null;
+  if (stale) stale.resolve(stale.kind === 'prompt' ? null : false);
   Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, locked: false, pinBusy: false });
 }
 /** Someone logged in: their own (empty or saved) view on this phone. */
@@ -1558,16 +1629,37 @@ async function doSignOut() {
   S = null; legacy = null;
   const res = await signOut();
   await Promise.allSettled([photoClear(), kvDel('state'), kvDel('legacy-1x'), kvDel('legacy-1x-uploaded')]);
-  if (res?.cacheCleared === false) alert('Could not clear offline cache because another Split Pay tab is still open. Please close other tabs and log out again.');
+  if (res?.cacheCleared === false) {
+    await openConfirm({
+      title: 'Close other Split Pay tabs',
+      body: 'Could not clear the offline cache because another Split Pay tab is still open. Close other tabs and log out again.',
+      okLabel: 'Got it',
+      noticeOnly: true,
+    });
+  }
   history.replaceState(null, '', '#/');
   location.reload();
 }
 
-// --------------------------------------------------------------- actions
+// Actions
 async function afterUnlock() { ui.locked = false; render(); }
 const actions = {
   go: (d) => go(d.to),
   back,
+  'modal-ok': () => {
+    const m = ui.modal;
+    if (!m) return;
+    if (m.kind === 'prompt') {
+      const inp = document.getElementById('prompt-input');
+      const err = document.getElementById('prompt-err');
+      const v = (inp?.value || '').trim();
+      if (!v) { m.err = 'Enter a name first.'; if (err) err.textContent = m.err; inp?.focus(); return; }
+      settleModal(v);
+      return;
+    }
+    settleModal(true);
+  },
+  'modal-cancel': dismissModal,
   onboard: async () => {
     const name = document.getElementById('ob-name').value.trim();
     if (!name) return toast('Please type your name.');
@@ -1594,7 +1686,12 @@ const actions = {
     toast('Fingerprint did not work. Use your PIN.');
   },
   'forgot-pin': async () => {
-    if (!confirm('Log out to remove the PIN? Then log in again with your email and password. Your groups are online, so nothing is lost.')) return;
+    if (!(await openConfirm({
+      title: 'Log out to remove PIN?',
+      body: 'Log in again with your email and password afterwards. Your groups are online, so nothing is lost.',
+      okLabel: 'Log out',
+      danger: true,
+    }))) return;
     await doSignOut();
   },
   'new-group': () => { ui.draft = { type: 'group', name: '', gtype: 'Trip' }; go('#/new-group'); },
@@ -1610,7 +1707,7 @@ const actions = {
     render();
   },
   'new-expense': (d) => {
-    if (!realGroups().length) return toast('Create a group first.');
+    if (!liveGroups().length) return toast('Create a group first.');
     ui.fromView = false;
     ui.draft = newExpenseDraft(d.gid);
     go('#/expense');
@@ -1753,9 +1850,15 @@ const actions = {
   'x-preset-save': async () => {
     const x = ui.draft, ids = draftMembers(x).filter((id) => x.inc[id] !== false);
     if (ids.length < 2) return toast('Tick at least two people first.');
-    const name = prompt('Name this preset, e.g. “The usual 4”', `${ids.length} people`);
-    if (!name?.trim()) return;
-    S.settings.presets.push({ id: uid(), name: name.trim().slice(0, 30), ids });
+    const name = await openPrompt({
+      title: 'Save split preset',
+      label: 'Name this preset, e.g. “The usual 4”',
+      value: `${ids.length} people`,
+      okLabel: 'Save preset',
+      maxLength: 30,
+    });
+    if (!name) return;
+    S.settings.presets.push({ id: uid(), name: name.slice(0, 30), ids });
     await saveState(); render(); toast('Preset saved');
   },
   'photo-remove': (d) => { ui.draft.photos.splice(+d.i, 1); render(); },
@@ -1803,7 +1906,13 @@ const actions = {
   },
   'delete-expense': async () => {
     const e = S.expenses.find((x) => x.groupId === ui.draft.groupId && x.id === ui.draft.id);
-    if (!confirm(`Delete “${e.desc}”?`)) return;
+    if (!e) return;
+    if (!(await openConfirm({
+      title: `Delete “${e.desc}”?`,
+      body: 'This removes the expense and its photos for everyone in the group.',
+      okLabel: 'Delete expense',
+      danger: true,
+    }))) return;
     e.deleted = true; e.repeat = 'none'; e.updatedAt = nowIso(); e.updatedBy = S.me;
     await dropPhotos(e);
     ui.draft = null; ui.fromView = false; await saveState(); go('#/g/' + e.groupId); toast('Expense deleted');
@@ -1847,8 +1956,14 @@ const actions = {
     toast(d.id ? 'Payment updated' : 'Payment saved');
   },
   'delete-payment': async () => {
-    if (!confirm('Delete this payment?')) return;
     const p = S.payments.find((x) => x.groupId === ui.draft.groupId && x.id === ui.draft.id);
+    if (!p) return;
+    if (!(await openConfirm({
+      title: 'Delete this payment?',
+      body: 'This removes the payment and its photos for everyone in the group.',
+      okLabel: 'Delete payment',
+      danger: true,
+    }))) return;
     p.deleted = true; p.updatedAt = nowIso(); p.updatedBy = S.me;
     await dropPhotos(p);
     ui.draft = null; ui.fromView = false; await saveState(); go('#/g/' + p.groupId); toast('Payment deleted');
@@ -1889,10 +2004,39 @@ const actions = {
     const g = group(d.gid);
     shareText(`Join “${g.name}” on Split Pay. This link is just for you: ${slotLink(g, d.id)}`);
   },
+  'slot-rotate': async (d) => {
+    const g = group(d.gid);
+    if (!g) return;
+    if (!(await openConfirm({
+      title: `Reset ${person(d.id).name}’s link?`,
+      body: 'The old invite link stops working immediately. Existing expenses stay under this invite until they join with the new link.',
+      okLabel: 'Reset link',
+      danger: true,
+    }))) return;
+    try { await rotateSlotCode(g, d.id); toast('Invite link reset'); }
+    catch (e) { toast(e?.code === 'permission-denied' ? 'Could not reset link. Publish the updated Firestore rules first.' : syncErrorText(e?.code || String(e))); }
+  },
   'slot-revoke': async (d) => {
     const g = group(d.gid);
-    if (!confirm(`Remove ${person(d.id).name} from “${g.name}”? Their link stops working.`)) return;
+    if (!(await openConfirm({
+      title: `Remove ${person(d.id).name}?`,
+      body: `Remove ${person(d.id).name} from “${g.name}”? Their invite link stops working.`,
+      okLabel: 'Remove invite',
+      danger: true,
+    }))) return;
     revokeSlot(g, d.id);
+  },
+  'g-reset-link': async (d) => {
+    const g = group(d.gid);
+    if (!g) return;
+    if (!(await openConfirm({
+      title: 'Reset group link?',
+      body: 'The old link stops working immediately. Departed members cannot rejoin unless you share this new link.',
+      okLabel: 'Reset link',
+      danger: true,
+    }))) return;
+    try { await resetGroupLink(g); toast('Group link reset'); }
+    catch (e) { toast(e?.code === 'permission-denied' ? 'Could not reset link. Publish the updated Firestore rules first.' : syncErrorText(e?.code || String(e))); }
   },
   'g-leave': async (d) => {
     const g = group(d.gid);
@@ -1903,13 +2047,24 @@ const actions = {
     if (!res.ok) return toast('Could not check your balance: ' + res.error);
     const nets = myNets(res.data);
     if (Object.values(nets).some((v) => v !== 0)) return toast('Settle up first: you still owe or are owed money in this group.');
-    if (!confirm(`Leave “${g.name}”? You can only come back with a new invite.`)) return;
+    if (!(await openConfirm({
+      title: `Leave “${g.name}”?`,
+      body: 'You can only come back with a new invite link from the owner.',
+      okLabel: 'Leave group',
+      danger: true,
+    }))) return;
     leaveGroup(g);
     log(`You left the group “${g.name}”.`);
     await saveQuiet(); history.replaceState(null, '', '#/'); render();
-  },  'g-delete': async (d) => {
+  },
+  'g-delete': async (d) => {
     const g = group(d.gid);
-    if (!confirm(`Delete the group “${g.name}” and all its expenses?`)) return;
+    if (!(await openConfirm({
+      title: `Delete “${g.name}”?`,
+      body: 'Members will no longer see this group or add expenses to it.',
+      okLabel: 'Delete group',
+      danger: true,
+    }))) return;
     g.deleted = true; g.updatedAt = nowIso();
     log(`You deleted the group “${g.name}”.`);
     await saveState(); history.replaceState(null, '', '#/'); render();
@@ -2003,7 +2158,11 @@ const actions = {
     a.busy = false; render();
   },
   'sign-out': async () => {
-    if (!confirm('Log out? Your groups stay online; log in again with your email and password to see them.')) return;
+    if (!(await openConfirm({
+      title: 'Log out?',
+      body: 'Your groups stay online. Log in again with your email and password to see them.',
+      okLabel: 'Log out',
+    }))) return;
     await doSignOut();
   },
   'send-invite': (d) => {
@@ -2028,7 +2187,7 @@ const actions = {
   },
   'join-cancel': () => { ui.join = null; history.replaceState(null, '', '#/'); render(); },
 
-  // ---- adding people and verifying your email
+  // Adding people and verifying email
   'am-email': (d) => mailInvite([d.email], group(d.gid)),
   'am-add': (d) => {
     const g = group(d.gid);
@@ -2079,7 +2238,7 @@ document.addEventListener('click', (e) => {
   if (fn) fn(el.dataset, el);
 });
 
-// ---------------------------------------------------------------- inputs
+// Inputs
 let wbTimer;
 const inputs = {
   d: (v, ds) => { ui.draft[ds.k] = v; if (ds.re) render(); },
@@ -2097,13 +2256,25 @@ const inputs = {
     document.getElementById('am-mail').innerHTML = mailRow(g);
     document.getElementById('am-results').innerHTML = addResults(g);
   },
-  'slot-link': (v, ds, el) => {
+  'slot-link': async (v, ds, el) => {
     if (!v) return;
     const g = group(ds.gid);
-    if (confirm(`Is ${person(ds.id).name} really ${person(v).name}? Everything under ${person(ds.id).name} becomes ${person(v).name}'s. This cannot be undone.`)) linkSlot(g, ds.id, v);
-    else el.value = '';
+    const ok = await openConfirm({
+      title: `Is ${person(ds.id).name} really ${person(v).name}?`,
+      body: `Everything under ${person(ds.id).name} becomes ${person(v).name}'s. This cannot be undone.`,
+      okLabel: `Yes, link to ${person(v).name}`,
+    });
+    if (ok) linkSlot(g, ds.id, v);
+    else if (el) el.value = '';
   },
-  wb: (v, ds) => { const g = group(ds.gid); g.whiteboard = v; clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 600); },
+  wb: (v, ds) => {
+    const g = group(ds.gid);
+    g.whiteboard = v.slice(0, 10000);
+    const cnt = document.getElementById('wb-count'), meta = document.getElementById('wb-meta');
+    if (cnt) cnt.textContent = `${g.whiteboard.length.toLocaleString('en-US')} / 10,000`;
+    if (meta) meta.classList.toggle('warn', g.whiteboard.length >= 9500);
+    clearTimeout(wbTimer); wbTimer = setTimeout(saveState, 600);
+  },
   search: (v) => { ui.q = v; document.getElementById('results').innerHTML = searchResults(); },
   rate: (v, ds) => { if (!Object.hasOwn(CUR, ds.c)) return; S.settings.rates[ds.c] = v.trim(); saveState(); },
   'me-name': (v) => {
@@ -2148,14 +2319,19 @@ document.addEventListener('change', async (e) => {
   if (el) inputs[el.dataset.in](el.value, el.dataset, el);
 });
 document.addEventListener('keydown', (e) => {
+  if (ui.viewer) {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); stepViewer(-1); return; }
+    if (e.key === 'ArrowRight') { e.preventDefault(); stepViewer(1); return; }
+  }
   if (e.key !== 'Enter') return;
+  if (e.target.id === 'prompt-input') { e.preventDefault(); actions['modal-ok'](); }
   if (e.target.id === 'ob-name') actions.onboard();
   if (e.target.id === 'lock-pin') actions.unlock();
   if (e.target.id === 'pin-off-input') actions['lock-off-confirm']();
   if (e.target.id?.startsWith('auth-')) actions['auth-submit']();
 });
 
-// ------------------------------------------------------------------ boot
+// Boot
 (async () => {
   try {
     await loadCore();

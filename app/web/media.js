@@ -38,9 +38,6 @@ export async function photoAll() {
     q.onerror = () => rej(q.error);
   });
 }
-export async function photoReplaceAll(map) {
-  await tx('photos', 'readwrite', (s) => { s.clear(); for (const [k, v] of Object.entries(map || {})) s.put(v, k); });
-}
 
 // Photos are kept small because they live in Firestore (free plan: 1 GiB for everything).
 // 900 px WebP at quality 0.6 is about 50–80 KB and keeps receipts and transfer screenshots readable.

@@ -56,7 +56,7 @@ const fs = {
   async getDoc(ref) { return docSnap(ref.path, load(DB, {})[ref.path]); },
   async setDoc(ref, data) { write(ref.path, (old) => resolve(data, undefined), 'set'); },
   async updateDoc(ref, data) { write(ref.path, (old) => applyUpdate(old, data), 'update'); },
-  // Only photos may be deleted (firestore.rules 2.2), and only by members of the group.
+  // Only photos may be deleted, and only by members of the group.
   async deleteDoc(ref) {
     const m = ref.path.match(/^groups2\/([^/]+)\/photos\/[^/]+$/);
     const db = load(DB, {});
@@ -94,26 +94,70 @@ function applyUpdate(old, data) {
   }
   return out;
 }
-/** The join checks of firestore.rules: a non-member may only add themselves with a valid code. */
+const tsMs = (v) => (typeof v === 'string' ? Date.parse(v) : v?.__ts ? Date.parse(v.__ts) : NaN);
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const RASTER_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/]+=*$/;
+/** Mirrors key checks of firestore.rules so ?fake tests reflect live security behavior. */
 function check(path, old, next, kind) {
-  const m = path.match(/^groups2\/([^/]+)(\/items\/.+)?$/);
-  if (!m) return;
+  const pm = path.match(/^groups2\/([^/]+)\/photos\/([^/]+)$/);
   const uid = me();
-  if (m[2]) { const g = load(DB, {})['groups2/' + m[1]]; if (!g?.memberUids.includes(uid)) throw err('permission-denied'); return; }
-  if (kind === 'set') { if (old) throw err('permission-denied'); return; }
+  if (pm) {
+    const g = load(DB, {})['groups2/' + pm[1]];
+    if (!g?.memberUids.includes(uid) || g.deleted || old) throw err('permission-denied');
+    if (!SAFE_ID_RE.test(pm[2]) || next.by !== uid || typeof next.data !== 'string' || next.data.length > 250_000 || !RASTER_RE.test(next.data)) throw err('permission-denied');
+    return;
+  }
+  const m = path.match(/^groups2\/([^/]+)(\/items\/([^/]+))?$/);
+  if (!m) return;
+  if (m[2]) {
+    const g = load(DB, {})['groups2/' + m[1]];
+    if (!g?.memberUids.includes(uid) || g.deleted) throw err('permission-denied');
+    if (!SAFE_ID_RE.test(m[3]) || ['constructor', '__proto__', 'prototype'].includes(m[3])) throw err('permission-denied');
+    return;
+  }
+  if (kind === 'set') {
+    if (old || !/^[A-Za-z0-9_-]{16,64}$/.test(m[1])) throw err('permission-denied');
+    if (!next.slots || Object.keys(next.slots).length > 0) throw err('permission-denied');
+    return;
+  }
+  if (old.deleted) throw err('permission-denied');
   if (old.memberUids.includes(uid)) {
-    if (next.addOp && next.addOp.uid !== old.addOp?.uid) {
+    if (next.deleted !== old.deleted && old.ownerUid !== uid) throw err('permission-denied');
+    if (next.inviteCode !== old.inviteCode) {
+      if (old.ownerUid !== uid || typeof next.inviteCode !== 'string' || next.inviteCode.length < 16 || next.inviteCode.length > 40 || !next.inviteRotatedAt) throw err('permission-denied');
+    }
+    const op = next.slotOp;
+    if (op && JSON.stringify(next.slots) !== JSON.stringify(old.slots)) {
+      const s = op.slot;
+      if (op.action === 'rotate') {
+        const os = old.slots?.[s], ns = next.slots?.[s];
+        const can = os && (os.createdBy === uid || old.ownerUid === uid);
+        if (!can || os.revoked || old.claims?.[s] || !ns || ns.code === os.code || ns.code.length < 16 || ns.code.length > 40) throw err('permission-denied');
+      } else if (op.action === 'purge') {
+        if (old.ownerUid !== uid || !old.slots?.[s]?.revoked || old.claims?.[s]) throw err('permission-denied');
+      }
+    }
+    if (next.addOp && JSON.stringify(next.addOp) !== JSON.stringify(old.addOp)) {
       const via = load(DB, {})['groups2/' + next.addOp.via];
-      if (!via?.memberUids.includes(uid) || !via.memberUids.includes(next.addOp.uid)) throw err('permission-denied');
+      if (next.addOp.via === m[1] || !via || via.deleted || !via.memberUids.includes(uid) || !via.memberUids.includes(next.addOp.uid)) throw err('permission-denied');
+      if ((old.pastUids || []).includes(next.addOp.uid)) throw err('permission-denied');
     }
     return;
   }
   const j = next.joins?.[uid];
   if (!j || !next.memberUids.includes(uid)) throw err('permission-denied');
+  const isPast = (old.pastUids || []).includes(uid);
   if (j.slot) {
     const s = old.slots?.[j.slot];
-    if (!s || s.revoked || old.claims?.[j.slot] || s.code !== j.code || next.claims?.[j.slot] !== uid) throw err('permission-denied');
-  } else if (j.code !== old.inviteCode) throw err('permission-denied');
+    if (isPast || !s || s.revoked || old.claims?.[j.slot] || s.code !== j.code || next.claims?.[j.slot] !== uid) throw err('permission-denied');
+  } else {
+    if (j.code !== old.inviteCode) throw err('permission-denied');
+    if (isPast) {
+      const rot = tsMs(old.inviteRotatedAt);
+      const left = tsMs(old.leftAt?.[uid]);
+      if (!Number.isFinite(rot) || (Number.isFinite(left) && !(rot > left))) throw err('permission-denied');
+    }
+  }
 }
 function write(path, make, kind) {
   const db = load(DB, {});
