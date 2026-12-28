@@ -549,3 +549,121 @@ export function expandRepeats(state, { me, today, now, makeId, maxPerItem = MAX_
   }
   return made;
 }
+
+// Friends, filters, settled groups, and group default splits
+const rowNames = (r, id) => {
+  if (!isObj(r)) return false;
+  const hit = (list) => Array.isArray(list) && list.some((a) => isObj(a) && a.id === id);
+  return hit(r.payers) || hit(r.shares);
+};
+const sStr = (v) => (typeof v === 'string' ? v : '');
+
+/** Non-deleted expenses and payments across live groups involving both `me` and `friendId`, newest first. */
+export function friendItems(state, me, friendId) {
+  if (!me || !friendId || me === friendId) return [];
+  const live = new Set((state?.groups || []).filter((g) => isObj(g) && !g.deleted).map((g) => g.id));
+  const out = [];
+  for (const e of Array.isArray(state?.expenses) ? state.expenses : []) {
+    if (!isObj(e) || e.deleted || !live.has(e.groupId)) continue;
+    if (rowNames(e, me) && rowNames(e, friendId)) {
+      out.push({ kind: 'e', date: sStr(e.date), at: sStr(e.createdAt), groupId: e.groupId, e });
+    }
+  }
+  for (const p of Array.isArray(state?.payments) ? state.payments : []) {
+    if (!isObj(p) || p.deleted || !live.has(p.groupId)) continue;
+    if ((p.from === me && p.to === friendId) || (p.from === friendId && p.to === me)) {
+      out.push({ kind: 'p', date: sStr(p.date), at: sStr(p.createdAt), groupId: p.groupId, p });
+    }
+  }
+  return out.sort((a, b) => (b.date + b.at).localeCompare(a.date + a.at));
+}
+
+/** Filter group itemsOf() rows by mode ('all' | 'involved' | 'paid' | 'payments') and optional category. */
+export function filterGroupItems(items, me, { mode = 'all', cat = '' } = {}) {
+  const c = typeof cat === 'string' ? cat : '';
+  return (Array.isArray(items) ? items : []).filter((it) => {
+    if (!isObj(it)) return false;
+    if (mode === 'payments' && it.kind !== 'p') return false;
+    if (mode === 'involved') {
+      if (it.kind === 'p') {
+        if (it.p?.from !== me && it.p?.to !== me) return false;
+      } else if (!rowNames(it.e, me)) return false;
+    }
+    if (mode === 'paid') {
+      if (it.kind === 'p') {
+        if (it.p?.from !== me) return false;
+      } else {
+        const paid = Array.isArray(it.e?.payers) && it.e.payers.some((a) => isObj(a) && a.id === me && Number.isSafeInteger(a.amount) && a.amount > 0);
+        if (!paid) return false;
+      }
+    }
+    if (c && (it.kind !== 'e' || it.e?.category !== c)) return false;
+    return true;
+  });
+}
+
+/** Filter activityFeed() entries by mode ('all' | 'involved' | 'payments') and optional groupId. */
+export function filterActivity(feed, { mode = 'all', groupId = '' } = {}) {
+  const gid = typeof groupId === 'string' ? groupId : '';
+  return (Array.isArray(feed) ? feed : []).filter((a) => {
+    if (!isObj(a)) return false;
+    if (gid && a.groupId !== gid) return false;
+    if (mode === 'payments' && a.kind !== 'payment') return false;
+    if (mode === 'involved' && (a.kind === 'expense' || a.kind === 'payment') && a.impact?.kind === 'none') return false;
+    return true;
+  });
+}
+
+/** Partition groups into active vs settled; empty and balance-error groups always stay active. */
+export function splitSettledGroups(groups, getStatus) {
+  const active = [], settled = [];
+  for (const g of Array.isArray(groups) ? groups : []) {
+    const s = getStatus(g);
+    const nets = isObj(s?.nets) ? Object.values(s.nets) : [];
+    const done = s?.ok === true && s?.hasItems === true && nets.every((v) => v === 0);
+    (done ? settled : active).push(g);
+  }
+  return { active, settled };
+}
+
+export const DEFAULT_SPLIT_METHODS = new Set(['exact', 'percent', 'shares', 'adjust']);
+
+/** Apply a group's local default split setting ('method:<m>' or 'preset:<id>') onto a draft. */
+export function applyGroupDefault(def, memberIds, pendingSet, presets) {
+  const ids = Array.isArray(memberIds) ? memberIds.filter((id) => typeof id === 'string' && id) : [];
+  const pending = pendingSet instanceof Set ? pendingSet : new Set();
+  const baseInc = {};
+  for (const id of ids) if (pending.has(id)) baseInc[id] = false;
+  if (typeof def !== 'string' || !def) return { method: 'equal', inc: baseInc };
+  if (def.startsWith('method:')) {
+    const m = def.slice(7);
+    if (DEFAULT_SPLIT_METHODS.has(m)) return { method: m, inc: baseInc };
+  }
+  if (def.startsWith('preset:')) {
+    const pid = def.slice(7);
+    const p = (Array.isArray(presets) ? presets : []).find((x) => isObj(x) && x.id === pid);
+    if (p && Array.isArray(p.ids) && ids.some((id) => p.ids.includes(id))) {
+      const inc = {};
+      for (const id of ids) if (!p.ids.includes(id)) inc[id] = false;
+      return { method: 'equal', inc };
+    }
+  }
+  return { method: 'equal', inc: baseInc };
+}
+
+/** Keep only groupDefaults entries pointing at live groups and valid methods/existing presets. */
+export function cleanGroupDefaults(defaults, liveGroupIds, presets) {
+  const out = {};
+  if (!isObj(defaults)) return out;
+  const presetIds = new Set((Array.isArray(presets) ? presets : []).filter((x) => isObj(x) && typeof x.id === 'string').map((x) => x.id));
+  for (const k of Object.keys(defaults)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (liveGroupIds instanceof Set && !liveGroupIds.has(k)) continue;
+    const v = defaults[k];
+    if (typeof v !== 'string') continue;
+    if (v.startsWith('method:') && DEFAULT_SPLIT_METHODS.has(v.slice(7))) out[k] = v;
+    else if (v.startsWith('preset:') && presetIds.has(v.slice(7))) out[k] = v;
+  }
+  return out;
+}
+

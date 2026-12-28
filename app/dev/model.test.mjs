@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -543,6 +543,108 @@ test('Phase 3 & 4 rules hooks, native dialogs, accessibility, and hygiene contra
   assert.equal(syncSrc.includes('leftAt.'), true);
   assert.equal(rulesSrc.includes('/users/{userId}/{document=**}'), false);
   assert.equal(rulesSrc.includes('allow update: if false;'), true);
+});
+
+test('friendItems returns only live shared expenses and payments sorted newest first', () => {
+  const state = {
+    groups: [
+      { id: 'g1', name: 'Bali', deleted: false },
+      { id: 'g2', name: 'Old Trip', deleted: true },
+    ],
+    expenses: [
+      { id: 'e1', groupId: 'g1', date: '2026-12-01', createdAt: '2026-12-01T10:00:00Z', payers: [{ id: A, amount: 100 }], shares: [{ id: B, amount: 100 }] },
+      { id: 'e2', groupId: 'g1', date: '2026-12-02', createdAt: '2026-12-02T10:00:00Z', payers: [{ id: A, amount: 100 }], shares: [{ id: C, amount: 100 }] },
+      { id: 'e3', groupId: 'g1', deleted: true, date: '2026-12-03', createdAt: '2026-12-03T10:00:00Z', payers: [{ id: A, amount: 100 }], shares: [{ id: B, amount: 100 }] },
+      { id: 'e4', groupId: 'g2', date: '2026-12-04', createdAt: '2026-12-04T10:00:00Z', payers: [{ id: A, amount: 100 }], shares: [{ id: B, amount: 100 }] },
+    ],
+    payments: [
+      { id: 'p1', groupId: 'g1', date: '2026-12-05', createdAt: '2026-12-05T10:00:00Z', from: B, to: A, amount: 50 },
+      { id: 'p2', groupId: 'g1', date: '2026-12-06', createdAt: '2026-12-06T10:00:00Z', from: B, to: C, amount: 50 },
+      { id: 'p3', groupId: 'g2', date: '2026-12-07', createdAt: '2026-12-07T10:00:00Z', from: A, to: B, amount: 50 },
+      { id: 'p4', groupId: 'g1', deleted: true, date: '2026-12-08', createdAt: '2026-12-08T10:00:00Z', from: A, to: B, amount: 50 },
+    ],
+  };
+  assert.deepEqual(friendItems(state, A, B).map((x) => (x.kind === 'e' ? x.e.id : x.p.id)), ['p1', 'e1']);
+  assert.deepEqual(friendItems(state, A, A), []);
+  assert.deepEqual(friendItems(null, A, B), []);
+  assert.deepEqual(friendItems({ groups: [null], expenses: 'bad', payments: [null] }, A, B), []);
+});
+
+test('filterGroupItems supports mode and category filters safely', () => {
+  const items = [
+    { kind: 'e', e: { id: 'e1', category: '🍽️', payers: [{ id: A, amount: 100 }], shares: [{ id: A, amount: 50 }, { id: B, amount: 50 }] } },
+    { kind: 'e', e: { id: 'e2', category: '🛵', payers: [{ id: B, amount: 100 }], shares: [{ id: A, amount: 50 }, { id: B, amount: 50 }] } },
+    { kind: 'e', e: { id: 'e3', category: '🍽️', payers: [{ id: B, amount: 100 }], shares: [{ id: C, amount: 100 }] } },
+    { kind: 'e', e: { id: 'e4', category: '🍽️', payers: [{ id: A, amount: 0 }, { id: B, amount: 50 }], shares: [{ id: B, amount: 50 }] } },
+    { kind: 'p', p: { id: 'p1', from: A, to: B, amount: 50 } },
+    { kind: 'p', p: { id: 'p2', from: B, to: C, amount: 50 } },
+    null,
+  ];
+  const ids = (arr) => arr.map((x) => (x.kind === 'e' ? x.e.id : x.p.id));
+  assert.deepEqual(ids(filterGroupItems(items, A)), ['e1', 'e2', 'e3', 'e4', 'p1', 'p2']);
+  assert.deepEqual(ids(filterGroupItems(items, A, { mode: 'involved' })), ['e1', 'e2', 'e4', 'p1']);
+  assert.deepEqual(ids(filterGroupItems(items, A, { mode: 'paid' })), ['e1', 'p1']);
+  assert.deepEqual(ids(filterGroupItems(items, A, { mode: 'payments' })), ['p1', 'p2']);
+  assert.deepEqual(ids(filterGroupItems(items, A, { mode: 'all', cat: '🍽️' })), ['e1', 'e3', 'e4']);
+  assert.deepEqual(ids(filterGroupItems(items, A, { mode: 'involved', cat: '🍽️' })), ['e1', 'e4']);
+  assert.deepEqual(ids(filterGroupItems(items, A, { mode: 'payments', cat: '🍽️' })), []);
+  assert.deepEqual(filterGroupItems('bad', A, { mode: 'paid', cat: 123 }), []);
+});
+
+test('filterActivity filters by involvement, payment kind, and groupId', () => {
+  const feed = [
+    { kind: 'expense', id: 'e1', groupId: 'g1', impact: { kind: 'lent' } },
+    { kind: 'expense', id: 'e2', groupId: 'g1', impact: { kind: 'none' } },
+    { kind: 'payment', id: 'p1', groupId: 'g2', impact: { kind: 'received' } },
+    { kind: 'payment', id: 'p2', groupId: 'g2', impact: { kind: 'none' } },
+    { kind: 'event', id: 'ev1', groupId: '' },
+    null,
+  ];
+  assert.deepEqual(filterActivity(feed).map((x) => x.id), ['e1', 'e2', 'p1', 'p2', 'ev1']);
+  assert.deepEqual(filterActivity(feed, { mode: 'involved' }).map((x) => x.id), ['e1', 'p1', 'ev1']);
+  assert.deepEqual(filterActivity(feed, { mode: 'payments' }).map((x) => x.id), ['p1', 'p2']);
+  assert.deepEqual(filterActivity(feed, { mode: 'payments', groupId: 'g2' }).map((x) => x.id), ['p1', 'p2']);
+  assert.deepEqual(filterActivity(feed, { mode: 'all', groupId: 'g1' }).map((x) => x.id), ['e1', 'e2']);
+  assert.deepEqual(filterActivity('bad', { mode: 'payments', groupId: 99 }), []);
+});
+
+test('splitSettledGroups keeps empty and balance-error groups active', () => {
+  const groups = [{ id: 'active' }, { id: 'settled' }, { id: 'empty' }, { id: 'err' }, { id: 'multiZero' }];
+  const status = {
+    active: { ok: true, hasItems: true, nets: { IDR: -500 } },
+    settled: { ok: true, hasItems: true, nets: { IDR: 0 } },
+    empty: { ok: true, hasItems: false, nets: {} },
+    err: { ok: false, hasItems: true, nets: {} },
+    multiZero: { ok: true, hasItems: true, nets: { IDR: 0, SGD: 0 } },
+  };
+  const { active, settled } = splitSettledGroups(groups, (g) => status[g.id]);
+  assert.deepEqual(active.map((g) => g.id), ['active', 'empty', 'err']);
+  assert.deepEqual(settled.map((g) => g.id), ['settled', 'multiZero']);
+  assert.deepEqual(splitSettledGroups(null, () => ({})), { active: [], settled: [] });
+});
+
+test('applyGroupDefault and cleanGroupDefaults handle methods, presets, stale entries, and __proto__', () => {
+  const presets = [{ id: 'pr1', name: 'Pair', ids: [A, B] }, { id: 'pr2', name: 'Other', ids: [C] }];
+  const pendingSet = new Set([S1]);
+  assert.deepEqual(applyGroupDefault('', [A, B, S1], pendingSet, presets), { method: 'equal', inc: { [S1]: false } });
+  assert.deepEqual(applyGroupDefault('method:percent', [A, B, S1], pendingSet, presets), { method: 'percent', inc: { [S1]: false } });
+  assert.deepEqual(applyGroupDefault('method:receipt', [A, B, S1], pendingSet, presets), { method: 'equal', inc: { [S1]: false } });
+  assert.deepEqual(applyGroupDefault('preset:pr1', [A, B, C, S1], pendingSet, presets), { method: 'equal', inc: { [C]: false, [S1]: false } });
+  assert.deepEqual(applyGroupDefault('preset:pr2', [A, B, S1], pendingSet, presets), { method: 'equal', inc: { [S1]: false } });
+  assert.deepEqual(applyGroupDefault('preset:missing', [A, B, S1], pendingSet, presets), { method: 'equal', inc: { [S1]: false } });
+
+  const dirty = JSON.parse('{"g1":"method:shares","g2":"preset:pr1","g3":"preset:gone","g4":"method:bogus","dead":"method:exact","__proto__":"method:exact","constructor":"method:exact"}');
+  assert.deepEqual(cleanGroupDefaults(dirty, new Set(['g1', 'g2', 'g3', 'g4']), presets), { g1: 'method:shares', g2: 'preset:pr1' });
+  assert.deepEqual(cleanGroupDefaults(dirty, null, [{ id: 'pr1' }]), { g1: 'method:shares', g2: 'preset:pr1', dead: 'method:exact' });
+  assert.deepEqual(cleanGroupDefaults(null, null, null), {});
+});
+
+test('UX contracts for Friend Detail, filters, Duplicate expense, settled drawer, and Default split', () => {
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  for (const token of ['#/friend/', 'settled-box', 'dup-expense', 'g-def-split', 'aria-pressed', 'gf-clear', 'af-clear']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
 });
 
 console.log(`\n${n} tests passed`);

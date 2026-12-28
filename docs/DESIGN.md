@@ -1,6 +1,6 @@
 # Split Pay design guide
 
-Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.4.7.
+Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.4.8.
 
 **If this page and the code disagree, the code is right.** Please fix this page in the same pull request.
 
@@ -195,7 +195,7 @@ What this means in practice:
 
 | Where | Holds |
 |---|---|
-| IndexedDB `splitpay` | The app's view, settings, activity, app-lock PIN hash, photos |
+| IndexedDB `splitpay` | The app's view, settings (including per-group default split), activity, app-lock PIN hash, photos |
 | Firestore offline cache | A copy of your groups |
 | `localStorage` | Ids of photos waiting to upload or already deleted |
 | Service worker cache | The app's own files and the receipt reader |
@@ -245,10 +245,10 @@ Font: Space Grotesk. Page width: 520 px at most, designed for a phone first.
 |---|---|
 | `.page`, `.top` | A screen and its title bar (`topBack()` in `app.js`) |
 | `.row`, `.tile`, `.av` | List row, icon square, round avatar |
-| `.card`, `.chip`, `.chips` | Boxed content and small pill buttons |
+| `.card`, `.chip`, `.chips`, `.filter-sel` | Boxed content, small pill buttons, and filter dropdowns |
 | `.btn` (`.ghost`, `.danger`, `.danger-solid`), `.bottom` | Main buttons, fixed at the bottom of forms |
 | `nav.tabs`, `.fab` | Four tabs (Groups, Friends, Activity, Account) and the Add button |
-| `.field`, `.input`, `.seg`, `.check`, `.switch` | Form controls |
+| `.field`, `.input`, `.seg`, `.check`, `.switch`, `details.settled-box` | Form controls and settled groups disclosure |
 | `dialog.psheet`, `dialog.viewer`, `.rsheet`, `.backdrop` | Bottom sheets, `#confirm-sheet` / `#prompt-sheet` dialogs (replacing browser popups), and photo viewer |
 | `.empty`, `.hint`, `.banner`, `.toast` | Empty state, help or error text, messages |
 
@@ -256,7 +256,7 @@ Font: Space Grotesk. Page width: 520 px at most, designed for a phone first.
 
 | Route | Screen |
 |---|---|
-| `#/`, `#/friends`, `#/activity`, `#/account` | The four tabs |
+| `#/`, `#/friends`, `#/friend/{uid}`, `#/activity`, `#/account` | The four tabs and Friend Detail |
 | `#/g/{gid}` + `/bal`, `/totals`, `/set`, `/add`, `/wb` | Group, balances, totals, settings, add members, whiteboard |
 | `#/expense`, `/view`, `/split`, `/receipt`, `/receipt/assign` | Add or edit, read-only view, split, receipt items, who had what |
 | `#/payment`, `/view` | Record a payment, read-only view |
