@@ -101,7 +101,7 @@ export async function signOut() {
   return { cacheCleared };
 }
 
-// ------------------------------------------------------------- listening
+// Listening
 const MAX_WRITES_PER_MIN = 80;
 const MAX_AUTO_DELETES = 30;
 const MISSING_TTL_MS = 5 * 60_000;
@@ -298,7 +298,7 @@ function rebuild(fromPending = false) {
   });
 }
 
-// ---------------------------------------------------------------- writing
+// Writing
 /** Write whatever changed on this phone. Call right after changing the view (before any await). */
 export function push() {
   const S = H.getS();
@@ -362,18 +362,28 @@ export async function setProfile(name, color) {
   return fs.setDoc(fs.doc(db, 'profiles', me()), p);
 }
 
-/** New group: you, friends you already share a group with, and invite slots (with your private hints). */
+/** New group: you, friends you already share a group with, and invite slots added after creation. */
 export function createGroup({ name, type, friendUids = [], hintsList = [] }) {
   const { fs, db } = fb;
   const gid = crypto.randomUUID(), now = new Date().toISOString();
-  const slots = {}, slotIds = [];
-  hintsList.forEach((h, i) => { const s = newSlotId(); slotIds.push(s); slots[s] = { createdBy: me(), code: inviteCode(), revoked: false, n: i + 1 }; });
-  write(fs.setDoc(fs.doc(db, G, gid), {
+  const created = fs.setDoc(fs.doc(db, G, gid), {
     name, type, simplify: false, whiteboard: '', tripStart: '', tripEnd: '', deleted: false,
-    ownerUid: me(), memberUids: [me()], pastUids: [], slots, claims: {}, joins: {}, inviteCode: inviteCode(),
-    createdAt: now, updatedAt: fs.serverTimestamp(), updatedBy: me() }));
-  slotIds.forEach((s, i) => { if (hintsList[i]) setHint(s, hintsList[i]); });
-  for (const u of friendUids) addFriend(gid, u);
+    ownerUid: me(), memberUids: [me()], pastUids: [], slots: {}, claims: {}, joins: {}, inviteCode: inviteCode(),
+    createdAt: now, updatedAt: fs.serverTimestamp(), updatedBy: me() });
+  write(created);
+  if (hintsList.length || friendUids.length) {
+    created.then(async () => {
+      for (let i = 0; i < hintsList.length; i++) {
+        const s = newSlotId();
+        await fs.updateDoc(fs.doc(db, G, gid), {
+          [`slots.${s}`]: { createdBy: me(), code: inviteCode(), revoked: false, n: i + 1 },
+          slotOp: { slot: s, action: 'add', uid: '' }, updatedAt: fs.serverTimestamp(), updatedBy: me(),
+        });
+        if (hintsList[i]) setHint(s, hintsList[i]);
+      }
+      for (const u of friendUids) addFriend(gid, u);
+    }).catch(() => {});
+  }
   return gid;
 }
 
@@ -402,6 +412,24 @@ export function revokeSlot(g, s) {
   const { fs, db } = fb;
   write(fs.updateDoc(fs.doc(db, G, g.id), { [`slots.${s}.revoked`]: true, slotOp: { slot: s, action: 'revoke', uid: '' }, updatedAt: fs.serverTimestamp(), updatedBy: me() }));
 }
+/** Rotate a pending slot's invite code so the old link stops working (owner or slot creator). */
+export function rotateSlotCode(g, s) {
+  const { fs, db } = fb;
+  return fs.updateDoc(fs.doc(db, G, g.id), {
+    [`slots.${s}.code`]: inviteCode(),
+    slotOp: { slot: s, action: 'rotate', uid: '' },
+    updatedAt: fs.serverTimestamp(), updatedBy: me(),
+  });
+}
+/** Rotate the group's invite code (owner only). Old links stop working and departed members cannot reuse them. */
+export function resetGroupLink(g) {
+  const { fs, db } = fb;
+  return fs.updateDoc(fs.doc(db, G, g.id), {
+    inviteCode: inviteCode(),
+    inviteRotatedAt: fs.serverTimestamp(),
+    updatedAt: fs.serverTimestamp(), updatedBy: me(),
+  });
+}
 /** "This is Nico": tie a pending invite to someone already in the group. */
 export function linkSlot(g, s, uid) {
   const { fs, db } = fb;
@@ -414,7 +442,10 @@ export function setHint(s, text) {
 }
 export function leaveGroup(g) {
   const { fs, db } = fb;
-  write(fs.updateDoc(fs.doc(db, G, g.id), { memberUids: fs.arrayRemove(me()), pastUids: fs.arrayUnion(me()), updatedAt: fs.serverTimestamp(), updatedBy: me() }));
+  write(fs.updateDoc(fs.doc(db, G, g.id), {
+    memberUids: fs.arrayRemove(me()), pastUids: fs.arrayUnion(me()),
+    [`leftAt.${me()}`]: fs.serverTimestamp(), updatedAt: fs.serverTimestamp(), updatedBy: me(),
+  }));
 }
 
 export const groupLink = (g) => `${location.origin}${location.pathname}#/join/${g.id}/${g.inviteCode}`;
@@ -434,7 +465,7 @@ export async function claimSlot(gid, s, code) {
 }
 export { isSlot };
 
-// ---------------------------------------------------------------- photos
+// Photos
 // A photo lives at groups2/{gid}/photos/{photoId} as a small WebP/JPEG; an item lists up to 3 as
 // photos: [{ id, at }]. A photo is uploaded once and never edited. It is deleted online when it is
 // removed from its item, when the item is deleted, or 12 months after it was added (free-plan space).
@@ -474,7 +505,7 @@ async function pushPhotos() {
   const gen = sessionGen, uid = sync.user.uid, cutoff = photoCutoff();
   S.sync ||= { pushed: {} };
   for (const r of [...S.expenses, ...S.payments]) {
-    if (r.deleted || !hasOwn(raw.groups, r.groupId) || raw.groups[r.groupId]?.deleted) continue;
+    if (r.deleted || !isSafePhotoId(r.id) || !hasOwn(raw.groups, r.groupId) || raw.groups[r.groupId]?.deleted) continue;
     for (const p of r.photos || []) {
       if (!isSafePhotoId(p.id) || !isLocalPhoto(uid, r.groupId, p.id) || gone.has(p.id) || photoExpired(p, cutoff)) continue;
       if (S.sync.pushed['ph:' + p.id]) continue;
@@ -576,7 +607,7 @@ export function fetchPhoto(gid, photoId) {
   return p;
 }
 
-// ---------------------------------------------------------- online backup
+// Online backup
 // users/{uid}/backups/{id} (header) + /parts/{n}. Used in 2.0 to keep the 1.x data safe.
 const PART = 800_000;
 export async function backupOnline(json, meta = {}) {
@@ -584,6 +615,7 @@ export async function backupOnline(json, meta = {}) {
   const { fs, db } = fb;
   const id = new Date().toISOString().replace(/[:.]/g, '-');
   const parts = Math.max(1, Math.ceil(json.length / PART));
+  if (parts > 20) throw new Error('Backup is too large to store online.');
   for (let i = 0; i < parts; i++) await fs.setDoc(fs.doc(db, 'users', me(), 'backups', id, 'parts', String(i)), { data: json.slice(i * PART, (i + 1) * PART) });
   await fs.setDoc(fs.doc(db, 'users', me(), 'backups', id), { createdAt: new Date().toISOString(), parts, size: json.length, ...meta });
   return id;

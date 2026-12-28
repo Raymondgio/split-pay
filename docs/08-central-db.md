@@ -66,14 +66,16 @@ Old `groups/…` (1.x) becomes read-only on switch day and is deleted 30 days la
 ```text
 name, type, simplify, whiteboard, tripStart, tripEnd, deleted
 ownerUid
-memberUids   [uid, uid, …]                       accounts in the group now
-pastUids     [uid, …]                            accounts that left (old expenses still name them)
-slots        { s_abc: { createdBy, code, revoked } }   pending invites
-claims       { s_abc: uid }                       which account a slot became
-joins        { uid: { code, slot, at } }          proof each joiner had a valid link
-inviteCode   16+ random characters                for the group link
-slotOp       { slot, action, uid }                the last slot change (add / revoke / link)
-updatedAt    server time      updatedBy  uid
+memberUids       [uid, uid, …]                        accounts in the group now
+pastUids         [uid, …]                             accounts that left (old expenses still name them)
+leftAt           { uid: serverTimestamp }             when each departed member left (mandatory on leave)
+slots            { s_abc: { createdBy, code, revoked, n } }  pending invites
+claims           { s_abc: uid }                       which account a slot became
+joins            { uid: { code, slot, at } }          proof each joiner had a valid link
+inviteCode       16–40 random characters              for the group link
+inviteRotatedAt  serverTimestamp                      last time the owner reset the group link
+slotOp           { slot, action, uid? }               last slot change (add / revoke / rotate / link / purge)
+updatedAt        server time      updatedBy  uid
 ```
 
 The people of a group are `memberUids` plus every slot that is not revoked or claimed.
@@ -103,22 +105,24 @@ Same fields as 1.x (`desc`, `amount`, `currency`, `payers`, `shares`, `from`, `t
 
 **Friends tab.** Not stored anywhere: the app lists every account you share at least one group with, each with their own profile name. Slots never appear there (they show only inside their group, as "Invite 1 (pending)"). One person = one row, so duplicates can't happen.
 
-**Leave a group.** A member removes only themselves (not the owner). The app blocks this while they still owe or are owed money.
+**Leave a group.** A member removes only themselves (not the owner). The app blocks this while they still owe or are owed money. Leaving records `leftAt[uid]` at server time and moves the uid to `pastUids`; a departed member cannot rejoin with the old link or claim a slot, and can only rejoin via the group link after the owner resets it (`inviteRotatedAt > leftAt[uid]`).
 
 ## What the rules enforce (the old review finding f)
 
 - Only members read a group, its items and photos.
-- **Joining needs proof**: the group code, or the slot's own code. A joiner can add only themselves.
-- Members can edit group settings and add or revoke slots, but cannot add or remove other accounts, change the owner, or change the invite code.
-- **Every item is checked**: amount is a whole number above 0, a three-letter currency, at most 50 people, all of them in the group, `updatedBy` is you, time is server time. `createdBy` can never change.
-- Profiles: only you can change your own name.
-- Nothing is hard-deleted; deleting sets `deleted: true`.
+- **Joining needs proof**: the group code, or the slot's own code. A joiner can add only themselves. Past members cannot claim a slot or rejoin via an old group link until the owner rotates `inviteCode` after `leftAt[uid]`.
+- Members can edit group settings and add slots, but only the slot creator or owner can revoke, rotate, or link a slot; only the group owner can soft-delete the group, reset the group link, or purge a revoked unclaimed slot.
+- **Every item is checked**: strict field allowlist, non-reserved `itemId`/`photoId`, integer amount `1..1e15`, three-letter currency, 1–50 people all in the group, payment `from != to` and `ids.size() == 2`, `updatedBy` is you, time is server time, `createdBy`/`kind`/`groupId`/`createdAt` immutable, no edits on deleted groups.
+- **Photos are write-once**: raster base64 WebP/JPEG/PNG data URLs up to 250,000 chars (`allow update: if false`), deletable by members.
+- Profiles: only you can change your own name. Private `users/{uid}` allows only `hints/{slotId}` and `backups/{backupId}` (plus `parts/0..19`).
+- Nothing is hard-deleted (except photos); deleting sets `deleted: true`.
 
 Not enforced by rules (checked by the app instead), because rules can't loop over lists:
 - that the shares add up to the amount (the Rust core does this);
-- that every slot written when a group is first created was made by its creator.
+- entries beyond index `0` of `payers`, `shares`, `photos`, items inside `receipt.items`, and values inside `input` maps;
+- whether a purged slot is still referenced by historical items (no UI calls `purge` yet).
 
-Rules check status 07 Dec 2026: brackets balanced and logic reviewed by hand. **Not yet checked by Firebase** (no Java on this PC for the local emulator). Firebase checks the syntax when the rules are published to the test project (step 2.0-b), then each flow is tried in the Rules Playground.
+Rules check status 27 Dec 2026: **70/70 allow/deny assertions passed** against the real local Firestore Emulator (`cloud-firestore-emulator-v1.23.0.jar`, OpenJDK 25, `firebase-tools@16.0.1`), including expenses with `receipt` + `input` + 3 `photos` under Firestore's 1,000-expression cap. Ready for Raymond to paste and **Publish** in the Firebase Console (`Firestore → Rules`).
 
 ## Offline
 

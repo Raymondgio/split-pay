@@ -1,19 +1,124 @@
 rules_version = '2';
 
-// Split Pay 2.0 security rules. Publish in the Firebase console: Firestore > Rules > paste > Publish.
+// Assumed Data Model (Split Pay 2.0)
+// Publish in the Firebase console: Firestore > Rules > paste > Publish.
 // Design: docs/08-central-db.md.
 //
-// A person is either an account (uid) or a pending invite slot (s_ + 20 chars) inside a group.
-// Nobody can type a name for someone else: names live only in profiles/{uid}.
-// Every expense lives in a group (non-group expenses were removed in 2.0).
+// Collection: profiles/{uid}
+//   Document ID: Firebase Auth uid
+//   Fields:
+//     - name: string (required, 1..30 chars) - public display name
+//     - color: string (required, ^#[0-9A-Fa-f]{6}$) - avatar hex color
+//     - updatedAt: timestamp (required, == request.time)
+//   Access: get by any signed-in user; list/delete denied; create/update by owner only.
+//
+// Collection: users/{userId}/hints/{slotId}
+//   Document ID: slotId (^s_[A-Za-z0-9]{20}$)
+//   Fields:
+//     - text: string (required, 0..60 chars) - private label for a pending invite
+//   Access: owner only (read, create, update, delete).
+//
+// Collection: users/{userId}/backups/{backupId}
+//   Document ID: backupId (^[A-Za-z0-9_-]{1,64}$)
+//   Fields:
+//     - createdAt: string (required, <= 40 chars) - ISO timestamp
+//     - parts: int (required, 1..20) - number of chunk documents
+//     - size: int (required, 0..16000000) - total serialized length
+//     - app: string (optional, <= 20 chars)
+//     - expenses: int (optional, 0..100000)
+//     - groups: int (optional, 0..10000)
+//   Access: owner only (read, create, update, delete).
+//
+// Collection: users/{userId}/backups/{backupId}/parts/{partId}
+//   Document ID: partId (^([0-9]|1[0-9])$)
+//   Fields:
+//     - data: string (required, <= 850000 chars) - backup JSON slice
+//   Access: owner only (read, create, update, delete).
+//
+// Collection: groups2/{gid}
+//   Document ID: gid (^[A-Za-z0-9_-]{16,64}$ on create)
+//   Fields:
+//     - name: string (required, 1..30 chars)
+//     - type: string (optional, 'Trip' | 'Home' | 'Couple' | 'Other')
+//     - simplify: bool (optional)
+//     - whiteboard: string (optional, <= 10000 chars)
+//     - tripStart, tripEnd: string (optional, '' or ^\d{4}-\d{2}-\d{2}$)
+//     - deleted: bool (required; only owner may set true)
+//     - ownerUid: string (required, immutable, == creator on create)
+//     - memberUids: list<string> (required, <= 50, == [creator] on create)
+//     - pastUids: list<string> (required, <= 100, == [] on create)
+//     - slots: map (required, <= 50, == {} on create) - pending invite slots { createdBy, code, revoked, n }
+//     - claims: map (required, <= 50, == {} on create) - slotId -> claiming uid
+//     - joins: map (required, <= 100, == {} on create) - uid -> { code, slot, at }
+//     - leftAt: map (optional, <= 100) - uid -> server timestamp when leaving
+//     - inviteCode: string (required, 16..40 chars)
+//     - inviteRotatedAt: timestamp (optional, == request.time on reset)
+//     - createdAt: string (optional, <= 40 chars, immutable via update allow-lists)
+//     - updatedAt: timestamp (required on create/memberEdit/resetInvite/addFriend/leave, == request.time)
+//     - updatedBy: string (required on create/memberEdit/resetInvite/addFriend/leave, == me())
+//     - slotOp: map (update-only helper: { slot, action, uid? })
+//     - addOp: map (update-only helper: { uid, via })
+//   Access: read by members; create by signed-in user; update via strict transition helpers; delete denied.
+//
+// Collection: groups2/{gid}/items/{itemId}
+//   Document ID: itemId (^[A-Za-z0-9_-]{1,64}$, non-reserved on create)
+//   Fields (common):
+//     - id: string (optional, == itemId)
+//     - groupId: string (required, == gid, immutable)
+//     - kind: string (required, 'expense' | 'payment', immutable)
+//     - amount: int (required, 1..1000000000000000)
+//     - currency: string (required, ^[A-Z]{3}$)
+//     - ids: list<string> (required, 1..50, subset of group memberUids/pastUids/slots keys)
+//     - deleted: bool (required)
+//     - createdBy: string (required, 1..64 chars, == me() on create, immutable)
+//     - createdAt: string (optional, <= 40 chars, immutable on update)
+//     - updatedBy: string (required, == me())
+//     - updatedAt: timestamp (required, == request.time)
+//     - date: string (optional, '' or ^\d{4}-\d{2}-\d{2}$)
+//     - note: string (optional, <= 300 chars)
+//     - edited: bool (optional)
+//     - photos: list (optional, <= 3 items)
+//     - photoId: string|null (optional legacy 2.1 field, <= 64 safe ID chars)
+//   Expense-only fields:
+//     - desc: string (required, 1..120 chars)
+//     - category: string (optional, <= 16 chars)
+//     - payers, shares: list (required, 1..50 items; first entry checked as { id, amount })
+//     - repeat: string (optional, 'none' | 'weekly' | 'fortnightly' | 'monthly' | 'yearly')
+//     - repeatDay: int (optional, 1..31)
+//     - receipt: map|null (optional, v/items/service/tax/tax_label/discount/rounding/total)
+//     - input: map|null (optional, method/inc/vals/payerMode/payerId/payAmts/with)
+//   Payment-only fields:
+//     - from, to: string (required, 1..64 chars, from != to, both in ids, ids.size() == 2)
+//   Access: read/create/update by members (create/update require live group); delete denied.
+//
+// Collection: groups2/{gid}/photos/{photoId}
+//   Document ID: photoId (^[A-Za-z0-9_-]{1,64}$)
+//   Fields:
+//     - data: string (required, 30..250000 chars, base64 webp/jpeg/png data URL)
+//     - itemId: string (required, ^[A-Za-z0-9_-]{1,64}$)
+//     - by: string (required, == me())
+//     - updatedAt: timestamp (== request.time) or string (<= 40 chars)
+//   Access: read/create/delete by members (create requires live group); update denied (immutable).
+//
+// Collection: meta/app (public version gate: read true, write false)
+// Collection: groups/{groupId} (legacy 1.x read-only for members, write false)
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ------------------------------------------------------------------ helpers
+    // Helpers
     function signedIn() { return request.auth != null; }
     function me() { return request.auth.uid; }
+    function isOwner(userId) { return signedIn() && me() == userId; }
     function serverTime(d) { return d.updatedAt == request.time; }
+    function hasRequiredFields(d, fields) { return d.keys().hasAll(fields); }
+    function hasOnlyAllowedFields(d, fields) { return d.keys().hasOnly(fields); }
     function validName(n) { return n is string && n.size() >= 1 && n.size() <= 30; }
+    function validCode(c) { return c is string && c.size() >= 16 && c.size() <= 40; }
+    function validId(id) { return id is string && id.matches('^[A-Za-z0-9_-]{1,64}$'); }
+    function validSlotId(s) { return s is string && s.matches('^s_[A-Za-z0-9]{20}$'); }
+    function validDateOrEmpty(v) { return v is string && (v == '' || v.matches('^\\d{4}-\\d{2}-\\d{2}$')); }
+    function grpExists(gid) { return exists(/databases/$(database)/documents/groups2/$(gid)); }
     function grp(gid) { return get(/databases/$(database)/documents/groups2/$(gid)).data; }
     function isMember(g) { return signedIn() && me() in g.memberUids; }
 
@@ -23,43 +128,125 @@ service cloud.firestore {
     }
     // The member list grows by exactly one: me.
     function addsOnlyMe(old, nu) {
-      return nu.memberUids.toSet() == old.memberUids.toSet().union([me()].toSet())
+      return nu.memberUids is list && old.memberUids is list
+        && nu.memberUids.toSet() == old.memberUids.toSet().union([me()].toSet())
         && nu.memberUids.size() == old.memberUids.size() + 1;
     }
 
-    // ------------------------------------------------------------------ profiles
-    // Readable by uid only (no listing), so nobody can browse accounts.
+    // Profiles (readable by uid only, no listing, no delete)
+    function isValidProfile(d) {
+      return hasRequiredFields(d, ['name', 'color', 'updatedAt'])
+        && hasOnlyAllowedFields(d, ['name', 'color', 'updatedAt'])
+        && validName(d.name)
+        && d.color is string
+        && d.color.matches('^#[0-9A-Fa-f]{6}$')
+        && serverTime(d);
+    }
+
     match /profiles/{uid} {
       allow get: if signedIn();
       allow list: if false;
-      allow create, update: if signedIn() && me() == uid
-        && request.resource.data.keys().hasOnly(['name', 'color', 'updatedAt'])
-        && validName(request.resource.data.name)
-        && request.resource.data.color is string
-        && request.resource.data.color.matches('^#[0-9A-Fa-f]{6}$')
-        && serverTime(request.resource.data);
+      allow create, update: if isOwner(uid) && isValidProfile(request.resource.data);
       allow delete: if false;
     }
 
-    // ------------------------------------------------------------------ private space
-    // Private slot hints and online backups: only the owner.
-    match /users/{userId}/{document=**} {
-      allow read, write: if signedIn() && me() == userId;
+    // Private user space (explicit subcollections only)
+    function isValidHint(slotId, d) {
+      return validSlotId(slotId)
+        && hasRequiredFields(d, ['text'])
+        && hasOnlyAllowedFields(d, ['text'])
+        && d.text is string
+        && d.text.size() <= 60;
     }
 
-    // ------------------------------------------------------------------ groups
-    // A join records joins[uid] = { code, slot, at }. `at` is server time, so every join is a
-    // real change and the code proof can never be inherited from an earlier joiner.
+    function isValidBackup(backupId, d) {
+      return validId(backupId)
+        && hasRequiredFields(d, ['createdAt', 'parts', 'size'])
+        && hasOnlyAllowedFields(d, ['createdAt', 'parts', 'size', 'app', 'expenses', 'groups'])
+        && d.createdAt is string && d.createdAt.size() <= 40
+        && d.parts is int && d.parts >= 1 && d.parts <= 20
+        && d.size is int && d.size >= 0 && d.size <= 16000000
+        && (!('app' in d) || (d.app is string && d.app.size() <= 20))
+        && (!('expenses' in d) || (d.expenses is int && d.expenses >= 0 && d.expenses <= 100000))
+        && (!('groups' in d) || (d.groups is int && d.groups >= 0 && d.groups <= 10000));
+    }
+
+    function isValidBackupPart(backupId, partId, d) {
+      return validId(backupId)
+        && partId.matches('^([0-9]|1[0-9])$')
+        && hasRequiredFields(d, ['data'])
+        && hasOnlyAllowedFields(d, ['data'])
+        && d.data is string
+        && d.data.size() <= 850000;
+    }
+
+    match /users/{userId} {
+      match /hints/{slotId} {
+        allow read, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidHint(slotId, request.resource.data);
+      }
+
+      match /backups/{backupId} {
+        allow read, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidBackup(backupId, request.resource.data);
+
+        match /parts/{partId} {
+          allow read, delete: if isOwner(userId);
+          allow create, update: if isOwner(userId) && isValidBackupPart(backupId, partId, request.resource.data);
+        }
+      }
+    }
+
+    // Groups
+    function groupFieldsOk(d) {
+      return validName(d.name)
+        && (!('type' in d) || d.type in ['Trip', 'Home', 'Couple', 'Other'])
+        && (!('simplify' in d) || d.simplify is bool)
+        && (!('whiteboard' in d) || (d.whiteboard is string && d.whiteboard.size() <= 10000))
+        && (!('tripStart' in d) || validDateOrEmpty(d.tripStart))
+        && (!('tripEnd' in d) || validDateOrEmpty(d.tripEnd))
+        && d.deleted is bool
+        && validCode(d.inviteCode)
+        && d.memberUids is list && d.memberUids.size() <= 50
+        && d.pastUids is list && d.pastUids.size() <= 100
+        && d.slots is map && d.slots.size() <= 50
+        && d.claims is map && d.claims.size() <= 50
+        && d.joins is map && d.joins.size() <= 100
+        && (!('leftAt' in d) || (d.leftAt is map && d.leftAt.size() <= 100))
+        && (!('inviteRotatedAt' in d) || d.inviteRotatedAt is timestamp)
+        && (!('createdAt' in d) || (d.createdAt is string && d.createdAt.size() <= 40));
+    }
+
+    // A join records joins[uid] = { code, slot, at }. Server time ensures every join is a real write.
     function joinEntryOk(old, nu) {
-      let j = nu.joins[me()];
-      return nu.joins.diff(old.joins).affectedKeys().hasOnly([me()])
-        && j.keys().hasOnly(['code', 'slot', 'at'])
-        && j.at == request.time;
+      return nu.joins is map && old.joins is map
+        && nu.joins.size() <= 100
+        && nu.joins.diff(old.joins).affectedKeys().hasOnly([me()])
+        && me() in nu.joins
+        && nu.joins[me()] is map
+        && hasRequiredFields(nu.joins[me()], ['code', 'slot', 'at'])
+        && hasOnlyAllowedFields(nu.joins[me()], ['code', 'slot', 'at'])
+        && nu.joins[me()].code is string && nu.joins[me()].code.size() <= 40
+        && nu.joins[me()].slot is string && nu.joins[me()].slot.size() <= 30
+        && nu.joins[me()].at == request.time;
     }
 
-    // Group link: add yourself as a new person.
+    // Past members may rejoin via the group link only after the owner rotates the invite code post-departure.
+    function canRejoin(old) {
+      return !(me() in old.pastUids)
+        || ('inviteRotatedAt' in old
+          && old.inviteRotatedAt is timestamp
+          && (!('leftAt' in old)
+            || !(me() in old.leftAt)
+            || old.inviteRotatedAt > old.leftAt[me()]));
+    }
+
+    // Group link: add yourself as a new person (or rejoin after invite rotation).
     function groupJoinOk(old, nu) {
-      return !(me() in old.memberUids) && old.deleted == false
+      return !(me() in old.memberUids)
+        && old.deleted == false
+        && canRejoin(old)
+        && nu.memberUids is list && nu.memberUids.size() <= 50
         && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'joins'])
         && joinEntryOk(old, nu)
         && nu.joins[me()].slot == ''
@@ -67,167 +254,405 @@ service cloud.firestore {
         && addsOnlyMe(old, nu);
     }
 
-    // Slot link: join and become that pending invite.
+    // Slot link: join and become that pending invite (past members cannot claim a slot).
+    function slotJoinFieldsOk(old, nu, s) {
+      return s in old.slots
+        && old.slots[s] is map
+        && old.slots[s].revoked == false
+        && !(s in old.claims)
+        && nu.joins[me()].code == old.slots[s].code
+        && nu.claims is map && old.claims is map
+        && nu.claims.diff(old.claims).affectedKeys().hasOnly([s])
+        && s in nu.claims
+        && nu.claims[s] == me()
+        && nu.claims.size() <= 50;
+    }
+
     function slotJoinOk(old, nu) {
-      let s = nu.joins[me()].slot;
-      return !(me() in old.memberUids) && old.deleted == false
+      return !(me() in old.memberUids)
+        && !(me() in old.pastUids)
+        && old.deleted == false
+        && nu.memberUids is list && nu.memberUids.size() <= 50
         && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'joins', 'claims'])
         && joinEntryOk(old, nu)
-        && s in old.slots && old.slots[s].revoked == false && !(s in old.claims)
-        && nu.joins[me()].code == old.slots[s].code
-        && nu.claims.diff(old.claims).affectedKeys().hasOnly([s])
-        && nu.claims[s] == me()
+        && slotJoinFieldsOk(old, nu, nu.joins[me()].slot)
         && addsOnlyMe(old, nu);
     }
 
     // The slot's creator or the group owner may manage a slot.
-    function canManage(g, s) { return g.slots[s].createdBy == me() || g.ownerUid == me(); }
+    function canManage(g, s) {
+      return ('createdBy' in g.slots[s] && g.slots[s].createdBy == me()) || g.ownerUid == me();
+    }
 
     // One slot change per write, named in slotOp = { slot, action, uid? }.
-    //  add    : a new slot made by me
-    //  revoke : cancel an unclaimed slot
-    //  link   : "This is Nico" — tie an unclaimed slot to an account already in the group
-    function slotChangeOk(old, nu) {
-      let s = nu.slotOp.slot;
-      let a = nu.slotOp.action;
-      return nu.slotOp.keys().hasOnly(['slot', 'action', 'uid'])
+    function slotActionOk(old, nu, s, a) {
+      return nu.slots is map && old.slots is map
+        && nu.claims is map && old.claims is map
         && nu.slots.diff(old.slots).affectedKeys().hasOnly([s])
         && nu.claims.diff(old.claims).affectedKeys().hasOnly([s])
         && (
-          (a == 'add' && !(s in old.slots) && s.matches('^s_[A-Za-z0-9]{20}$')
+          (a == 'add'
+            && !(s in old.slots) && !(s in old.claims)
+            && validSlotId(s)
             && nu.slots.size() <= 50
-            && nu.slots[s].keys().hasOnly(['createdBy', 'code', 'revoked', 'n'])
-            && nu.slots[s].n is int
+            && s in nu.slots && nu.slots[s] is map
+            && hasRequiredFields(nu.slots[s], ['createdBy', 'code', 'revoked', 'n'])
+            && hasOnlyAllowedFields(nu.slots[s], ['createdBy', 'code', 'revoked', 'n'])
+            && nu.slots[s].n is int && nu.slots[s].n >= 1 && nu.slots[s].n <= 1000
             && nu.slots[s].createdBy == me()
-            && nu.slots[s].code is string && nu.slots[s].code.size() >= 16
+            && validCode(nu.slots[s].code)
             && nu.slots[s].revoked == false
             && nu.claims == old.claims)
-          || (a == 'revoke' && s in old.slots && !(s in old.claims) && canManage(old, s)
+          || (a == 'revoke'
+            && s in old.slots && old.slots[s] is map
+            && !(s in old.claims)
+            && canManage(old, s)
+            && s in nu.slots && nu.slots[s] is map
             && nu.slots[s].diff(old.slots[s]).affectedKeys().hasOnly(['revoked'])
             && nu.slots[s].revoked == true
             && nu.claims == old.claims)
-          || (a == 'link' && s in old.slots && !(s in old.claims) && old.slots[s].revoked == false
+          || (a == 'rotate'
+            && s in old.slots && old.slots[s] is map
+            && !(s in old.claims)
+            && old.slots[s].revoked == false
             && canManage(old, s)
+            && s in nu.slots && nu.slots[s] is map
+            && nu.slots[s].diff(old.slots[s]).affectedKeys().hasOnly(['code'])
+            && validCode(nu.slots[s].code)
+            && nu.slots[s].code != old.slots[s].code
+            && nu.claims == old.claims)
+          || (a == 'link'
+            && s in old.slots && old.slots[s] is map
+            && !(s in old.claims)
+            && old.slots[s].revoked == false
+            && canManage(old, s)
+            && 'uid' in nu.slotOp
             && nu.slotOp.uid in old.memberUids
+            && s in nu.claims
             && nu.claims[s] == nu.slotOp.uid
+            && nu.claims.size() <= 50
             && nu.slots == old.slots)
+          || (a == 'purge'
+            && old.ownerUid == me()
+            && s in old.slots && old.slots[s] is map
+            && old.slots[s].revoked == true
+            && !(s in old.claims)
+            && !(s in nu.slots)
+            && nu.claims == old.claims)
         );
     }
 
-    // Members edit settings and slots; never accounts, owner, invite code or joins.
+    function slotChangeOk(old, nu) {
+      return old.deleted == false
+        && 'slotOp' in nu
+        && nu.slotOp is map
+        && hasRequiredFields(nu.slotOp, ['slot', 'action'])
+        && hasOnlyAllowedFields(nu.slotOp, ['slot', 'action', 'uid'])
+        && nu.slotOp.slot is string && nu.slotOp.slot.size() <= 30
+        && nu.slotOp.action is string && nu.slotOp.action.size() <= 16
+        && (!('uid' in nu.slotOp) || (nu.slotOp.uid is string && nu.slotOp.uid.size() <= 64))
+        && slotActionOk(old, nu, nu.slotOp.slot, nu.slotOp.action);
+    }
+
+    // Members edit settings and slots; only owner may soft-delete; never accounts, owner, inviteCode or joins.
     function memberEditOk(old, nu) {
       return isMember(old)
+        && old.deleted == false
         && nu.diff(old).affectedKeys().hasOnly(['name', 'type', 'simplify', 'whiteboard', 'tripStart', 'tripEnd',
              'deleted', 'updatedAt', 'updatedBy', 'slots', 'claims', 'slotOp'])
-        && validName(nu.name)
-        && nu.updatedBy == me() && serverTime(nu)
-        && ((nu.slots == old.slots && nu.claims == old.claims) || slotChangeOk(old, nu));
+        && groupFieldsOk(nu)
+        && (nu.deleted == false || old.ownerUid == me())
+        && nu.updatedBy == me()
+        && serverTime(nu)
+        && ((nu.slots == old.slots && nu.claims == old.claims && !nu.diff(old).affectedKeys().hasAny(['slotOp']))
+            || slotChangeOk(old, nu));
     }
 
-    // Add a friend: someone you already share another group with (that group is the proof).
-    function addFriendOk(old, nu) {
-      let x = nu.addOp.uid;
-      let via = get(/databases/$(database)/documents/groups2/$(nu.addOp.via)).data;
+    // Owner rotates the group invite code and records inviteRotatedAt.
+    function resetInviteOk(old, nu) {
       return isMember(old)
-        && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'addOp', 'updatedAt', 'updatedBy'])
-        && nu.addOp.keys().hasOnly(['uid', 'via'])
-        && !(x in old.memberUids)
-        && nu.memberUids.toSet() == old.memberUids.toSet().union([x].toSet())
-        && nu.memberUids.size() == old.memberUids.size() + 1
-        && me() in via.memberUids && x in via.memberUids
-        && nu.updatedBy == me() && serverTime(nu);
+        && old.ownerUid == me()
+        && old.deleted == false
+        && nu.diff(old).affectedKeys().hasOnly(['inviteCode', 'inviteRotatedAt', 'updatedAt', 'updatedBy'])
+        && validCode(nu.inviteCode)
+        && nu.inviteCode != old.inviteCode
+        && nu.inviteRotatedAt == request.time
+        && nu.updatedBy == me()
+        && serverTime(nu);
     }
 
-    // Leave: remove only yourself (not the owner). You stay nameable in old items via pastUids.
+    // Add a friend: someone you already share another live group with (that group is the proof).
+    function addFriendViaOk(via, x) {
+      return via.deleted == false && me() in via.memberUids && x in via.memberUids;
+    }
+
+    function addFriendOk(gid, old, nu) {
+      return isMember(old)
+        && old.deleted == false
+        && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'addOp', 'updatedAt', 'updatedBy'])
+        && 'addOp' in nu && nu.addOp is map
+        && hasRequiredFields(nu.addOp, ['uid', 'via'])
+        && hasOnlyAllowedFields(nu.addOp, ['uid', 'via'])
+        && nu.addOp.uid is string && nu.addOp.uid.size() >= 1 && nu.addOp.uid.size() <= 64
+        && validId(nu.addOp.via)
+        && nu.addOp.via != gid
+        && !(nu.addOp.uid in old.memberUids)
+        && !(nu.addOp.uid in old.pastUids)
+        && nu.memberUids is list && nu.memberUids.size() <= 50
+        && nu.memberUids.toSet() == old.memberUids.toSet().union([nu.addOp.uid].toSet())
+        && nu.memberUids.size() == old.memberUids.size() + 1
+        && grpExists(nu.addOp.via)
+        && addFriendViaOk(grp(nu.addOp.via), nu.addOp.uid)
+        && nu.updatedBy == me()
+        && serverTime(nu);
+    }
+
+    // Leave: remove only yourself (not the owner). Always records leftAt[me()] at server time.
+    function leaveLeftAtOk(old, nu) {
+      return 'leftAt' in nu
+        && nu.leftAt is map
+        && nu.leftAt.size() <= 100
+        && me() in nu.leftAt
+        && nu.leftAt[me()] == request.time
+        && ((!('leftAt' in old) && nu.leftAt.keys().hasOnly([me()]))
+            || ('leftAt' in old && old.leftAt is map && nu.leftAt.diff(old.leftAt).affectedKeys().hasOnly([me()])));
+    }
+
     function leaveOk(old, nu) {
-      return isMember(old) && me() != old.ownerUid
-        && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'pastUids', 'updatedAt', 'updatedBy'])
+      return isMember(old)
+        && old.deleted == false
+        && me() != old.ownerUid
+        && nu.diff(old).affectedKeys().hasOnly(['memberUids', 'pastUids', 'leftAt', 'updatedAt', 'updatedBy'])
+        && nu.memberUids is list && old.memberUids is list
         && nu.memberUids.toSet() == old.memberUids.toSet().difference([me()].toSet())
         && nu.memberUids.size() == old.memberUids.size() - 1
+        && nu.pastUids is list && old.pastUids is list
+        && nu.pastUids.size() <= 100
+        && nu.pastUids.size() <= old.pastUids.size() + 1
         && nu.pastUids.toSet() == old.pastUids.toSet().union([me()].toSet())
-        && nu.updatedBy == me() && serverTime(nu);
+        && leaveLeftAtOk(old, nu)
+        && nu.updatedBy == me()
+        && serverTime(nu);
+    }
+
+    function isValidGroupCreate(gid, d) {
+      return gid.matches('^[A-Za-z0-9_-]{16,64}$')
+        && hasRequiredFields(d, ['name', 'ownerUid', 'memberUids', 'pastUids', 'slots', 'claims',
+             'joins', 'inviteCode', 'deleted', 'updatedAt', 'updatedBy'])
+        && hasOnlyAllowedFields(d, ['name', 'type', 'simplify', 'whiteboard', 'tripStart', 'tripEnd',
+             'deleted', 'ownerUid', 'memberUids', 'pastUids', 'slots', 'claims', 'joins', 'inviteCode',
+             'createdAt', 'updatedAt', 'updatedBy'])
+        && groupFieldsOk(d)
+        && d.ownerUid == me()
+        && d.memberUids == [me()]
+        && d.pastUids == []
+        && d.slots == {}
+        && d.claims == {}
+        && d.joins == {}
+        && d.deleted == false
+        && d.updatedBy == me()
+        && serverTime(d);
     }
 
     match /groups2/{gid} {
       allow read: if isMember(resource.data);
-
-      allow create: if signedIn()
-        && request.resource.data.keys().hasAll(['name', 'ownerUid', 'memberUids', 'pastUids', 'slots', 'claims',
-             'joins', 'inviteCode', 'deleted', 'updatedAt', 'updatedBy'])
-        && request.resource.data.keys().hasOnly(['name', 'type', 'simplify', 'whiteboard', 'tripStart', 'tripEnd',
-             'deleted', 'ownerUid', 'memberUids', 'pastUids', 'slots', 'claims', 'joins', 'inviteCode',
-             'createdAt', 'updatedAt', 'updatedBy', 'slotOp', 'addOp'])
-        && validName(request.resource.data.name)
-        && request.resource.data.ownerUid == me()
-        && request.resource.data.memberUids == [me()]
-        && request.resource.data.pastUids == []
-        && request.resource.data.claims == {}
-        && request.resource.data.joins == {}
-        && request.resource.data.slots is map && request.resource.data.slots.size() <= 50
-        && request.resource.data.inviteCode is string && request.resource.data.inviteCode.size() >= 16
-        && request.resource.data.deleted == false
-        && request.resource.data.updatedBy == me() && serverTime(request.resource.data);
-
+      allow create: if signedIn() && isValidGroupCreate(gid, request.resource.data);
       allow update: if signedIn() && (
         groupJoinOk(resource.data, request.resource.data)
         || slotJoinOk(resource.data, request.resource.data)
         || memberEditOk(resource.data, request.resource.data)
-        || addFriendOk(resource.data, request.resource.data)
+        || resetInviteOk(resource.data, request.resource.data)
+        || addFriendOk(gid, resource.data, request.resource.data)
         || leaveOk(resource.data, request.resource.data));
-
       allow delete: if false;
 
-      // ---------------------------------------------------------------- items
-      function itemOk(g, gid, d) {
-        return d.kind in ['expense', 'payment']
-          && d.groupId == gid
-          && d.amount is int && d.amount > 0 && d.amount <= 1000000000000000
+      // Items (expenses and payments). grp(gid) is evaluated once per request to stay well under the 1,000-expression limit.
+      function intInRange(v, lo, hi) {
+        return v is int && v >= lo && v <= hi;
+      }
+
+      function strInRange(s, lo, hi) {
+        return s is string && s.size() >= lo && s.size() <= hi;
+      }
+
+      function optStr(s, maxLen) {
+        return s is string && s.size() <= maxLen;
+      }
+
+      function optMap(m, maxLen) {
+        return m is map && m.size() <= maxLen;
+      }
+
+      function validAmountEntry(e, ids) {
+        return e is map && e.size() == 2 && 'id' in e && 'amount' in e
+          && e.id is string && e.id in ids
+          && intInRange(e.amount, 0, 1000000000000000);
+      }
+
+      function validAmtList(list, ids) {
+        return list is list && list.size() >= 1 && list.size() <= 50
+          && validAmountEntry(list[0], ids);
+      }
+
+      function validPhotoEntry(p) {
+        return p is map && 'id' in p
+          && (p.size() == 1 || (p.size() == 2 && 'at' in p))
+          && validId(p.id)
+          && optStr(p.get('at', ''), 40);
+      }
+
+      function validPhotos(ps) {
+        return ps is list && ps.size() <= 3 && (ps.size() == 0 || validPhotoEntry(ps[0]));
+      }
+
+      function validReceipt(r) {
+        return r == null || (r is map
+          && r.keys().hasOnly(['v', 'items', 'service', 'tax', 'tax_label', 'discount', 'rounding', 'total'])
+          && intInRange(r.get('v', 1), 1, 10)
+          && r.items is list && r.items.size() <= 200
+          && optStr(r.get('tax_label', ''), 40)
+          && intInRange(r['service'], 0, 1000000000000000)
+          && intInRange(r.tax, 0, 1000000000000000)
+          && intInRange(r.discount, 0, 1000000000000000)
+          && intInRange(r.rounding, -1000000000000000, 1000000000000000)
+          && intInRange(r.total, 0, 1000000000000000));
+      }
+
+      function validInput(inp) {
+        return inp == null || (inp is map
+          && inp.keys().hasOnly(['method', 'inc', 'vals', 'payerMode', 'payerId', 'payAmts', 'with'])
+          && inp.get('method', 'equal') in ['equal', 'exact', 'percent', 'shares', 'adjust', 'receipt']
+          && inp.get('payerMode', 'single') in ['single', 'multi']
+          && optStr(inp.get('payerId', ''), 64)
+          && optMap(inp.get('inc', {}), 50)
+          && optMap(inp.get('vals', {}), 50)
+          && optMap(inp.get('payAmts', {}), 50)
+          && optMap(inp.get('with', {}), 50));
+      }
+
+      function itemCommonOk(g, gid, itemId, d, uid) {
+        return d.groupId == gid
+          && d.get('id', itemId) == itemId
+          && intInRange(d.amount, 1, 1000000000000000)
           && d.currency is string && d.currency.matches('^[A-Z]{3}$')
           && d.ids is list && d.ids.size() >= 1 && d.ids.size() <= 50
           && d.ids.toSet().difference(people(g)).size() == 0
           && d.deleted is bool
-          && d.updatedBy == me() && serverTime(d);
+          && strInRange(d.createdBy, 1, 64)
+          && d.updatedBy == uid
+          && d.updatedAt == request.time
+          && optStr(d.get('createdAt', ''), 40)
+          && validDateOrEmpty(d.get('date', ''))
+          && optStr(d.get('note', ''), 300)
+          && d.get('edited', false) is bool
+          && validPhotos(d.get('photos', []))
+          && (d.get('photoId', null) == null || validId(d.photoId));
+      }
+
+      function expenseOk(d) {
+        return d.keys().hasOnly(['id', 'groupId', 'kind', 'desc', 'category', 'amount', 'currency',
+             'date', 'note', 'payers', 'shares', 'ids', 'deleted', 'createdAt', 'createdBy', 'updatedAt',
+             'updatedBy', 'edited', 'repeat', 'repeatDay', 'photos', 'photoId', 'receipt', 'input'])
+          && strInRange(d.desc, 1, 120)
+          && optStr(d.get('category', ''), 16)
+          && validAmtList(d.payers, d.ids)
+          && validAmtList(d.shares, d.ids)
+          && d.get('repeat', 'none') in ['none', 'weekly', 'fortnightly', 'monthly', 'yearly']
+          && intInRange(d.get('repeatDay', 1), 1, 31)
+          && validReceipt(d.get('receipt', null))
+          && validInput(d.get('input', null));
+      }
+
+      function paymentOk(d) {
+        return d.keys().hasOnly(['id', 'groupId', 'kind', 'from', 'to', 'amount', 'currency',
+             'date', 'note', 'ids', 'deleted', 'createdAt', 'createdBy', 'updatedAt',
+             'updatedBy', 'edited', 'photos', 'photoId'])
+          && strInRange(d.from, 1, 64)
+          && strInRange(d.to, 1, 64)
+          && d.from != d.to
+          && d.ids.size() == 2
+          && d.from in d.ids
+          && d.to in d.ids;
+      }
+
+      function itemOk(g, gid, itemId, d, uid) {
+        return itemCommonOk(g, gid, itemId, d, uid)
+          && ((d.kind == 'expense' && expenseOk(d)) || (d.kind == 'payment' && paymentOk(d)));
+      }
+
+      function canCreateItem(g, gid, itemId, d, uid) {
+        return uid in g.memberUids
+          && g.deleted == false
+          && validId(itemId)
+          && !(itemId in ['constructor', '__proto__', 'prototype'])
+          && d.createdBy == uid
+          && itemOk(g, gid, itemId, d, uid);
+      }
+
+      function canUpdateItem(g, gid, itemId, old, nu, uid) {
+        return uid in g.memberUids
+          && g.deleted == false
+          && nu.createdBy == old.createdBy
+          && nu.kind == old.kind
+          && nu.groupId == old.groupId
+          && nu.get('createdAt', null) == old.get('createdAt', null)
+          && itemOk(g, gid, itemId, nu, uid);
       }
 
       match /items/{itemId} {
-        allow read: if isMember(grp(gid));
-        allow create: if isMember(grp(gid)) && itemId.size() <= 64
-          && itemOk(grp(gid), gid, request.resource.data)
-          && request.resource.data.createdBy == me();
-        allow update: if isMember(grp(gid))
-          && itemOk(grp(gid), gid, request.resource.data)
-          && request.resource.data.createdBy == resource.data.createdBy
-          && request.resource.data.kind == resource.data.kind;
+        allow read: if grpExists(gid) && isMember(grp(gid));
+        allow create: if signedIn() && grpExists(gid)
+          && canCreateItem(grp(gid), gid, itemId, request.resource.data, request.auth.uid);
+        allow update: if signedIn() && grpExists(gid)
+          && canUpdateItem(grp(gid), gid, itemId, resource.data, request.resource.data, request.auth.uid);
         allow delete: if false;
       }
 
-      // Photos of expenses and payments: small WebP/JPEG, members only.
-      // 2.2: members may delete them (removed from an item, item deleted, or older than 12 months),
-      // so the free 1 GiB is not filled by photos nobody can see any more.
+      // Photos of expenses and payments (immutable WebP/JPEG/PNG data URLs; members may delete)
+      function canCreatePhoto(g, photoId, d, uid) {
+        return uid in g.memberUids
+          && g.deleted == false
+          && validId(photoId)
+          && !(photoId in ['constructor', '__proto__', 'prototype'])
+          && d.keys().hasOnly(['data', 'itemId', 'by', 'updatedAt'])
+          && d.by == uid
+          && validId(d.itemId)
+          && !(d.itemId in ['constructor', '__proto__', 'prototype'])
+          && d.data is string && d.data.size() >= 30 && d.data.size() <= 250000
+          && d.data.matches('^data:image/(webp|jpeg|png);base64,[A-Za-z0-9+/]+=*$')
+          && (d.updatedAt == request.time || optStr(d.updatedAt, 40));
+      }
+
       match /photos/{photoId} {
-        allow read: if isMember(grp(gid));
-        allow create, update: if isMember(grp(gid))
-          && request.resource.data.data is string
-          && request.resource.data.data.size() < 900000;
-        allow delete: if isMember(grp(gid));
+        allow read: if grpExists(gid) && isMember(grp(gid));
+        allow create: if signedIn() && grpExists(gid)
+          && canCreatePhoto(grp(gid), photoId, request.resource.data, request.auth.uid);
+        allow update: if false;
+        allow delete: if grpExists(gid) && isMember(grp(gid));
       }
     }
 
-    // ------------------------------------------------------------------ app version gate
+    // Intentional public app version gate (set in the Firebase console only)
     match /meta/app {
       allow read: if true;
-      allow write: if false; // set in the Firebase console only
+      allow write: if false;
     }
 
-    // ------------------------------------------------------------------ 1.x data, read-only
-    // On switch day 1.x groups can be read (for the guided move) but no longer changed.
+    // Legacy 1.x groups, read-only for members
     match /groups/{groupId} {
       allow read: if signedIn() && me() in resource.data.memberUids;
       allow write: if false;
       match /{sub=**} {
-        allow read: if signedIn() && me() in get(/databases/$(database)/documents/groups/$(groupId)).data.memberUids;
+        allow read: if signedIn()
+          && exists(/databases/$(database)/documents/groups/$(groupId))
+          && me() in get(/databases/$(database)/documents/groups/$(groupId)).data.memberUids;
         allow write: if false;
       }
+    }
+
+    // Default deny for everything else
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
