@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -642,6 +642,110 @@ test('applyGroupDefault and cleanGroupDefaults handle methods, presets, stale en
 test('UX contracts for Friend Detail, filters, Duplicate expense, settled drawer, and Default split', () => {
   const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
   for (const token of ['#/friend/', 'settled-box', 'dup-expense', 'g-def-split', 'aria-pressed', 'gf-clear', 'af-clear']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
+});
+
+test('totalsBreakdown aggregates integer amounts, converts currencies, handles missing rates and hostile inputs', () => {
+  const expenses = [
+    { amount: 300000, currency: 'IDR', category: '🍽️', payers: [{ id: A, amount: 300000 }], shares: [{ id: A, amount: 100000 }, { id: B, amount: 200000 }] },
+    { amount: 1000, currency: 'SGD', category: '🛵', payers: [{ id: B, amount: 1000 }], shares: [{ id: A, amount: 500 }, { id: B, amount: 500 }] },
+    null,
+    { amount: 'bad', currency: 'IDR', category: '', payers: [null, { id: '', amount: 5 }], shares: [{ id: C, amount: 0 }] },
+  ];
+  const convFn = (amt, cur) => (cur === 'SGD' ? { ok: true, data: amt * 120 } : { ok: true, data: amt });
+  const r = totalsBreakdown(expenses, { me: A, currency: 'IDR', convFn });
+  assert.equal(r.ok, true);
+  assert.equal(r.spent, 420000);
+  assert.equal(r.paid, 300000);
+  assert.equal(r.share, 160000);
+  assert.equal(r.count, 3);
+  assert.deepEqual(r.byCat, [['🍽️', 300000], ['🛵', 120000], ['📦', 0]]);
+  assert.deepEqual(r.byMember, [
+    { id: B, paid: 120000, share: 260000 },
+    { id: A, paid: 300000, share: 160000 },
+  ]);
+
+  const miss = totalsBreakdown(expenses, { me: A, currency: 'IDR', convFn: (_, cur) => (cur === 'SGD' ? { ok: false, error: 'rate:SGD' } : { ok: true, data: 0 }) });
+  assert.deepEqual(miss, { ok: false, error: 'rate:SGD' });
+
+  const empty = totalsBreakdown(null, { me: A, currency: 'IDR' });
+  assert.deepEqual(empty, { ok: true, error: '', currency: 'IDR', spent: 0, share: 0, paid: 0, count: 0, byCat: [], byMember: [] });
+});
+
+test('splitSettledFriends keeps zero-history and balance-error friends active', () => {
+  const people = [{ id: 'owed' }, { id: 'settled' }, { id: 'fresh' }, { id: 'err' }, { id: 'multiZero' }];
+  const status = {
+    owed: { ok: true, hasItems: true, nets: { IDR: 5000 } },
+    settled: { ok: true, hasItems: true, nets: { IDR: 0 } },
+    fresh: { ok: true, hasItems: false, nets: {} },
+    err: { ok: false, hasItems: true, nets: {} },
+    multiZero: { ok: true, hasItems: true, nets: { IDR: 0, SGD: 0 } },
+  };
+  const { active, settled } = splitSettledFriends(people, (p) => status[p.id]);
+  assert.deepEqual(active.map((p) => p.id), ['owed', 'fresh', 'err']);
+  assert.deepEqual(settled.map((p) => p.id), ['settled', 'multiZero']);
+  assert.deepEqual(splitSettledFriends(null, () => ({})), { active: [], settled: [] });
+});
+
+test('filterSearchItems supports filter-only queries and text matching safely', () => {
+  const items = [
+    { kind: 'e', groupId: 'g1', e: { id: 'e1', category: '🍽️', desc: 'Ramen' } },
+    { kind: 'e', groupId: 'g2', e: { id: 'e2', category: '🛵', desc: 'Taxi' } },
+    { kind: 'p', groupId: 'g1', p: { id: 'p1', note: 'Bank transfer' } },
+    null,
+  ];
+  const getText = (it) => (it.kind === 'e' ? `${it.e.desc}` : `payment ${it.p.note}`);
+  const ids = (arr) => arr.map((x) => (x.kind === 'e' ? x.e.id : x.p.id));
+  assert.deepEqual(ids(filterSearchItems(items, { kind: 'p', getText })), ['p1']);
+  assert.deepEqual(ids(filterSearchItems(items, { groupId: 'g1', getText })), ['e1', 'p1']);
+  assert.deepEqual(ids(filterSearchItems(items, { cat: '🛵', getText })), ['e2']);
+  assert.deepEqual(ids(filterSearchItems(items, { q: '  RAMEN ', groupId: 'g1', cat: '🍽️', getText })), ['e1']);
+  assert.deepEqual(ids(filterSearchItems(items, { kind: 'p', cat: '🍽️', getText })), []);
+  assert.deepEqual(filterSearchItems(items, { q: 'ramen' }), []);
+  assert.deepEqual(filterSearchItems('bad', { q: 'x', getText }), []);
+});
+
+test('unreadActivityCount ignores own edits, events, and invalid or missing seenAt', () => {
+  const feed = [
+    { kind: 'expense', actor: B, ts: '2026-12-28T10:00:00Z' },
+    { kind: 'payment', actor: C, ts: '2026-12-28T11:00:00Z' },
+    { kind: 'expense', actor: A, ts: '2026-12-28T12:00:00Z' },
+    { kind: 'event', actor: B, ts: '2026-12-28T13:00:00Z' },
+    { kind: 'expense', actor: B, ts: '2026-12-27T09:00:00Z' },
+    { kind: 'expense', actor: '', ts: '2026-12-28T14:00:00Z' },
+    null,
+  ];
+  assert.equal(unreadActivityCount(feed, A, '2026-12-28T09:00:00Z'), 2);
+  assert.equal(unreadActivityCount(feed, A, '2026-12-28T10:00:00Z'), 1);
+  assert.equal(unreadActivityCount(feed, A, '2026-12-28T15:00:00Z'), 0);
+  assert.equal(unreadActivityCount(feed, A, ''), 0);
+  assert.equal(unreadActivityCount(feed, A, 'not-a-date'), 0);
+  assert.equal(unreadActivityCount(feed, '', '2026-12-28T09:00:00Z'), 0);
+});
+
+test('recentTemplates deduplicates by desc+category, excludes deleted/other groups, and caps at limit', () => {
+  const exps = [
+    { id: '1', groupId: 'g1', desc: 'Dinner', category: '🍽️', date: '2026-12-20', createdAt: '2026-12-20T01:00:00Z' },
+    { id: '2', groupId: 'g1', desc: ' dinner ', category: '🍽️', date: '2026-12-25', createdAt: '2026-12-25T01:00:00Z' },
+    { id: '3', groupId: 'g1', desc: 'Coffee', category: '🥤', date: '2026-12-24', createdAt: '2026-12-24T01:00:00Z' },
+    { id: '4', groupId: 'g1', desc: 'Taxi', category: '🛵', date: '2026-12-23', createdAt: '2026-12-23T01:00:00Z' },
+    { id: '5', groupId: 'g1', desc: 'Hotel', category: '🏠', date: '2026-12-22', createdAt: '2026-12-22T01:00:00Z' },
+    { id: '6', groupId: 'g1', desc: 'Snacks', category: '🍽️', date: '2026-12-21', createdAt: '2026-12-21T01:00:00Z' },
+    { id: '7', groupId: 'g1', desc: 'Ghost', category: '🧾', deleted: true, date: '2026-12-28', createdAt: '2026-12-28T01:00:00Z' },
+    { id: '8', groupId: 'g2', desc: 'Other', category: '🧾', date: '2026-12-28', createdAt: '2026-12-28T01:00:00Z' },
+    { id: '9', groupId: 'g1', desc: '   ', category: '🧾', date: '2026-12-28', createdAt: '2026-12-28T01:00:00Z' },
+  ];
+  assert.deepEqual(recentTemplates(exps, 'g1').map((e) => e.id), ['2', '3', '4', '5']);
+  assert.deepEqual(recentTemplates(exps, 'g2').map((e) => e.id), ['8']);
+  assert.deepEqual(recentTemplates(exps, '', 4), []);
+  assert.deepEqual(recentTemplates(null, 'g1', 4), []);
+});
+
+test('UX contracts for Totals FX/member breakdown, Settled friends, Search filters, unread dot, and Quick fill', () => {
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  for (const token of ['tot-conv', 'By member', 'settled-friends', 'sf-kind', 'sf-clear', 'search-clear', 'tab-dot', 'act-new', 'x-tpl', 'Quick fill']) {
     assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
   }
   assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');

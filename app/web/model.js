@@ -667,3 +667,107 @@ export function cleanGroupDefaults(defaults, liveGroupIds, presets) {
   return out;
 }
 
+// Totals breakdown, settled friends, search filters, unread activity, and quick-fill templates
+/** Aggregate expense totals by category and member in integer minor units, converting currencies via convFn when given. */
+export function totalsBreakdown(expenses, { me = '', currency = '', convFn = null } = {}) {
+  const toTarget = (amt, fromCur) => {
+    if (!Number.isSafeInteger(amt)) return { ok: true, data: 0 };
+    if (!convFn || fromCur === currency) return { ok: true, data: amt };
+    return convFn(amt, fromCur);
+  };
+  let spent = 0, share = 0, paid = 0, count = 0;
+  const byCat = Object.create(null);
+  const byMem = Object.create(null);
+  const mem = (id) => (byMem[id] ||= { id, paid: 0, share: 0 });
+  for (const e of Array.isArray(expenses) ? expenses : []) {
+    if (!isObj(e)) continue;
+    const fromCur = sStr(e.currency);
+    const cAmt = toTarget(e.amount, fromCur);
+    if (!cAmt?.ok) return { ok: false, error: cAmt?.error || 'Could not convert.' };
+    spent += cAmt.data;
+    count += 1;
+    const cat = typeof e.category === 'string' && e.category ? e.category : '📦';
+    byCat[cat] = (byCat[cat] || 0) + cAmt.data;
+    for (const a of Array.isArray(e.payers) ? e.payers : []) {
+      if (!isObj(a) || typeof a.id !== 'string' || !a.id) continue;
+      const cv = toTarget(a.amount, fromCur);
+      if (!cv?.ok) return { ok: false, error: cv?.error || 'Could not convert.' };
+      mem(a.id).paid += cv.data;
+      if (a.id === me) paid += cv.data;
+    }
+    for (const a of Array.isArray(e.shares) ? e.shares : []) {
+      if (!isObj(a) || typeof a.id !== 'string' || !a.id) continue;
+      const cv = toTarget(a.amount, fromCur);
+      if (!cv?.ok) return { ok: false, error: cv?.error || 'Could not convert.' };
+      mem(a.id).share += cv.data;
+      if (a.id === me) share += cv.data;
+    }
+  }
+  const byCatList = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+  const byMember = Object.values(byMem)
+    .filter((m) => m.share !== 0 || m.paid !== 0)
+    .sort((a, b) => b.share - a.share || b.paid - a.paid || (a.id === me ? -1 : b.id === me ? 1 : a.id.localeCompare(b.id)));
+  return { ok: true, error: '', currency, spent, share, paid, count, byCat: byCatList, byMember };
+}
+
+/** Partition friends into active vs settled; zero-history and balance-error friends stay active. */
+export function splitSettledFriends(people, getStatus) {
+  const active = [], settled = [];
+  for (const p of Array.isArray(people) ? people : []) {
+    const s = getStatus(p);
+    const nets = isObj(s?.nets) ? Object.values(s.nets) : [];
+    const done = s?.ok === true && s?.hasItems === true && nets.every((v) => v === 0);
+    (done ? settled : active).push(p);
+  }
+  return { active, settled };
+}
+
+/** Filter search items by text query plus kind ('all' | 'e' | 'p'), groupId, and category. */
+export function filterSearchItems(items, { q = '', kind = 'all', groupId = '', cat = '', getText = null } = {}) {
+  const needle = typeof q === 'string' ? q.trim().toLowerCase() : '';
+  const k = kind === 'e' || kind === 'p' ? kind : 'all';
+  const gid = typeof groupId === 'string' ? groupId : '';
+  const c = typeof cat === 'string' ? cat : '';
+  return (Array.isArray(items) ? items : []).filter((it) => {
+    if (!isObj(it)) return false;
+    if (k !== 'all' && it.kind !== k) return false;
+    if (gid && it.groupId !== gid) return false;
+    if (c && (it.kind !== 'e' || it.e?.category !== c)) return false;
+    if (needle) {
+      if (typeof getText !== 'function') return false;
+      if (!String(getText(it) ?? '').toLowerCase().includes(needle)) return false;
+    }
+    return true;
+  });
+}
+
+/** Count non-self expense/payment activity entries newer than seenAt ISO timestamp. */
+export function unreadActivityCount(feed, me, seenAt) {
+  const cutoff = typeof seenAt === 'string' && seenAt ? Date.parse(seenAt) : NaN;
+  if (!me || Number.isNaN(cutoff)) return 0;
+  let count = 0;
+  for (const a of Array.isArray(feed) ? feed : []) {
+    if (!isObj(a) || (a.kind !== 'expense' && a.kind !== 'payment')) continue;
+    if (typeof a.actor !== 'string' || !a.actor || a.actor === me) continue;
+    if ((Date.parse(a.ts) || 0) > cutoff) count += 1;
+  }
+  return count;
+}
+
+/** Up to `limit` newest unique non-deleted expenses in groupId, deduplicated by lowercased desc + category. */
+export function recentTemplates(expenses, groupId, limit = 4) {
+  if (!groupId || limit <= 0) return [];
+  const rows = (Array.isArray(expenses) ? expenses : [])
+    .filter((e) => isObj(e) && !e.deleted && e.groupId === groupId && typeof e.desc === 'string' && e.desc.trim())
+    .sort((a, b) => (sStr(b.date) + sStr(b.createdAt)).localeCompare(sStr(a.date) + sStr(a.createdAt)));
+  const seen = new Set();
+  const out = [];
+  for (const e of rows) {
+    const key = `${e.desc.trim().toLowerCase()}|${sStr(e.category)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(e);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
