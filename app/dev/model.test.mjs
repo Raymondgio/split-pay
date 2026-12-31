@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -748,6 +748,28 @@ test('UX contracts for Totals FX/member breakdown, Settled friends, Search filte
   for (const token of ['tot-conv', 'By member', 'settled-friends', 'sf-kind', 'sf-clear', 'search-clear', 'tab-dot', 'act-new', 'x-tpl', 'Quick fill']) {
     assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
   }
+  assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
+});
+
+test('activeGroupFilterCount handles empty, invalid, single, and combined group filters', () => {
+  assert.equal(activeGroupFilterCount(undefined), 0);
+  assert.equal(activeGroupFilterCount(null), 0);
+  assert.equal(activeGroupFilterCount(42), 0);
+  assert.equal(activeGroupFilterCount({ mode: 'all', cat: '' }), 0);
+  assert.equal(activeGroupFilterCount({ mode: 'bogus', cat: '   ' }), 0);
+  assert.equal(activeGroupFilterCount({ mode: 'paid', cat: '' }), 1);
+  assert.equal(activeGroupFilterCount({ mode: 'all', cat: '🍽️' }), 1);
+  assert.equal(activeGroupFilterCount({ mode: 'involved', cat: '🍽️' }), 2);
+  assert.equal(activeGroupFilterCount({ mode: 'payments', cat: '🥤' }), 2);
+});
+
+test('UX contracts for compact Group layout, collapsible balances, and strict 1-row bar', () => {
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const cssSrc = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
+  for (const token of ['gbal-toggle', 'gsum-lines', 'gbar', 'group-filter-sheet', 'group-more-sheet', 'gfilt-bar', 'gmore-open', 'gfilter-open', 'gsheet-close', 'aria-pressed', 'gf-clear']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.match(cssSrc, /\.gbar\s*\{[^}]*flex-wrap:\s*nowrap/);
   assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
 });
 

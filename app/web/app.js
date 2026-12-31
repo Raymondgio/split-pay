@@ -5,11 +5,11 @@ import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signO
   markLocalPhoto, clearLocalSyncStorage } from './sync.js';
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed,
   esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats, sumFor, csvCell, isSafePhotoData,
-  friendItems, filterGroupItems, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults,
+  friendItems, filterGroupItems, activeGroupFilterCount, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults,
   totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates } from './model.js';
 
 // Constants
-const APP_VERSION = '2.4.9';
+const APP_VERSION = '2.4.10';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -26,6 +26,9 @@ const I = {
   gear: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>',
   plus: '<svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
   search: '<svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>',
+  note: '<svg class="i" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>',
+  share: '<svg class="i" viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg>',
+  download: '<svg class="i" viewBox="0 0 24 24"><path d="M12 4v12M8 12l4 4 4-4"/><path d="M5 20h14"/></svg>',
   groups: '<svg class="i" viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><circle cx="17" cy="10" r="2.3"/><path d="M3 19c0-3.5 2.7-5 6-5s6 2 6 5M15.5 14.2c3 0 5.5 1.6 5.5 4.3"/></svg>',
   friends: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c0-3.5 3-6 7-6s7 2.5 7 6"/></svg>',
   activity: '<svg class="i" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>',
@@ -40,7 +43,7 @@ let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so 
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, conv: {},
   auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
   join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null,
-  gf: {}, af: { mode: 'all', gid: '' }, settledOpen: false,
+  gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false,
   sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false };
 const $app = document.getElementById('app');
 
@@ -53,7 +56,7 @@ function softRender() {
   const h = location.hash;
   // Don't redraw under someone typing. A select that just changed doesn't count, so picks like "This is…" show at once.
   const typing = document.activeElement?.matches?.('textarea, input:not([type=checkbox]):not([type=radio])');
-  const busy = (/^#\/(expense|payment|new-group)/.test(h) && !/\/view$/.test(h)) || /\/wb$/.test(h) || typing || !!ui.modal;
+  const busy = (/^#\/(expense|payment|new-group)/.test(h) && !/\/view$/.test(h)) || /\/wb$/.test(h) || typing || !!ui.modal || !!ui.gSheet;
   if (!busy) render();
 }
 
@@ -64,6 +67,7 @@ function migrate(s) {
   s.settings.presets ||= [];
   s.settings.rates ||= {};
   s.settings.groupDefaults = cleanPlainMap(s.settings.groupDefaults);
+  s.settings.balMin = cleanPlainMap(s.settings.balMin);
   s.settings.activitySeenAt = typeof s.settings.activitySeenAt === 'string' ? s.settings.activitySeenAt : '';
   s.settings.lock ??= null;
   s.people ||= []; s.groups ||= []; s.expenses ||= []; s.payments ||= []; s.activity ||= [];
@@ -388,6 +392,48 @@ const itemsOf = (filter) => [
   ...S.payments.filter((p) => !p.deleted && filter(p, 'p')).map((p) => ({ kind: 'p', date: sStr(p.date), at: sStr(p.createdAt), groupId: p.groupId, p })),
 ].sort((a, b) => (b.date + b.at).localeCompare(a.date + a.at));
 
+function vGroupFilterSheet(g, cats, f, fCount, matchCount) {
+  const chip = (k, label) => `<button type="button" class="chip" data-act="gf-mode" data-gid="${esc(g.id)}" data-m="${k}" aria-pressed="${f.mode === k}">${label}</button>`;
+  const catOpts = f.cat && !cats.includes(f.cat) ? [f.cat, ...cats] : cats;
+  return `<dialog id="group-filter-sheet" class="psheet form-sheet" data-modal="gfilter" closedby="any" aria-labelledby="gfilter-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="gfilter-title">Filter items</h1>
+      ${fCount > 0
+        ? `<button type="button" class="act" data-act="gf-clear" data-gid="${esc(g.id)}" style="color:var(--muted)">Reset</button>`
+        : `<button type="button" class="act" data-act="gsheet-close" style="color:var(--muted)">Close</button>`}</div>
+    <div class="lbl gf-sheet-lbl">Show</div>
+    <div class="chips wrap" style="margin:0" role="group" aria-label="Filter group items">${chip('all', 'All')}${chip('involved', 'Involved')}${chip('paid', 'Paid by me')}${chip('payments', 'Payments')}</div>
+    ${cats.length >= 2 || f.cat
+      ? `<label class="lbl gf-sheet-lbl" for="gf-cat-sel">Category</label><select id="gf-cat-sel" class="input" data-in="gf-cat" data-gid="${esc(g.id)}"><option value="">All categories</option>${catOpts.map((c) => opt(c, `${c} ${catName(c)}`, f.cat)).join('')}</select>`
+      : ''}
+    <button type="button" class="btn" data-act="gsheet-close" autofocus>Show ${matchCount} ${matchCount === 1 ? 'item' : 'items'}</button>
+  </dialog>`;
+}
+
+function vGroupMoreSheet(g) {
+  return `<dialog id="group-more-sheet" class="psheet" data-modal="gmore" closedby="any" aria-labelledby="gmore-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="gmore-title">${esc(groupTitle(g))}</h1><button type="button" class="act" data-act="gsheet-close" style="color:var(--muted)">Close</button></div>
+    <div class="payer-list">
+      <button type="button" class="person payer-opt" data-act="go" data-to="#/g/${esc(g.id)}/wb" autofocus>
+        <span class="gmenu-ic" aria-hidden="true">${I.note}</span>
+        <div class="n">Whiteboard<small>Shared group notes</small></div>
+        <span class="row-chev" aria-hidden="true">›</span>
+      </button>
+      <button type="button" class="person payer-opt" data-act="share-summary" data-gid="${esc(g.id)}">
+        <span class="gmenu-ic" aria-hidden="true">${I.share}</span>
+        <div class="n">Share summary<small>Copy or share balances to WhatsApp</small></div>
+        <span class="row-chev" aria-hidden="true">›</span>
+      </button>
+      <button type="button" class="person payer-opt" data-act="export-csv" data-gid="${esc(g.id)}">
+        <span class="gmenu-ic" aria-hidden="true">${I.download}</span>
+        <div class="n">Export CSV<small>Download expenses as a spreadsheet</small></div>
+        <span class="row-chev" aria-hidden="true">›</span>
+      </button>
+    </div>
+  </dialog>`;
+}
+
 function vGroup(g) {
   const res = groupBalResult(g);
   const bal = res.ok ? res.data : [];
@@ -395,17 +441,29 @@ function vGroup(g) {
   const nets = myNets(bal);
   const items = itemsOf((x) => x.groupId === g.id);
   const f = ui.gf[g.id] || { mode: 'all', cat: '' };
+  const fCount = activeGroupFilterCount(f);
   const cats = [...new Set(items.filter((x) => x.kind === 'e' && typeof x.e.category === 'string' && x.e.category).map((x) => x.e.category))];
   const filtered = filterGroupItems(items, S.me, f);
   const netKeys = Object.keys(nets).filter((c) => nets[c] !== 0);
+  const balMin = Boolean(S.settings.balMin && Object.hasOwn(S.settings.balMin, g.id) && S.settings.balMin[g.id]);
+  const netHtml = netKeys.length
+    ? netKeys.map((c) => `<b class="${nets[c] > 0 ? 'pos' : 'neg'}">${nets[c] > 0 ? 'You are owed' : 'You owe'} ${fmt(nets[c], c)}</b>`).join('')
+    : '<b>You are settled up</b>';
   const sum = !res.ok ? `<div class="banner warn">Balances could not be calculated: ${esc(res.error)}</div>`
-    : !items.length ? '' : `<div class="sum">${netKeys.length
-      ? netKeys.map((c) => `<b class="${nets[c] > 0 ? 'pos' : 'neg'}">${nets[c] > 0 ? 'You are owed' : 'You owe'} ${fmt(nets[c], c)}</b>`).join('')
-      : '<b>You are settled up</b>'}${lines.map((l) => `<div>${l.amount > 0 ? debtText(l.other, S.me, l.amount, l.cur) : debtText(S.me, l.other, -l.amount, l.cur)}</div>`).join('')}</div>`;
-  const chip = (k, label) => `<button type="button" class="chip" data-act="gf-mode" data-gid="${esc(g.id)}" data-m="${k}" aria-pressed="${f.mode === k}">${label}</button>`;
-  const catSel = cats.length >= 2 || f.cat
-    ? `<select class="filter-sel${f.cat ? ' active' : ''}" data-in="gf-cat" data-gid="${esc(g.id)}" aria-label="Filter by category"><option value="">All categories</option>${(f.cat && !cats.includes(f.cat) ? [f.cat, ...cats] : cats).map((c) => opt(c, `${c} ${catName(c)}`, f.cat)).join('')}</select>` : '';
-  const filterBar = items.length ? `<div class="chips" role="group" aria-label="Filter group items">${chip('all', 'All')}${chip('involved', 'Involved')}${chip('paid', 'Paid by me')}${chip('payments', 'Payments')}${catSel}</div>` : '';
+    : !items.length ? ''
+    : `<div class="gsum"><div class="gsum-top">${lines.length
+      ? `<button type="button" class="gsum-toggle" data-act="gbal-toggle" data-gid="${esc(g.id)}" aria-expanded="${!balMin}" aria-controls="gsum-lines"><span class="gsum-head">${netHtml}</span><span class="gsum-meta">${lines.length} ${lines.length === 1 ? 'balance' : 'balances'}</span></button>`
+      : `<div class="gsum-head">${netHtml}</div>`}
+      <button type="button" class="chip pri gsum-btn" data-act="go" data-to="#/g/${esc(g.id)}/bal">Settle up</button></div>
+      ${lines.length ? `<div id="gsum-lines" class="gsum-lines"${balMin ? ' hidden' : ''}>${lines.map((l) => `<div>${l.amount > 0 ? debtText(l.other, S.me, l.amount, l.cur) : debtText(S.me, l.other, -l.amount, l.cur)}</div>`).join('')}</div>` : ''}</div>`;
+  const modeNames = { involved: 'Involved', paid: 'Paid by me', payments: 'Payments' };
+  const fParts = [];
+  if (Object.hasOwn(modeNames, f.mode)) fParts.push(modeNames[f.mode]);
+  if (typeof f.cat === 'string' && f.cat.trim()) fParts.push(`${f.cat} ${catName(f.cat)}`);
+  const fSummary = fParts.join(' · ');
+  const activeFiltBar = items.length && fCount > 0
+    ? `<div class="gfilt-bar"><button type="button" class="gfilt-pill" data-act="gfilter-open" data-gid="${esc(g.id)}">${esc(fSummary)} (${filtered.length})</button><button type="button" class="gfilt-clear" data-act="gf-clear" data-gid="${esc(g.id)}">Clear ×</button></div>`
+    : '';
   let lastMonth = '';
   const list = filtered.map((it) => {
     const dt = safeDate(it.date);
@@ -418,22 +476,24 @@ function vGroup(g) {
     : list || `<div class="empty"><b>No items match this filter</b>Try switching back to All or clearing the category.<div style="margin-top:14px"><button type="button" class="chip" data-act="gf-clear" data-gid="${esc(g.id)}">Clear filter</button></div></div>`;
   const pend = g.memberIds.filter((id) => person(id).slot).length;
   const sub = `${peopleCount(g.memberIds.length)}${pend ? ` (${pend} pending)` : ''} · ${esc(g.type)}${tripText(g)}`;
-  return `<div class="page"><div class="top"><button class="icon-btn" data-act="go" data-to="#/" aria-label="Back">${I.back}</button><span></span>
-      <button class="icon-btn right" data-act="go" data-to="#/g/${esc(g.id)}/set" aria-label="Group settings">${I.gear}</button></div>
-    <h2 class="title">${esc(groupTitle(g))}</h2><div class="mut">${sub}</div>
+  return `<div class="page"><div class="top gtop">
+      <button type="button" class="icon-btn" data-act="go" data-to="#/" aria-label="Back">${I.back}</button>
+      <div class="gtop-head"><h2 class="title gtop-title">${esc(groupTitle(g))}</h2><div class="gtop-sub">${sub}</div></div>
+      <button type="button" class="icon-btn right" data-act="go" data-to="#/g/${esc(g.id)}/set" aria-label="Group settings">${I.gear}</button></div>
     ${verifyBanner()}
     ${g.memberUids.length === 1 ? `<div class="card center" style="margin-top:12px"><b>You're the only one here!</b>
       <button class="btn" style="margin-top:12px" data-act="go" data-to="#/g/${esc(g.id)}/add">+ Add group members</button>
       <button class="btn ghost" style="margin-top:10px" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button></div>` : ''}
     ${sum}
-    <div class="chips wrap"><button class="chip pri" data-act="go" data-to="#/g/${esc(g.id)}/bal">Settle up</button>
-      <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/bal">Balances</button>
-      <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/totals">Totals</button>
-      <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/wb">Whiteboard</button>
-      <button class="chip" data-act="share-summary" data-gid="${esc(g.id)}">Share</button>
-      <button class="chip" data-act="export-csv" data-gid="${esc(g.id)}">Export</button></div>
-    ${filterBar}
-    ${listHtml}
+    <div class="gbar" role="toolbar" aria-label="Group actions">
+      <button type="button" class="gbtn" data-act="go" data-to="#/g/${esc(g.id)}/bal">Balances</button>
+      <button type="button" class="gbtn" data-act="go" data-to="#/g/${esc(g.id)}/totals">Totals</button>
+      ${items.length ? `<button type="button" class="gbtn${fCount ? ' active' : ''}" data-act="gfilter-open" data-gid="${esc(g.id)}">${fCount ? `Filter · ${fCount}` : 'Filter'}</button>` : ''}
+      <button type="button" class="gbtn" data-act="gmore-open" data-gid="${esc(g.id)}">More ▾</button>
+    </div>
+    ${activeFiltBar}
+    <div class="gpage-list">${listHtml}</div>
+    ${ui.gSheet === 'more' ? vGroupMoreSheet(g) : ui.gSheet === 'filter' && items.length ? vGroupFilterSheet(g, cats, f, fCount, filtered.length) : ''}
     </div>${fab(g.id)}${tabs('groups')}`;
 }
 
@@ -1561,12 +1621,14 @@ function mountModal() {
   const kind = dlg.dataset.modal;
   dlg.addEventListener('close', () => {
     const open = (kind === 'payer' && ui.payerSheet) || (kind === 'person' && ui.personSheet)
+      || (kind === 'gmore' && ui.gSheet === 'more') || (kind === 'gfilter' && ui.gSheet === 'filter')
       || (kind === 'scan' && ui.scanSheet) || (kind === 'receipt' && ui.rs) || (kind === 'pin-off' && ui.pinOff)
       || (kind === 'confirm' && ui.modal?.kind === 'confirm') || (kind === 'prompt' && ui.modal?.kind === 'prompt')
       || (kind === 'viewer' && ui.viewer);
     if (!open) return;
     if (kind === 'payer') ui.payerSheet = false;
     else if (kind === 'person') ui.personSheet = null;
+    else if (kind === 'gmore' || kind === 'gfilter') ui.gSheet = null;
     else if (kind === 'scan') ui.scanSheet = false;
     else if (kind === 'receipt') ui.rs = null;
     else if (kind === 'pin-off') ui.pinOff = null;
@@ -1689,7 +1751,7 @@ window.addEventListener('hashchange', (ev) => {
     const staleModal = ui.modal;
     ui.modal = null;
     if (staleModal) staleModal.resolve(staleModal.kind === 'prompt' ? null : false);
-    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null;
+    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null; ui.gSheet = null;
     if (!/\/add$/.test(location.hash)) ui.amQ = '';
     if (!invitedHash()) ui.join = null;
     if (ui.draft?.id && /^#\/(expense|payment)\/view$/.test(location.hash)) {
@@ -1842,7 +1904,7 @@ function resetUiTransient() {
   const stale = ui.modal;
   ui.modal = null;
   if (stale) stale.resolve(stale.kind === 'prompt' ? null : false);
-  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, gf: {}, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, locked: false, pinBusy: false });
+  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, locked: false, pinBusy: false });
 }
 /** Someone logged in: their own (empty or saved) view on this phone. */
 function onAccount(uid) {
@@ -1896,7 +1958,7 @@ async function doSignOut() {
 // Actions
 async function afterUnlock() { ui.locked = false; render(); }
 const actions = {
-  go: (d) => go(d.to),
+  go: (d) => { ui.gSheet = null; go(d.to); },
   back,
   'modal-ok': () => {
     const m = ui.modal;
@@ -2223,6 +2285,7 @@ const actions = {
   'toggle-simplify': async (d) => { const g = group(d.gid); g.simplify = !g.simplify; g.updatedAt = nowIso(); await commit(); toast(g.simplify ? 'Simplify debts turned on' : 'Simplify debts turned off'); },
   'toggle-conv': (d) => { ui.conv[d.gid] = !ui.conv[d.gid]; render(); },
   'share-summary': (d) => {
+    if (ui.gSheet) { ui.gSheet = null; render(); }
     const g = group(d.gid);
     const res = groupBalResult(g);
     if (!res.ok) return toast('Balances could not be calculated: ' + res.error);
@@ -2238,6 +2301,7 @@ const actions = {
     if (r === 'downloaded') toast('Picture saved to Downloads');
   },
   'export-csv': async (d) => {
+    if (ui.gSheet) { ui.gSheet = null; render(); }
     const g = group(d.gid);
     if (!hasItems(g)) return toast('Nothing to export yet.');
     const r = await shareFile(new Blob([groupCsv(g)], { type: 'text/csv' }), `split-pay-${fileSafe(groupTitle(g))}-${today()}.csv`, 'text/csv');
@@ -2485,6 +2549,17 @@ const actions = {
     render();
     toast(`Filled from “${e.desc}”`);
   },
+  'gbal-toggle': async (d) => {
+    if (!d.gid || d.gid === '__proto__' || !group(d.gid)) return;
+    S.settings.balMin = cleanPlainMap(S.settings.balMin);
+    if (S.settings.balMin[d.gid]) delete S.settings.balMin[d.gid];
+    else S.settings.balMin[d.gid] = true;
+    await saveQuiet();
+    render();
+  },
+  'gmore-open': () => { ui.gSheet = 'more'; render(); },
+  'gfilter-open': () => { ui.gSheet = 'filter'; render(); },
+  'gsheet-close': () => { ui.gSheet = null; render(); },
   'gf-mode': (d) => { ui.gf[d.gid] = { ...(ui.gf[d.gid] || { cat: '' }), mode: d.m }; render(); },
   'gf-clear': (d) => { delete ui.gf[d.gid]; render(); },
   'af-mode': (d) => { ui.af.mode = d.m; render(); },
