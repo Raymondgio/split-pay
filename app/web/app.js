@@ -5,11 +5,11 @@ import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signO
   markLocalPhoto, clearLocalSyncStorage } from './sync.js';
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed,
   esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats, sumFor, csvCell, isSafePhotoData,
-  friendItems, filterGroupItems, activeGroupFilterCount, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults,
+  friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults,
   totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates } from './model.js';
 
 // Constants
-const APP_VERSION = '2.4.10';
+const APP_VERSION = '2.4.11';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -44,7 +44,7 @@ const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: 
   auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
   join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null,
   gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false,
-  sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false };
+  sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null };
 const $app = document.getElementById('app');
 
 async function saveQuiet() { if (S) await kvPut('state', S); }
@@ -136,12 +136,53 @@ function fmt(amount, cur) {
 }
 const fmtSigned = (amount, cur) => `${amount < 0 ? '-' : ''}${fmt(amount, cur)}`;
 const plain = (amount, cur) => (amount / 10 ** (CUR[cur] ?? 2)).toFixed(CUR[cur] ?? 2);
-/** "45.000", "45,000" and "Rp 45.000" are all 45000 rupiah (the Rust core reads thousands separators). */
-function parseAmt(str, cur) {
+const hasMathOp = (s) => /[+\-*/×÷−()]/.test(String(s ?? ''));
+/** Parse an amount or arithmetic expression into smallest units; plain numbers keep the Rust core path. */
+function parseAmtResult(str, cur) {
   const t = String(str ?? '').trim();
-  if (!t || t.startsWith('-')) return 0;
+  if (!t) return { ok: true, empty: true, amount: 0, isExpr: false, incomplete: false, err: '' };
+  if (hasMathOp(t)) return { empty: false, ...evalMoneyExpr(t, CUR[cur] ?? 2) };
   const r = parseAmount(t, CUR[cur] ?? 2);
-  return r.ok ? r.data : 0;
+  return r.ok
+    ? { ok: true, empty: false, amount: r.data, isExpr: false, incomplete: false, err: '' }
+    : { ok: false, empty: false, amount: 0, isExpr: false, incomplete: false, err: r.error || 'Check amount' };
+}
+function parseAmt(str, cur) {
+  const r = parseAmtResult(str, cur);
+  return r.ok ? r.amount : 0;
+}
+function mathBarHtml(target, val, cur, idPrefix) {
+  const ev = parseAmtResult(val, cur);
+  const cls = ev.isExpr ? (ev.ok ? ' pos' : ev.incomplete ? ' mut' : ' neg') : '';
+  const txt = ev.isExpr ? (ev.ok ? `= ${fmt(ev.amount, cur)}` : ev.err) : '';
+  const opBtn = (op, label, glyph) => `<button type="button" class="math-btn" data-act="math-op" data-target="${esc(target)}" data-op="${op}" aria-label="${label}">${glyph}</button>`;
+  return `<div class="math-bar" role="group" aria-label="Quick math">${opBtn('+', 'Add', '+')}${opBtn('-', 'Subtract', '−')}${opBtn('*', 'Multiply', '×')}${opBtn('/', 'Divide', '÷')}<button type="button" id="${esc(idPrefix)}-eq" class="math-btn eq${ev.ok && ev.isExpr ? ' ready' : ''}" data-act="math-eq" data-target="${esc(target)}" aria-label="Calculate">=</button></div><div id="${esc(idPrefix)}-val" class="math-readout${cls}" aria-live="polite">${esc(txt)}</div>`;
+}
+function updateMathUi(idPrefix, val, cur) {
+  const ro = document.getElementById(`${idPrefix}-val`);
+  const eq = document.getElementById(`${idPrefix}-eq`);
+  if (!ro && !eq) return;
+  const r = parseAmtResult(val, cur);
+  if (ro) {
+    ro.textContent = r.isExpr ? (r.ok ? `= ${fmt(r.amount, cur)}` : r.err) : '';
+    ro.className = `math-readout${r.isExpr ? (r.ok ? ' pos' : r.incomplete ? ' mut' : ' neg') : ''}`;
+  }
+  if (eq) eq.classList.toggle('ready', r.ok && r.isExpr);
+}
+function resolveMathInput(target) {
+  if (target === 'x-amount') return document.getElementById('x-amount-in');
+  if (target === 'p-amount') return document.getElementById('p-amount-in');
+  const mt = ui.mathTarget;
+  if (mt && (mt.kind === 'x-val' || mt.kind === 'x-pay') && typeof mt.id === 'string') {
+    const found = document.querySelector(`input[data-in="${mt.kind}"][data-id="${CSS.escape(mt.id)}"]`);
+    if (found) return found;
+  }
+  return document.querySelector('input[data-in="x-pay"], input[data-in="x-val"]');
+}
+function applyDraftInputValue(el, val) {
+  el.value = val;
+  const fn = inputs[el.dataset.in];
+  if (fn) fn(val, el.dataset, el);
 }
 const toInput = (amount, cur) => (amount ? String(amount / 10 ** (CUR[cur] ?? 2)) : '');
 const av = (id, cls = '') => { const p = person(id); return `<div class="av ${cls}" style="background:${esc(p.color)}">${esc((p.name || '?').trim()[0]?.toUpperCase() || '?')}</div>`; };
@@ -392,22 +433,37 @@ const itemsOf = (filter) => [
   ...S.payments.filter((p) => !p.deleted && filter(p, 'p')).map((p) => ({ kind: 'p', date: sStr(p.date), at: sStr(p.createdAt), groupId: p.groupId, p })),
 ].sort((a, b) => (b.date + b.at).localeCompare(a.date + a.at));
 
+function filterBarHtml({ summary, count, openAct, clearAct, gid = '' }) {
+  const ga = gid ? ` data-gid="${esc(gid)}"` : '';
+  return `<div class="gfilt-bar"><button type="button" class="gfilt-pill" data-act="${esc(openAct)}"${ga}>${esc(summary)} (${count})</button><button type="button" class="gfilt-clear" data-act="${esc(clearAct)}"${ga}>Clear ×</button></div>`;
+}
+
+function filterSheetHtml({ id, modal, title, hasActive, resetAct, gid = '', showLabel, chipsHtml, selectsHtml = '', count, noun = 'item' }) {
+  const ga = gid ? ` data-gid="${esc(gid)}"` : '';
+  const topBtn = hasActive
+    ? `<button type="button" class="act" data-act="${esc(resetAct)}"${ga} style="color:var(--muted)">Reset</button>`
+    : `<button type="button" class="act" data-act="gsheet-close" style="color:var(--muted)">Close</button>`;
+  return `<dialog id="${esc(id)}" class="psheet form-sheet" data-modal="${esc(modal)}" closedby="any" aria-labelledby="${esc(id)}-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="${esc(id)}-title">${esc(title)}</h1>${topBtn}</div>
+    <div class="lbl gf-sheet-lbl">Show</div>
+    <div class="chips wrap" style="margin:0" role="group" aria-label="${esc(showLabel)}">${chipsHtml}</div>
+    ${selectsHtml}
+    <button type="button" class="btn" data-act="gsheet-close" autofocus>Show ${count} ${count === 1 ? esc(noun) : `${esc(noun)}s`}</button>
+  </dialog>`;
+}
+
 function vGroupFilterSheet(g, cats, f, fCount, matchCount) {
   const chip = (k, label) => `<button type="button" class="chip" data-act="gf-mode" data-gid="${esc(g.id)}" data-m="${k}" aria-pressed="${f.mode === k}">${label}</button>`;
   const catOpts = f.cat && !cats.includes(f.cat) ? [f.cat, ...cats] : cats;
-  return `<dialog id="group-filter-sheet" class="psheet form-sheet" data-modal="gfilter" closedby="any" aria-labelledby="gfilter-title">
-    <div class="sheet-handle" aria-hidden="true"></div>
-    <div class="top"><h1 id="gfilter-title">Filter items</h1>
-      ${fCount > 0
-        ? `<button type="button" class="act" data-act="gf-clear" data-gid="${esc(g.id)}" style="color:var(--muted)">Reset</button>`
-        : `<button type="button" class="act" data-act="gsheet-close" style="color:var(--muted)">Close</button>`}</div>
-    <div class="lbl gf-sheet-lbl">Show</div>
-    <div class="chips wrap" style="margin:0" role="group" aria-label="Filter group items">${chip('all', 'All')}${chip('involved', 'Involved')}${chip('paid', 'Paid by me')}${chip('payments', 'Payments')}</div>
-    ${cats.length >= 2 || f.cat
-      ? `<label class="lbl gf-sheet-lbl" for="gf-cat-sel">Category</label><select id="gf-cat-sel" class="input" data-in="gf-cat" data-gid="${esc(g.id)}"><option value="">All categories</option>${catOpts.map((c) => opt(c, `${c} ${catName(c)}`, f.cat)).join('')}</select>`
-      : ''}
-    <button type="button" class="btn" data-act="gsheet-close" autofocus>Show ${matchCount} ${matchCount === 1 ? 'item' : 'items'}</button>
-  </dialog>`;
+  const cSel = cats.length >= 2 || f.cat
+    ? `<label class="lbl gf-sheet-lbl" for="gf-cat-sel">Category</label><select id="gf-cat-sel" class="input" data-in="gf-cat" data-gid="${esc(g.id)}"><option value="">All categories</option>${catOpts.map((c) => opt(c, `${c} ${catName(c)}`, f.cat)).join('')}</select>`
+    : '';
+  return filterSheetHtml({
+    id: 'group-filter-sheet', modal: 'gfilter', title: 'Filter items', hasActive: fCount > 0, resetAct: 'gf-clear', gid: g.id,
+    showLabel: 'Filter group items', chipsHtml: `${chip('all', 'All')}${chip('involved', 'Involved')}${chip('paid', 'Paid by me')}${chip('payments', 'Payments')}`,
+    selectsHtml: cSel, count: matchCount, noun: 'item',
+  });
 }
 
 function vGroupMoreSheet(g) {
@@ -415,7 +471,12 @@ function vGroupMoreSheet(g) {
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="top"><h1 id="gmore-title">${esc(groupTitle(g))}</h1><button type="button" class="act" data-act="gsheet-close" style="color:var(--muted)">Close</button></div>
     <div class="payer-list">
-      <button type="button" class="person payer-opt" data-act="go" data-to="#/g/${esc(g.id)}/wb" autofocus>
+      <button type="button" class="person payer-opt" data-act="g-search" data-gid="${esc(g.id)}" autofocus>
+        <span class="gmenu-ic" aria-hidden="true">${I.search}</span>
+        <div class="n">Search in group<small>Find expenses in ${esc(groupTitle(g))}</small></div>
+        <span class="row-chev" aria-hidden="true">›</span>
+      </button>
+      <button type="button" class="person payer-opt" data-act="go" data-to="#/g/${esc(g.id)}/wb">
         <span class="gmenu-ic" aria-hidden="true">${I.note}</span>
         <div class="n">Whiteboard<small>Shared group notes</small></div>
         <span class="row-chev" aria-hidden="true">›</span>
@@ -460,9 +521,8 @@ function vGroup(g) {
   const fParts = [];
   if (Object.hasOwn(modeNames, f.mode)) fParts.push(modeNames[f.mode]);
   if (typeof f.cat === 'string' && f.cat.trim()) fParts.push(`${f.cat} ${catName(f.cat)}`);
-  const fSummary = fParts.join(' · ');
   const activeFiltBar = items.length && fCount > 0
-    ? `<div class="gfilt-bar"><button type="button" class="gfilt-pill" data-act="gfilter-open" data-gid="${esc(g.id)}">${esc(fSummary)} (${filtered.length})</button><button type="button" class="gfilt-clear" data-act="gf-clear" data-gid="${esc(g.id)}">Clear ×</button></div>`
+    ? filterBarHtml({ summary: fParts.join(' · '), count: filtered.length, openAct: 'gfilter-open', clearAct: 'gf-clear', gid: g.id })
     : '';
   let lastMonth = '';
   const list = filtered.map((it) => {
@@ -807,11 +867,17 @@ function newExpenseDraft(gid) {
 }
 function draftCalc(d) {
   const cur = d.currency, m = draftMembers(d);
-  const amount = d.method === 'receipt' && d.receipt ? d.receipt.total : parseAmt(d.amountStr, cur);
+  let mathErr = '', mathIncomplete = false;
+  const checkAmt = (str) => {
+    const r = parseAmtResult(str, cur);
+    if (!r.ok && !mathErr) { mathErr = r.err; mathIncomplete = r.incomplete; }
+    return r.ok ? r.amount : 0;
+  };
+  const amount = d.method === 'receipt' && d.receipt ? d.receipt.total : checkAmt(d.amountStr);
   const f = (id) => parseFloat(d.vals[id]) || 0;
   let parts;
   if (d.method === 'equal') parts = m.filter((id) => d.inc[id] !== false).map((id) => ({ id, value: 0 }));
-  else if (d.method === 'exact' || d.method === 'adjust') parts = m.map((id) => ({ id, value: parseAmt(d.vals[id], cur) }));
+  else if (d.method === 'exact' || d.method === 'adjust') parts = m.map((id) => ({ id, value: checkAmt(d.vals[id]) }));
   else parts = m.map((id) => ({ id, value: Math.max(0, Math.round(f(id) * 100)) }));
   let err = '', shares = [];
   const r = d.method === 'receipt' ? (d.receipt ? receiptSplit(receiptDoc(d.receipt)) : { ok: false, error: 'Scan or type the receipt items first.' }) : split({ amount, method: d.method, parts });
@@ -826,14 +892,15 @@ function draftCalc(d) {
   let payers, payErr = '';
   if (d.payerMode === 'single') payers = [{ id: m.includes(d.payerId) ? d.payerId : S.me, amount }];
   else {
-    payers = m.map((id) => ({ id, amount: parseAmt(d.payAmts[id], cur) })).filter((x) => x.amount > 0);
+    payers = m.map((id) => ({ id, amount: checkAmt(d.payAmts[id]) })).filter((x) => x.amount > 0);
     const s = payers.reduce((a, x) => a + x.amount, 0);
     if (s !== amount) payErr = s < amount ? `Payers: ${fmt(amount - s, cur)} left to assign` : `Payers: ${fmt(s - amount, cur)} over the total`;
   }
-  return { amount, shares, err, payers, payErr, cur };
+  return { amount, shares, err, payers, payErr, mathErr, mathIncomplete, cur };
 }
 function expenseHint(d) {
   const c = draftCalc(d);
+  if (c.mathErr) return { text: c.mathErr, err: !c.mathIncomplete };
   if (!c.amount) return { text: 'Enter an amount', err: false };
   if (c.payErr) return { text: c.payErr, err: true };
   if (c.err) return { text: c.err, err: true };
@@ -862,7 +929,8 @@ function vExpense() {
     <div class="field" style="margin-top:10px"><div class="tile pick"><span>${esc(d.category)}</span><select data-in="d" data-k="category" data-re="1" aria-label="Category">${cats.map((c) => opt(c.e, `${c.e} ${c.n}`, d.category)).join('')}</select></div>
       <input data-in="d" data-k="desc" aria-label="What was it for?" value="${esc(d.desc)}" placeholder="What was it for?" maxlength="60" autocomplete="off"></div>
     <div class="field"><div class="tile cur"><select data-in="x-cur" aria-label="Currency">${curOpts(d.currency)}</select></div>
-      ${rcp ? `<input class="big" value="${esc(toInput(d.receipt.total, d.currency))}" readonly aria-label="Amount from the receipt">` : `<input class="big" aria-label="Amount" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off">`}</div>
+      ${rcp ? `<input class="big" value="${esc(toInput(d.receipt.total, d.currency))}" readonly aria-label="Amount from the receipt">` : `<input id="x-amount-in" class="big" aria-label="Amount" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off">`}</div>
+    ${rcp ? '' : mathBarHtml('x-amount', d.amountStr, d.currency, 'x-math')}
     <div class="sentence">Paid by <button type="button" class="chip pri" data-act="payer-open">${esc(payer)}</button> and split <button type="button" class="chip pri" data-act="go" data-to="${esc(rcp ? '#/expense/receipt/assign' : '#/expense/split')}">${esc(methodLabel)}</button></div>
     <div class="hint ${h.err ? 'err' : ''}" id="x-hint">${esc(h.text)}</div>${rRow}
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
@@ -953,6 +1021,13 @@ function vSplit() {
   const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
   const ticked = m.filter((id) => d.inc[id] !== false).length, all = ticked === m.length, none = !ticked;
   const equal = d.method === 'equal';
+  const showSplitMath = d.method === 'exact' || d.method === 'adjust' || d.payerMode === 'multi';
+  const mt = ui.mathTarget;
+  const curSplitVal = mt?.kind === 'x-pay' && d.payerMode === 'multi' && m.includes(mt.id) ? (d.payAmts[mt.id] ?? '')
+    : mt?.kind === 'x-val' && (d.method === 'exact' || d.method === 'adjust') && m.includes(mt.id) ? (d.vals[mt.id] ?? '')
+      : '';
+  const splitMath = showSplitMath ? mathBarHtml('split', curSplitVal, d.currency, 's-math') : '';
+  const mathTop = d.payerMode === 'multi' && equal;
   const master = equal ? `<button type="button" role="checkbox" aria-checked="${all ? 'true' : none ? 'false' : 'mixed'}" class="person master" data-act="x-all"><div class="n mut">${ticked} of ${m.length} ticked</div><span class="pick">${all ? 'Deselect all' : 'Select all'}</span><div class="check ${all ? 'on' : none ? '' : 'some'}" aria-hidden="true">${all ? '✓' : none ? '' : '–'}</div></button>` : '';
   const people = list.map((id) => equal
     ? `<button type="button" role="checkbox" aria-checked="${d.inc[id] !== false}" class="person" data-act="x-inc" data-id="${esc(id)}">${av(id)}<div class="n">${who(id)}${tag(id)}</div><div class="amt" data-share="${esc(id)}"></div><div class="check ${d.inc[id] !== false ? 'on' : ''}" aria-hidden="true">✓</div></button>`
@@ -969,9 +1044,9 @@ function vSplit() {
       <button type="button" class="chip" data-act="x-preset-save">+ Save as preset</button></div>` : '';
   return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button type="button" class="act" data-act="back" ${equal && none ? 'disabled' : ''}>Done</button></div>
     <button type="button" class="boxrow payer-row" data-act="payer-open"><span class="mut">Paid by</span>${payerTrigger}</button>
-    ${multi}<div class="hint err" id="pay-hint" style="margin-top:6px"></div>
+    ${multi}<div class="hint err" id="pay-hint" style="margin-top:6px"></div>${mathTop ? splitMath : ''}
     <div class="lbl">Split method</div><div class="seg" role="group" aria-label="Split method">${METHODS.filter(([k]) => k !== 'receipt' || d.receipt).map(([k, label]) => `<button type="button" class="${d.method === k ? 'on' : ''}" aria-pressed="${d.method === k}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
-    <div class="hint" style="margin:10px 0 2px">${help}</div>
+    <div class="hint" style="margin:10px 0 2px">${help}</div>${showSplitMath && !mathTop ? splitMath : ''}
     ${presets}
     ${master}${people}<div class="hint" id="split-hint" style="margin-top:14px"></div>
     ${ui.payerSheet ? vPayerSheet(d) : ''}</div>`;
@@ -1002,13 +1077,26 @@ function refreshSplit() {
   const d = ui.draft;
   if (!d || d.type !== 'expense' || !location.hash.startsWith('#/expense') || location.hash.includes('/view') || !group(d.groupId)) return;
   const c = draftCalc(d);
+  updateMathUi('x-math', d.amountStr, d.currency);
+  if (document.getElementById('s-math-val')) {
+    const el = resolveMathInput('split');
+    updateMathUi('s-math', el ? el.value : '', d.currency);
+  }
   document.querySelectorAll('[data-share]').forEach((el) => {
     const s = c.shares.find((x) => x.id === el.dataset.share);
-    el.textContent = s && !c.err ? fmt(s.amount, c.cur) : d.method === 'equal' && d.inc[el.dataset.share] === false ? '–' : '';
+    el.textContent = s && !c.err && !c.mathErr ? fmt(s.amount, c.cur) : d.method === 'equal' && d.inc[el.dataset.share] === false ? '–' : '';
   });
   const sh = document.getElementById('split-hint');
-  if (sh) { sh.textContent = !c.amount ? 'Enter the amount on the previous screen first.' : c.err || `Total ${fmt(c.amount, c.cur)} · nothing left to assign`; sh.classList.toggle('err', !!c.err && !!c.amount); }
-  const ph = document.getElementById('pay-hint'); if (ph) ph.textContent = c.amount ? c.payErr : '';
+  if (sh) {
+    sh.textContent = c.mathErr || (!c.amount ? 'Enter the amount on the previous screen first.' : c.err || `Total ${fmt(c.amount, c.cur)} · nothing left to assign`);
+    sh.classList.toggle('err', c.mathErr ? !c.mathIncomplete : (!!c.err && !!c.amount));
+  }
+  const ph = document.getElementById('pay-hint');
+  if (ph) {
+    const pmsg = d.payerMode === 'multi' && c.mathErr ? c.mathErr : (c.amount ? c.payErr : '');
+    ph.textContent = pmsg;
+    ph.classList.toggle('err', d.payerMode === 'multi' && c.mathErr ? !c.mathIncomplete : !!pmsg);
+  }
   const xh = document.getElementById('x-hint');
   if (xh) { const h = expenseHint(d); xh.textContent = h.text; xh.classList.toggle('err', h.err); }
 }
@@ -1276,8 +1364,9 @@ function vPayment() {
     <div class="flow">${av(d.from, 'lg')}<div class="arrow">→</div>${av(d.to, 'lg')}</div>
     ${rowBtn('from', 'From', d.from)}
     ${rowBtn('to', 'To', d.to)}
-    <div class="field" style="margin-top:10px"><div class="tile cur"><select data-in="d" data-k="currency" aria-label="Currency">${curOpts(d.currency)}</select></div>
-      <input class="big" aria-label="Amount" data-in="d" data-k="amountStr" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off"></div>
+    <div class="field" style="margin-top:10px"><div class="tile cur"><select data-in="p-cur" aria-label="Currency">${curOpts(d.currency)}</select></div>
+      <input id="p-amount-in" class="big" aria-label="Amount" data-in="p-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off"></div>
+    ${mathBarHtml('p-amount', d.amountStr, d.currency, 'p-math')}
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
     ${photoStrip(d, 'For example the bank transfer screenshot.')}
     <div class="hint" style="margin-top:18px">This only records the payment.<br>No money moves inside the app.</div>
@@ -1315,31 +1404,53 @@ function searchItemText(it) {
   }
   return ['payment', x.note, gname, person(x.from).name, person(x.to).name, plain(x.amount, x.currency)].join(' ');
 }
-function searchResults() {
+function searchMatchData() {
   const gs = liveGroups();
   const gid = gs.some((g) => g.id === ui.sf.gid) ? ui.sf.gid : '';
-  const hasFilter = !!(ui.q.trim() || ui.sf.kind !== 'all' || gid || ui.sf.cat);
-  if (!hasFilter) return '<div class="hint" style="margin-top:20px">Type a word, or pick a filter above to browse across all groups.</div>';
-  const all = itemsOf((x) => !!group(x.groupId));
-  const matched = filterSearchItems(all, { q: ui.q, kind: ui.sf.kind, groupId: gid, cat: ui.sf.cat, getText: searchItemText });
-  const items = matched.slice(0, 100);
-  return items.length ? `<div class="hint" style="text-align:left;margin:12px 0 4px">${matched.length > 100 ? 'First 100 results' : `${items.length} result${items.length === 1 ? '' : 's'}`}</div>${items.map((it) => rowHtml(it, true)).join('')}`
+  const fCount = activeSearchFilterCount({ kind: ui.sf.kind, gid, cat: ui.sf.cat });
+  const hasFilter = !!(ui.q.trim() || fCount > 0);
+  const matched = hasFilter
+    ? filterSearchItems(itemsOf((x) => !!group(x.groupId)), { q: ui.q, kind: ui.sf.kind, groupId: gid, cat: ui.sf.cat, getText: searchItemText })
+    : [];
+  const kindNames = { e: 'Expenses', p: 'Payments' };
+  const parts = [];
+  if (Object.hasOwn(kindNames, ui.sf.kind)) parts.push(kindNames[ui.sf.kind]);
+  if (gid) parts.push(groupTitle(group(gid) || {}));
+  if (typeof ui.sf.cat === 'string' && ui.sf.cat.trim()) parts.push(`${ui.sf.cat} ${catName(ui.sf.cat)}`);
+  return { gs, gid, fCount, hasFilter, matched, summary: parts.join(' · ') };
+}
+function searchBarHtml(data) {
+  return data.fCount > 0
+    ? filterBarHtml({ summary: data.summary, count: data.matched.length, openAct: 'sfilter-open', clearAct: 'sf-reset' })
+    : '';
+}
+function searchResults(data = searchMatchData()) {
+  if (!data.hasFilter) return '<div class="hint" style="margin-top:20px">Type a word, or tap Filter to browse across all groups.</div>';
+  const items = data.matched.slice(0, 100);
+  return items.length ? `<div class="hint" style="text-align:left;margin:12px 0 4px">${data.matched.length > 100 ? 'First 100 results' : `${items.length} result${items.length === 1 ? '' : 's'}`}</div>${items.map((it) => rowHtml(it, true)).join('')}`
     : '<div class="empty"><b>No matches</b>Try another word or clear your filters.<div style="margin-top:14px"><button type="button" class="chip" data-act="sf-clear">Clear filters</button></div></div>';
 }
 function vSearch() {
-  const gs = liveGroups();
-  const gid = gs.some((g) => g.id === ui.sf.gid) ? ui.sf.gid : '';
+  const data = searchMatchData();
+  const { gs, gid, fCount, matched } = data;
   const catSet = new Set(S.settings.categories.map((c) => c.e));
   for (const e of S.expenses) if (!e.deleted && group(e.groupId) && typeof e.category === 'string' && e.category) catSet.add(e.category);
   const cats = [...catSet];
   const chip = (k, label) => `<button type="button" class="chip" data-act="sf-kind" data-k="${k}" aria-pressed="${ui.sf.kind === k}">${label}</button>`;
   const gSel = gs.length >= 2 || gid
-    ? `<select class="filter-sel${gid ? ' active' : ''}" data-in="sf-gid" aria-label="Filter by group"><option value="">All groups</option>${gs.map((g) => opt(g.id, g.name, gid)).join('')}</select>` : '';
-  const cSel = `<select class="filter-sel${ui.sf.cat ? ' active' : ''}" data-in="sf-cat" aria-label="Filter by category"><option value="">All categories</option>${(ui.sf.cat && !catSet.has(ui.sf.cat) ? [ui.sf.cat, ...cats] : cats).map((c) => opt(c, `${c} ${catName(c)}`, ui.sf.cat)).join('')}</select>`;
+    ? `<label class="lbl gf-sheet-lbl" for="sf-gid-sel">Group</label><select id="sf-gid-sel" class="input" data-in="sf-gid"><option value="">All groups</option>${gs.map((g) => opt(g.id, g.name, gid)).join('')}</select>` : '';
+  const cSel = `<label class="lbl gf-sheet-lbl" for="sf-cat-sel">Category</label><select id="sf-cat-sel" class="input" data-in="sf-cat"><option value="">All categories</option>${(ui.sf.cat && !catSet.has(ui.sf.cat) ? [ui.sf.cat, ...cats] : cats).map((c) => opt(c, `${c} ${catName(c)}`, ui.sf.cat)).join('')}</select>`;
+  const sheet = ui.gSheet === 'sfilter'
+    ? filterSheetHtml({
+      id: 'search-filter-sheet', modal: 'sfilter', title: 'Filter search', hasActive: fCount > 0, resetAct: 'sf-reset',
+      showLabel: 'Filter search results', chipsHtml: `${chip('all', 'All')}${chip('e', 'Expenses')}${chip('p', 'Payments')}`,
+      selectsHtml: `${gSel}${cSel}`, count: matched.length, noun: 'result',
+    }) : '';
   return `<div class="page sheet"><div class="top"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${I.back}</button>
-    <div class="search-wrap"><input class="input" id="search-box" type="search" data-in="search" value="${esc(ui.q)}" placeholder="Search expenses" aria-label="Search expenses" autocomplete="off">${ui.q ? '<button type="button" class="search-x" data-act="search-clear" aria-label="Clear search">×</button>' : ''}</div></div>
-    <div class="chips" role="group" aria-label="Filter search results">${chip('all', 'All')}${chip('e', 'Expenses')}${chip('p', 'Payments')}${gSel}${cSel}</div>
-    <div id="results">${searchResults()}</div></div>`;
+    <div class="search-wrap"><input class="input" id="search-box" type="search" data-in="search" value="${esc(ui.q)}" placeholder="Search expenses" aria-label="Search expenses" autocomplete="off">${ui.q ? '<button type="button" class="search-x" data-act="search-clear" aria-label="Clear search">×</button>' : ''}</div>
+    <button type="button" class="gbtn${fCount ? ' active' : ''}" data-act="sfilter-open">${fCount ? `Filter · ${fCount}` : 'Filter'}</button></div>
+    <div id="sf-bar">${searchBarHtml(data)}</div>
+    <div id="results">${searchResults(data)}</div>${sheet}</div>`;
 }
 
 // Friends / activity / account
@@ -1436,11 +1547,26 @@ function vActivity() {
   const prevSeenMs = ui.actPrevSeen ? Date.parse(ui.actPrevSeen) : NaN;
   const gs = liveGroups();
   const gid = gs.some((g) => g.id === ui.af.gid) ? ui.af.gid : '';
+  const fCount = activeActivityFilterCount({ mode: ui.af.mode, gid });
+  const filtered = filterActivity(feed, { mode: ui.af.mode, groupId: gid });
+  const modeNames = { involved: 'Involved', payments: 'Payments' };
+  const fParts = [];
+  if (Object.hasOwn(modeNames, ui.af.mode)) fParts.push(modeNames[ui.af.mode]);
+  if (gid) fParts.push(groupTitle(group(gid) || {}));
+  const activeBar = feed.length && fCount > 0
+    ? filterBarHtml({ summary: fParts.join(' · '), count: filtered.length, openAct: 'afilter-open', clearAct: 'af-clear' })
+    : '';
   const chip = (k, label) => `<button type="button" class="chip" data-act="af-mode" data-m="${k}" aria-pressed="${ui.af.mode === k}">${label}</button>`;
   const gSel = gs.length >= 2 || gid
-    ? `<select class="filter-sel${gid ? ' active' : ''}" data-in="af-gid" aria-label="Filter by group"><option value="">All groups</option>${gs.map((g) => opt(g.id, g.name, gid)).join('')}</select>` : '';
-  const filterBar = feed.length ? `<div class="chips" role="group" aria-label="Filter activity">${chip('all', 'All')}${chip('involved', 'Involved')}${chip('payments', 'Payments')}${gSel}</div>` : '';
-  const filtered = filterActivity(feed, { mode: ui.af.mode, groupId: gid });
+    ? `<label class="lbl gf-sheet-lbl" for="af-gid-sel">Group</label><select id="af-gid-sel" class="input" data-in="af-gid"><option value="">All groups</option>${gs.map((g) => opt(g.id, g.name, gid)).join('')}</select>` : '';
+  const sheet = ui.gSheet === 'afilter' && feed.length
+    ? filterSheetHtml({
+      id: 'activity-filter-sheet', modal: 'afilter', title: 'Filter activity', hasActive: fCount > 0, resetAct: 'af-clear',
+      showLabel: 'Filter activity', chipsHtml: `${chip('all', 'All')}${chip('involved', 'Involved')}${chip('payments', 'Payments')}`,
+      selectsHtml: gSel, count: filtered.length, noun: 'item',
+    }) : '';
+  const filterBtn = feed.length
+    ? `<button type="button" class="gbtn${fCount ? ' active' : ''}" data-act="afilter-open">${fCount ? `Filter · ${fCount}` : 'Filter'}</button>` : '';
   const rows = filtered.map((a) => {
     const when = actTime(a.ts);
     if (a.kind === 'event') {
@@ -1486,7 +1612,7 @@ function vActivity() {
   }).join('');
   const body = !feed.length ? `<div class="empty"><b>Nothing yet</b>Changes you make will show up here.</div>`
     : rows || `<div class="empty"><b>No activity matches this filter</b>Try switching back to All or clearing the group filter.<div style="margin-top:14px"><button type="button" class="chip" data-act="af-clear">Clear filter</button></div></div>`;
-  return `<div class="page"><div class="top"><h1>Recent activity</h1></div>${filterBar}${body}</div>${tabs('activity')}`;
+  return `<div class="page"><div class="top"><h1>Recent activity</h1>${filterBtn}</div>${activeBar}${body}${sheet}</div>${tabs('activity')}`;
 }
 function vAccount() {
   const light = S.settings.theme === 'light';
@@ -1622,13 +1748,17 @@ function mountModal() {
   dlg.addEventListener('close', () => {
     const open = (kind === 'payer' && ui.payerSheet) || (kind === 'person' && ui.personSheet)
       || (kind === 'gmore' && ui.gSheet === 'more') || (kind === 'gfilter' && ui.gSheet === 'filter')
+      || (kind === 'afilter' && ui.gSheet === 'afilter') || (kind === 'sfilter' && ui.gSheet === 'sfilter')
       || (kind === 'scan' && ui.scanSheet) || (kind === 'receipt' && ui.rs) || (kind === 'pin-off' && ui.pinOff)
       || (kind === 'confirm' && ui.modal?.kind === 'confirm') || (kind === 'prompt' && ui.modal?.kind === 'prompt')
       || (kind === 'viewer' && ui.viewer);
     if (!open) return;
     if (kind === 'payer') ui.payerSheet = false;
     else if (kind === 'person') ui.personSheet = null;
-    else if (kind === 'gmore' || kind === 'gfilter') ui.gSheet = null;
+    else if (kind === 'gmore' || kind === 'gfilter' || kind === 'afilter' || kind === 'sfilter') {
+      if (kind === 'sfilter') ui.searchSkipFocus = true;
+      ui.gSheet = null;
+    }
     else if (kind === 'scan') ui.scanSheet = false;
     else if (kind === 'receipt') ui.rs = null;
     else if (kind === 'pin-off') ui.pinOff = null;
@@ -1725,11 +1855,14 @@ function render() {
   mountModal();
   refreshSplit();
   if (parts[0] === 'search') {
-    const shouldFocus = !ui.searchSkipFocus && !ui.q && ui.sf.kind === 'all' && !ui.sf.gid && !ui.sf.cat;
+    const force = ui.searchForceFocus;
+    ui.searchForceFocus = false;
+    const shouldFocus = !ui.gSheet && !ui.modal && (force || (!ui.searchSkipFocus && !ui.q && ui.sf.kind === 'all' && !ui.sf.gid && !ui.sf.cat));
     ui.searchSkipFocus = false;
     if (shouldFocus) { const b = document.getElementById('search-box'); b?.focus(); b?.setSelectionRange(b.value.length, b.value.length); }
   } else {
     ui.searchSkipFocus = false;
+    ui.searchForceFocus = false;
   }
 }
 /** Which way a screen change should move: deeper = 'fwd', shallower = 'back', forms open 'up' and close 'down', same level = 'fade'. */
@@ -1751,7 +1884,7 @@ window.addEventListener('hashchange', (ev) => {
     const staleModal = ui.modal;
     ui.modal = null;
     if (staleModal) staleModal.resolve(staleModal.kind === 'prompt' ? null : false);
-    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null; ui.gSheet = null;
+    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null; ui.gSheet = null; ui.mathTarget = null;
     if (!/\/add$/.test(location.hash)) ui.amQ = '';
     if (!invitedHash()) ui.join = null;
     if (ui.draft?.id && /^#\/(expense|payment)\/view$/.test(location.hash)) {
@@ -1904,7 +2037,7 @@ function resetUiTransient() {
   const stale = ui.modal;
   ui.modal = null;
   if (stale) stale.resolve(stale.kind === 'prompt' ? null : false);
-  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, locked: false, pinBusy: false });
+  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, locked: false, pinBusy: false });
 }
 /** Someone logged in: their own (empty or saved) view on this phone. */
 function onAccount(uid) {
@@ -2195,18 +2328,31 @@ const actions = {
   'save-expense': async () => {
     const d = ui.draft, c = draftCalc(d), desc = d.desc.trim();
     if (!desc) return toast('Type what the expense was for.');
+    if (c.mathErr) return toast(c.mathErr);
     if (!c.amount) return toast('Enter an amount.');
     if (c.err) return toast(c.err);
     if (c.payErr) return toast(c.payErr);
     const g = group(d.groupId);
     // A new photo always gets a new ID, so shared groups upload it once.
     if (d.id && viewState(S.expenses, d.id, d.groupId) !== 'ok') return leaveDeleted(d);
+    const normMap = (obj) => {
+      const out = {};
+      for (const [k, v] of Object.entries(obj || {})) {
+        if (typeof v === 'string' && hasMathOp(v)) {
+          const r = parseAmtResult(v, d.currency);
+          out[k] = r.ok ? (r.amount ? toInput(r.amount, d.currency) : '0') : v;
+        } else out[k] = v;
+      }
+      return out;
+    };
+    const savedVals = d.method === 'exact' || d.method === 'adjust' ? normMap(d.vals) : d.vals;
+    const savedPayAmts = d.payerMode === 'multi' ? normMap(d.payAmts) : d.payAmts;
     const { photos, removed } = await savePhotos(d, d.id && S.expenses.find((x) => x.groupId === d.groupId && x.id === d.id));
     const date = parseIsoDate(d.date) ? d.date : today();
     const repeat = REPEAT_KINDS.has(d.repeat) ? d.repeat : 'none';
     const rec = { groupId: d.groupId, desc, category: d.category, amount: c.amount, currency: d.currency, date, note: d.note.trim(), payers: c.payers, shares: c.shares,
       repeat, repeatDay: Number(date.slice(8, 10)), photos, receipt: d.method === 'receipt' && d.receipt ? receiptDoc(d.receipt) : null,
-      input: { method: d.method, inc: d.inc, vals: d.vals, payerMode: d.payerMode, payerId: d.payerId, payAmts: d.payAmts, with: d.with }, updatedAt: nowIso(), updatedBy: S.me, deleted: false };
+      input: { method: d.method, inc: d.inc, vals: savedVals, payerMode: d.payerMode, payerId: d.payerId, payAmts: savedPayAmts, with: d.with }, updatedAt: nowIso(), updatedBy: S.me, deleted: false };
     if (d.id) Object.assign(S.expenses.find((x) => x.groupId === d.groupId && x.id === d.id), { ...rec, edited: true });
     else S.expenses.push({ id: uid(), createdAt: nowIso(), createdBy: S.me, ...rec });
     const repeated = runRepeats();
@@ -2255,8 +2401,10 @@ const actions = {
     loadDraftPhotos(p.groupId);
   },
   'save-payment': async () => {
-    const d = ui.draft, amount = parseAmt(d.amountStr, d.currency);
+    const d = ui.draft, ar = parseAmtResult(d.amountStr, d.currency);
     if (d.from === d.to) return toast('Pick two different people.');
+    if (!ar.ok) return toast(ar.err || 'Check amount.');
+    const amount = ar.amount;
     if (!amount) return toast('Enter an amount.');
     if (d.id && viewState(S.payments, d.id, d.groupId) !== 'ok') return leaveDeleted(d);
     const { photos, removed } = await savePhotos(d, d.id && S.payments.find((x) => x.groupId === d.groupId && x.id === d.id));
@@ -2559,14 +2707,48 @@ const actions = {
   },
   'gmore-open': () => { ui.gSheet = 'more'; render(); },
   'gfilter-open': () => { ui.gSheet = 'filter'; render(); },
-  'gsheet-close': () => { ui.gSheet = null; render(); },
+  'afilter-open': () => { ui.gSheet = 'afilter'; render(); },
+  'sfilter-open': () => { ui.gSheet = 'sfilter'; ui.searchSkipFocus = true; render(); },
+  'gsheet-close': () => { if (ui.gSheet === 'sfilter') ui.searchSkipFocus = true; ui.gSheet = null; render(); },
+  'g-search': (d) => {
+    ui.gSheet = null; ui.q = '';
+    ui.sf = { kind: 'all', gid: d.gid || '', cat: '' };
+    ui.searchForceFocus = true; ui.searchSkipFocus = false;
+    go('#/search');
+  },
   'gf-mode': (d) => { ui.gf[d.gid] = { ...(ui.gf[d.gid] || { cat: '' }), mode: d.m }; render(); },
   'gf-clear': (d) => { delete ui.gf[d.gid]; render(); },
   'af-mode': (d) => { ui.af.mode = d.m; render(); },
   'af-clear': () => { ui.af = { mode: 'all', gid: '' }; render(); },
   'search-clear': () => { ui.q = ''; ui.searchSkipFocus = true; render(); document.getElementById('search-box')?.focus(); },
   'sf-kind': (d) => { ui.sf.kind = d.k; ui.searchSkipFocus = true; render(); },
+  'sf-reset': () => { ui.sf = { kind: 'all', gid: '', cat: '' }; ui.searchSkipFocus = true; render(); },
   'sf-clear': () => { ui.q = ''; ui.sf = { kind: 'all', gid: '', cat: '' }; ui.searchSkipFocus = true; render(); },
+  'math-op': (d) => {
+    if (!ui.draft) return;
+    const el = resolveMathInput(d.target);
+    if (!el || el.readOnly) return;
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    const next = el.value.slice(0, start) + d.op + el.value.slice(end);
+    if (next.length > 80) return;
+    applyDraftInputValue(el, next);
+    el.focus();
+    const caret = start + d.op.length;
+    try { el.setSelectionRange(caret, caret); } catch {}
+  },
+  'math-eq': (d) => {
+    if (!ui.draft) return;
+    const el = resolveMathInput(d.target);
+    if (!el || el.readOnly) return;
+    const r = parseAmtResult(el.value, ui.draft.currency);
+    if (!r.ok) { toast(r.err || 'Check expression.'); el.focus(); return; }
+    if (!r.isExpr) return;
+    const next = r.amount ? toInput(r.amount, ui.draft.currency) : '0';
+    applyDraftInputValue(el, next);
+    el.focus();
+    try { el.setSelectionRange(next.length, next.length); } catch {}
+  },
 };
 
 function stepViewer(dir) {
@@ -2584,6 +2766,17 @@ document.addEventListener('touchend', (e) => {
   swipeX = null;
   if (Math.abs(dx) > 50) { ui.swiped = Date.now(); stepViewer(dx < 0 ? 1 : -1); }
 });
+document.addEventListener('pointerdown', (e) => {
+  // Keep focus inside the active amount input while tapping Quick Math buttons on touch screens.
+  if (e.target.closest?.('.math-btn')) e.preventDefault();
+});
+document.addEventListener('focusin', (e) => {
+  const el = e.target;
+  if (el?.matches?.('input[data-in="x-val"], input[data-in="x-pay"]') && ui.draft?.type === 'expense') {
+    ui.mathTarget = { kind: el.dataset.in, id: el.dataset.id };
+    updateMathUi('s-math', el.value, ui.draft.currency);
+  }
+});
 document.addEventListener('click', (e) => {
   if (ui.swiped && Date.now() - ui.swiped < 400) return; // the tap that ended a swipe must not close the viewer
   const el = e.target.closest('[data-act]');
@@ -2598,7 +2791,9 @@ const inputs = {
   d: (v, ds) => { ui.draft[ds.k] = v; if (ds.re) render(); },
   'x-amount': (v) => { ui.draft.amountStr = v; refreshSplit(); },
   'x-cur': (v) => { ui.draft.currency = v; refreshSplit(); },
-  'x-group': (v) => { const x = ui.draft, def = groupDefaultSplit(v); x.groupId = v; x.keep = []; x.inc = def.inc; x.vals = def.vals; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = def.method; render(); },
+  'p-amount': (v) => { ui.draft.amountStr = v; updateMathUi('p-math', v, ui.draft.currency); },
+  'p-cur': (v) => { ui.draft.currency = v; updateMathUi('p-math', ui.draft.amountStr, v); },
+  'x-group': (v) => { const x = ui.draft, def = groupDefaultSplit(v); x.groupId = v; x.keep = []; x.inc = def.inc; x.vals = def.vals; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = def.method; ui.mathTarget = null; render(); },
   'gf-cat': (v, ds) => { ui.gf[ds.gid] = { ...(ui.gf[ds.gid] || { mode: 'all' }), cat: v }; render(); },
   'af-gid': (v) => { ui.af.gid = v; render(); },
   'g-def-split': async (v, ds) => {
@@ -2640,8 +2835,11 @@ const inputs = {
   },
   search: (v) => {
     ui.q = v;
+    const data = searchMatchData();
     const res = document.getElementById('results');
-    if (res) res.innerHTML = searchResults();
+    if (res) res.innerHTML = searchResults(data);
+    const sfb = document.getElementById('sf-bar');
+    if (sfb) sfb.innerHTML = searchBarHtml(data);
     const wrap = document.getElementById('search-box')?.closest('.search-wrap');
     if (!wrap) return;
     const x = wrap.querySelector('.search-x');
@@ -2701,12 +2899,17 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowLeft') { e.preventDefault(); stepViewer(-1); return; }
     if (e.key === 'ArrowRight') { e.preventDefault(); stepViewer(1); return; }
   }
-  if (e.key !== 'Enter') return;
+  if (e.key !== 'Enter' || e.isComposing) return;
   if (e.target.id === 'prompt-input') { e.preventDefault(); actions['modal-ok'](); }
   if (e.target.id === 'ob-name') actions.onboard();
   if (e.target.id === 'lock-pin') actions.unlock();
   if (e.target.id === 'pin-off-input') actions['lock-off-confirm']();
   if (e.target.id?.startsWith('auth-')) actions['auth-submit']();
+  if (e.target.matches?.('#x-amount-in, #p-amount-in, input[data-in="x-val"], input[data-in="x-pay"]') && hasMathOp(e.target.value)) {
+    e.preventDefault();
+    const target = e.target.id === 'x-amount-in' ? 'x-amount' : e.target.id === 'p-amount-in' ? 'p-amount' : 'split';
+    actions['math-eq']({ target });
+  }
 });
 
 // Boot

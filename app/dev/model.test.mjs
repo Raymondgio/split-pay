@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -770,6 +770,63 @@ test('UX contracts for compact Group layout, collapsible balances, and strict 1-
     assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
   }
   assert.match(cssSrc, /\.gbar\s*\{[^}]*flex-wrap:\s*nowrap/);
+  assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
+});
+
+test('evalMoneyExpr parses arithmetic expressions with Rust separator rules, leading decimals, and safe rounding', () => {
+  assert.deepEqual(evalMoneyExpr('120.000*1.11', 0), { ok: true, amount: 133200, isExpr: true, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('0.5*100000', 0), { ok: true, amount: 50000, isExpr: true, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('0.125*80000', 0), { ok: true, amount: 10000, isExpr: true, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('12.50+7.50', 2), { ok: true, amount: 2000, isExpr: true, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('2.01/2', 2), { ok: true, amount: 101, isExpr: true, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('1.005', 2), { ok: true, amount: 100500, isExpr: false, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('(45000+32000)*1.1', 0), { ok: true, amount: 84700, isExpr: true, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('150000÷3−1000×2', 0), { ok: true, amount: 48000, isExpr: true, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('100000+(-20000)', 0), { ok: true, amount: 80000, isExpr: true, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('0', 0), { ok: true, amount: 0, isExpr: false, incomplete: false, err: '' });
+  assert.deepEqual(evalMoneyExpr('', 0), { ok: false, amount: 0, isExpr: false, incomplete: false, err: '' });
+});
+
+test('evalMoneyExpr reports calm incomplete states and rejects unsafe or invalid expressions', () => {
+  for (const s of ['120000+', '(50000+', '120000*1.', '(50000']) {
+    const r = evalMoneyExpr(s, 0);
+    assert.equal(r.ok, false, s);
+    assert.equal(r.incomplete, true, s);
+  }
+  assert.equal(evalMoneyExpr('100/0', 0).err, 'Cannot divide by 0');
+  assert.equal(evalMoneyExpr('10-50', 0).err, 'Cannot be negative');
+  assert.equal(evalMoneyExpr('-5', 0).err, 'Cannot be negative');
+  assert.equal(evalMoneyExpr('1000000000000000+1', 0).err, 'Amount too large');
+  assert.equal(evalMoneyExpr('1+'.repeat(41) + '1', 0).err, 'Expression too long');
+  assert.equal(evalMoneyExpr('(((((((((1)))))))))', 0).err, 'Too many brackets');
+  assert.equal(evalMoneyExpr('alert(1)', 0).err, 'Invalid symbol');
+  assert.equal(evalMoneyExpr('12(3)', 0).err, 'Check expression');
+  assert.equal(evalMoneyExpr('1+1', 9).err, 'Unknown currency');
+});
+
+test('activeActivityFilterCount and activeSearchFilterCount count valid active filters', () => {
+  assert.equal(activeActivityFilterCount(null), 0);
+  assert.equal(activeActivityFilterCount({ mode: 'all', gid: '' }), 0);
+  assert.equal(activeActivityFilterCount({ mode: 'bogus', gid: '   ' }), 0);
+  assert.equal(activeActivityFilterCount({ mode: 'involved', gid: '' }), 1);
+  assert.equal(activeActivityFilterCount({ mode: 'payments', gid: 'g1' }), 2);
+
+  assert.equal(activeSearchFilterCount(undefined), 0);
+  assert.equal(activeSearchFilterCount({ kind: 'all', gid: '', cat: '' }), 0);
+  assert.equal(activeSearchFilterCount({ kind: 'x', gid: ' ', cat: ' ' }), 0);
+  assert.equal(activeSearchFilterCount({ kind: 'e', gid: '', cat: '' }), 1);
+  assert.equal(activeSearchFilterCount({ kind: 'p', gid: 'g1', cat: '' }), 2);
+  assert.equal(activeSearchFilterCount({ kind: 'e', gid: 'g1', cat: '🍽️' }), 3);
+});
+
+test('UX contracts for Phase A Quick Math, Activity/Search Filter sheets, and Search in group', () => {
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const cssSrc = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
+  for (const token of ['evalMoneyExpr', 'parseAmtResult', 'math-bar', 'math-btn', 'math-op', 'math-eq', 'math-readout', 'activity-filter-sheet', 'search-filter-sheet', 'afilter-open', 'sfilter-open', 'g-search', 'Search in group', 'filterSheetHtml', 'filterBarHtml', 'p-cur', 'p-amount']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.match(cssSrc, /\.top\s+\.gbtn\s*\{[^}]*flex:\s*none/);
+  assert.match(cssSrc, /\.math-btn\s*\{[^}]*min-height:\s*44px/);
   assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
 });
 

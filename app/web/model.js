@@ -779,3 +779,138 @@ export function recentTemplates(expenses, groupId, limit = 4) {
   }
   return out;
 }
+
+/** Count active activity filters (0, 1, or 2) from an activity filter object. */
+export function activeActivityFilterCount(af) {
+  if (!isObj(af)) return 0;
+  const mode = af.mode === 'involved' || af.mode === 'payments' ? 1 : 0;
+  const gid = typeof af.gid === 'string' && af.gid.trim() ? 1 : 0;
+  return mode + gid;
+}
+
+/** Count active search filters (0, 1, 2, or 3) from a search filter object. */
+export function activeSearchFilterCount(sf) {
+  if (!isObj(sf)) return 0;
+  const kind = sf.kind === 'e' || sf.kind === 'p' ? 1 : 0;
+  const gid = typeof sf.gid === 'string' && sf.gid.trim() ? 1 : 0;
+  const cat = typeof sf.cat === 'string' && sf.cat.trim() ? 1 : 0;
+  return kind + gid + cat;
+}
+
+/** Parse and evaluate a bounded money expression without eval(), matching Rust parse_amount separator rules. */
+export function evalMoneyExpr(raw, decimals = 0) {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 4) {
+    return { ok: false, amount: 0, isExpr: false, incomplete: false, err: 'Unknown currency' };
+  }
+  const s = String(raw ?? '').trim().replace(/−/g, '-').replace(/×/g, '*').replace(/÷/g, '/').replace(/\s+/g, '');
+  if (!s) return { ok: false, amount: 0, isExpr: false, incomplete: false, err: '' };
+  const isExpr = /[+\-*/()]/.test(s);
+  if (s.length > 80) return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Expression too long' };
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (/[0-9.,]/.test(ch)) {
+      let num = '';
+      while (i < s.length && /[0-9.,]/.test(s[i])) num += s[i++];
+      if (!/\d/.test(num)) return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Check number' };
+      if ((num.endsWith('.') || num.endsWith(',')) && isExpr) {
+        return { ok: false, amount: 0, isExpr, incomplete: true, err: 'Type next number…' };
+      }
+      let parsed;
+      if (/^0[.,]\d+$/.test(num)) {
+        // Leading 0. or 0, is always a decimal fraction, even with 3+ digits (e.g. 0.125).
+        parsed = parseFloat(num.replace(',', '.'));
+      } else {
+        const lastSep = Math.max(num.lastIndexOf('.'), num.lastIndexOf(','));
+        if (lastSep !== -1 && num.length - lastSep - 1 >= 1 && num.length - lastSep - 1 <= 2) {
+          const intPart = num.slice(0, lastSep).replace(/[.,]/g, '');
+          const fracPart = num.slice(lastSep + 1);
+          parsed = parseFloat(`${intPart || '0'}.${fracPart}`);
+        } else {
+          parsed = parseFloat(num.replace(/[.,]/g, ''));
+        }
+      }
+      if (!Number.isFinite(parsed)) return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Check number' };
+      tokens.push({ t: 'n', v: parsed });
+    } else if ('+-*/()'.includes(ch)) {
+      tokens.push({ t: ch });
+      i++;
+    } else {
+      return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Invalid symbol' };
+    }
+  }
+  let pos = 0;
+  let depth = 0;
+  let unaryDepth = 0;
+  let incomplete = false;
+  const parseExpr = () => {
+    let left = parseTerm();
+    while (pos < tokens.length && (tokens[pos].t === '+' || tokens[pos].t === '-')) {
+      const op = tokens[pos++].t;
+      const right = parseTerm();
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  };
+  const parseTerm = () => {
+    let left = parseFactor();
+    while (pos < tokens.length && (tokens[pos].t === '*' || tokens[pos].t === '/')) {
+      const op = tokens[pos++].t;
+      const right = parseFactor();
+      if (op === '/') {
+        if (right === 0) throw new Error('Cannot divide by 0');
+        left /= right;
+      } else left *= right;
+    }
+    return left;
+  };
+  const parseFactor = () => {
+    if (pos >= tokens.length) {
+      incomplete = true;
+      throw new Error('Type next number…');
+    }
+    const tok = tokens[pos++];
+    if (tok.t === '+' || tok.t === '-') {
+      if (++unaryDepth > 8) throw new Error('Too many signs');
+      try {
+        const v = parseFactor();
+        return tok.t === '-' ? -v : v;
+      } finally {
+        unaryDepth--;
+      }
+    }
+    if (tok.t === '(') {
+      if (++depth > 8) throw new Error('Too many brackets');
+      try {
+        const v = parseExpr();
+        if (!tokens[pos]) {
+          incomplete = true;
+          throw new Error('Missing ")"');
+        }
+        if (tokens[pos++].t !== ')') throw new Error('Missing ")"');
+        return v;
+      } finally {
+        depth--;
+      }
+    }
+    if (tok.t === 'n') return tok.v;
+    throw new Error('Check expression');
+  };
+  try {
+    const res = parseExpr();
+    if (pos !== tokens.length) throw new Error('Check expression');
+    if (!Number.isFinite(res)) throw new Error('Invalid number');
+    if (res < 0) return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Cannot be negative' };
+    const scale = 10 ** decimals;
+    // Epsilon avoids binary float drops like 1.005 * 100 = 100.49999999999999.
+    const amount = Math.floor(res * scale + 0.5 + 1e-9);
+    if (!Number.isSafeInteger(amount) || amount > 1e15) {
+      return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Amount too large' };
+    }
+    return { ok: true, amount, isExpr, incomplete: false, err: '' };
+  } catch (e) {
+    return { ok: false, amount: 0, isExpr, incomplete, err: e.message || 'Check expression' };
+  }
+}
+
