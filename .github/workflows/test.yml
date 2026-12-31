@@ -19,3 +19,28 @@ jobs:
         run: cargo test --locked --manifest-path app/core/Cargo.toml
       - name: JS tests (model + built core.wasm)
         run: node app/dev/model.test.mjs && node app/dev/core.test.mjs
+      - name: OSV-Scanner dependency check
+        shell: bash
+        run: |
+          set -euo pipefail
+          OSV_VERSION="v2.8.1"
+          case "$(uname -m)" in
+            x86_64|amd64)
+              OSV_ASSET="osv-scanner_linux_amd64"
+              OSV_SHA256="57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+              ;;
+            aarch64|arm64)
+              OSV_ASSET="osv-scanner_linux_arm64"
+              OSV_SHA256="883a9bd165b837e92a745ec87d7a307d663420009f553d1a78415a399a7d63fc"
+              ;;
+            *)
+              echo "Unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/${OSV_ASSET}" \
+            -o "${RUNNER_TEMP}/osv-scanner"
+          echo "${OSV_SHA256}  ${RUNNER_TEMP}/osv-scanner" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/osv-scanner"
+          "${RUNNER_TEMP}/osv-scanner" scan source -r .
