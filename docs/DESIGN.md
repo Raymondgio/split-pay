@@ -248,8 +248,8 @@ Font: Space Grotesk. Page width: 520 px at most, designed for a phone first.
 | `.card`, `.gsum`, `.gbar`, `.chip`, `.chips`, `.filter-sel`, `.tpl-chip` | Boxed content, collapsible group balance card, 1-row group action bar, pill buttons, filter dropdowns, and quick-fill chips |
 | `.btn` (`.ghost`, `.danger`, `.danger-solid`), `.bottom` | Main buttons, fixed at the bottom of forms |
 | `nav.tabs`, `.tab-dot`, `.fab` | Four tabs (Groups, Friends, Activity with unread dot, Account) and the Add button |
-| `.field`, `.input`, `.search-wrap`, `.seg`, `.check`, `.switch`, `.mbar`, `details.settled-box` | Form controls, search box with clear, member breakdown bars, and settled disclosure |
-| `dialog.psheet`, `dialog.viewer`, `.rsheet`, `.backdrop` | Bottom sheets, `#confirm-sheet` / `#prompt-sheet` dialogs (replacing browser popups), and photo viewer |
+| `.field`, `.input`, `.search-wrap`, `.math-bar`, `.math-btn`, `.math-readout`, `.seg`, `.check`, `.switch`, `.mbar`, `details.settled-box` | Form controls, search box with clear, Quick Math 5-column operator bar and live readout, member breakdown bars, and settled disclosure |
+| `dialog.psheet`, `dialog.viewer`, `.rsheet`, `.backdrop` | Bottom sheets (including unified Group, Activity, and Search filter sheets plus `Search in group` in Group `More ▾`), `#confirm-sheet` / `#prompt-sheet` dialogs (replacing browser popups), and photo viewer |
 | `.empty`, `.hint`, `.banner`, `.toast` | Empty state, help or error text, messages |
 
 ### 4.3 Screen map
