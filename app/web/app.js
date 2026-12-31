@@ -4,10 +4,11 @@ import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signO
   createGroup, addFriend, revokeSlot, rotateSlotCode, resetGroupLink, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos,
   markLocalPhoto, clearLocalSyncStorage } from './sync.js';
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed,
-  esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats, sumFor, csvCell, isSafePhotoData } from './model.js';
+  esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats, sumFor, csvCell, isSafePhotoData,
+  friendItems, filterGroupItems, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults } from './model.js';
 
 // Constants
-const APP_VERSION = '2.4.7';
+const APP_VERSION = '2.4.8';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -37,7 +38,8 @@ let S = null;
 let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so it can be downloaded)
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, conv: {},
   auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
-  join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null };
+  join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null,
+  gf: {}, af: { mode: 'all', gid: '' }, settledOpen: false };
 const $app = document.getElementById('app');
 
 async function saveQuiet() { if (S) await kvPut('state', S); }
@@ -59,6 +61,7 @@ function migrate(s) {
   s.settings.categories ||= structuredClone(DEFAULT_CATS);
   s.settings.presets ||= [];
   s.settings.rates ||= {};
+  s.settings.groupDefaults = cleanPlainMap(s.settings.groupDefaults);
   s.settings.lock ??= null;
   s.people ||= []; s.groups ||= []; s.expenses ||= []; s.payments ||= []; s.activity ||= [];
   for (const e of s.expenses) e.repeat ??= 'none';
@@ -291,21 +294,31 @@ function vLock() {
 function vGroups() {
   const gs = liveGroups();
   const total = Object.create(null);
+  const meta = new Map();
   let anyErr = false;
   const add = (nets) => { for (const c of Object.keys(nets)) total[c] = (total[c] || 0) + nets[c]; };
-  const cards = gs.map((g) => {
+  for (const g of gs) {
     const res = groupBalResult(g);
-    let end;
     if (!res.ok) {
       anyErr = true;
-      end = `<div class="end neg"><b>Balance error</b></div>`;
+      meta.set(g.id, { ok: false, hasItems: hasItems(g), nets: Object.create(null) });
     } else {
       const nets = myNets(res.data); add(nets);
-      end = netsHtml(nets, 'settled up');
+      meta.set(g.id, { ok: true, hasItems: hasItems(g), nets });
     }
+  }
+  const renderCard = (g) => {
+    const m = meta.get(g.id);
+    const end = !m.ok ? `<div class="end neg"><b>Balance error</b></div>` : netsHtml(m.nets, 'settled up');
     return `<button type="button" class="row" data-act="go" data-to="#/g/${esc(g.id)}"><div class="tile">${typeIcon(g.type)}</div>
       <div class="mid"><b>${esc(g.name)}</b><small>${peopleCount(g.memberIds.length)} · ${esc(g.type)}${tripText(g)}</small></div>${end}</button>`;
-  }).join('');
+  };
+  const { active, settled } = splitSettledGroups(gs, (g) => meta.get(g.id));
+  const activeCards = active.map(renderCard).join('');
+  const settledCards = settled.map(renderCard).join('');
+  const settledOpen = ui.settledOpen || !active.length;
+  const settledDrawer = settled.length
+    ? `<details class="settled-box" id="settled-details"${settledOpen ? ' open' : ''}><summary class="settled-sum">Settled groups (${settled.length})</summary><div>${settledCards}</div></details>` : '';
   const keys = Object.keys(total).filter((c) => total[c] !== 0).sort((a, b) => Math.abs(total[b]) - Math.abs(total[a]));
   const line = (c) => `${total[c] > 0 ? 'you are owed' : 'you owe'} ${fmt(total[c], c)}`;
   const errSub = anyErr ? `<div class="sub neg">Some groups have a balance error</div>` : '';
@@ -316,11 +329,13 @@ function vGroups() {
        ${keys.slice(1).map((c) => `<div class="sub ${total[c] > 0 ? 'pos' : 'neg'}">and ${line(c)}</div>`).join('')}${errSub}</div>`;
   const canAdd = gs.length;
   const waiting = !gs.length && !sync.groupsReady && sync.user;
+  const emptyHtml = !gs.length ? (waiting ? '<div class="hint" style="text-align:left">Loading your groups…</div>' : `<div class="empty"><b>No groups yet</b>Create a group, then invite your friends with a link.</div>`) : '';
   return `<div class="page"><div class="top"><h1>Split Pay</h1>
       <button type="button" class="icon-btn" data-act="go" data-to="#/search" aria-label="Search">${I.search}</button>
       <button type="button" class="icon-btn right" data-act="new-group" aria-label="New group">${I.plus}</button></div>
     ${verifyBanner()}${hero}<div class="lbl">Groups</div>
-    ${cards || (waiting ? '<div class="hint" style="text-align:left">Loading your groups…</div>' : `<div class="empty"><b>No groups yet</b>Create a group, then invite your friends with a link.</div>`)}
+    ${activeCards || emptyHtml}
+    ${settledDrawer}
     <button type="button" class="btn ghost" style="margin-top:18px" data-act="new-group">+ Create a group</button>
     </div>${canAdd ? fab() : ''}${tabs('groups')}`;
 }
@@ -362,19 +377,28 @@ function vGroup(g) {
   const lines = myLines(bal);
   const nets = myNets(bal);
   const items = itemsOf((x) => x.groupId === g.id);
+  const f = ui.gf[g.id] || { mode: 'all', cat: '' };
+  const cats = [...new Set(items.filter((x) => x.kind === 'e' && typeof x.e.category === 'string' && x.e.category).map((x) => x.e.category))];
+  const filtered = filterGroupItems(items, S.me, f);
   const netKeys = Object.keys(nets).filter((c) => nets[c] !== 0);
   const sum = !res.ok ? `<div class="banner warn">Balances could not be calculated: ${esc(res.error)}</div>`
     : !items.length ? '' : `<div class="sum">${netKeys.length
       ? netKeys.map((c) => `<b class="${nets[c] > 0 ? 'pos' : 'neg'}">${nets[c] > 0 ? 'You are owed' : 'You owe'} ${fmt(nets[c], c)}</b>`).join('')
       : '<b>You are settled up</b>'}${lines.map((l) => `<div>${l.amount > 0 ? debtText(l.other, S.me, l.amount, l.cur) : debtText(S.me, l.other, -l.amount, l.cur)}</div>`).join('')}</div>`;
+  const chip = (k, label) => `<button type="button" class="chip" data-act="gf-mode" data-gid="${esc(g.id)}" data-m="${k}" aria-pressed="${f.mode === k}">${label}</button>`;
+  const catSel = cats.length >= 2 || f.cat
+    ? `<select class="filter-sel${f.cat ? ' active' : ''}" data-in="gf-cat" data-gid="${esc(g.id)}" aria-label="Filter by category"><option value="">All categories</option>${(f.cat && !cats.includes(f.cat) ? [f.cat, ...cats] : cats).map((c) => opt(c, `${c} ${catName(c)}`, f.cat)).join('')}</select>` : '';
+  const filterBar = items.length ? `<div class="chips" role="group" aria-label="Filter group items">${chip('all', 'All')}${chip('involved', 'Involved')}${chip('paid', 'Paid by me')}${chip('payments', 'Payments')}${catSel}</div>` : '';
   let lastMonth = '';
-  const list = items.map((it) => {
+  const list = filtered.map((it) => {
     const dt = safeDate(it.date);
     const month = dt ? dt.toLocaleString('en-US', { month: 'long', year: 'numeric' }) : 'Unknown date';
     const head = month !== lastMonth ? `<div class="lbl">${month}</div>` : '';
     lastMonth = month;
     return head + rowHtml(it);
   }).join('');
+  const listHtml = !items.length ? `<div class="empty"><b>No expenses yet</b>Tap + to add the first one.</div>`
+    : list || `<div class="empty"><b>No items match this filter</b>Try switching back to All or clearing the category.<div style="margin-top:14px"><button type="button" class="chip" data-act="gf-clear" data-gid="${esc(g.id)}">Clear filter</button></div></div>`;
   const pend = g.memberIds.filter((id) => person(id).slot).length;
   const sub = `${peopleCount(g.memberIds.length)}${pend ? ` (${pend} pending)` : ''} · ${esc(g.type)}${tripText(g)}`;
   return `<div class="page"><div class="top"><button class="icon-btn" data-act="go" data-to="#/" aria-label="Back">${I.back}</button><span></span>
@@ -391,7 +415,8 @@ function vGroup(g) {
       <button class="chip" data-act="go" data-to="#/g/${esc(g.id)}/wb">Whiteboard</button>
       <button class="chip" data-act="share-summary" data-gid="${esc(g.id)}">Share</button>
       <button class="chip" data-act="export-csv" data-gid="${esc(g.id)}">Export</button></div>
-    ${list || `<div class="empty"><b>No expenses yet</b>Tap + to add the first one.</div>`}
+    ${filterBar}
+    ${listHtml}
     </div>${fab(g.id)}${tabs('groups')}`;
 }
 
@@ -451,6 +476,17 @@ function vGroupSettings(g) {
       ${!used.has(id) ? `<button type="button" class="chip" data-act="slot-revoke" data-gid="${esc(g.id)}" data-id="${esc(id)}">Remove</button>` : ''}</div>`
       : `<p class="hint" style="text-align:left;margin:6px 0 0">Only the invite creator or group owner can share, link, or reset this invite.</p>`}</div>`;
   };
+  const defPresets = S.settings.presets.filter((p) => Array.isArray(p.ids) && g.memberIds.some((id) => p.ids.includes(id)));
+  const defOpts = [
+    ['', 'Equal (all joined members)'],
+    ['method:exact', 'Exact amounts'],
+    ['method:percent', 'Percentages (%)'],
+    ['method:shares', 'Shares'],
+    ['method:adjust', 'Adjustment'],
+    ...defPresets.map((p) => [`preset:${p.id}`, `Preset: ${p.name}`]),
+  ];
+  const rawDef = S.settings.groupDefaults?.[g.id] || '';
+  const defVal = defOpts.some(([v]) => v === rawDef) ? rawDef : '';
   return `<div class="page sheet">${topBack('Group settings')}
     <label class="lbl" for="gs-name">Name</label><input id="gs-name" class="input" data-in="g-name" data-gid="${esc(g.id)}" value="${esc(g.name)}" maxlength="30">
     <label class="lbl" for="gs-type">Type</label><select id="gs-type" class="input" data-in="g-type" data-gid="${esc(g.id)}">${Object.keys(TYPES).map((t) => opt(t, `${typeIcon(t)}  ${t}`, g.type)).join('')}</select>
@@ -460,6 +496,9 @@ function vGroupSettings(g) {
     <div class="lbl">Members</div>
     ${g.memberIds.map(memberRow).join('')}
     <button type="button" class="btn ghost" style="margin-top:10px" data-act="go" data-to="#/g/${esc(g.id)}/add">+ Add group members</button>
+    <label class="lbl" for="gs-def-split">Default split</label>
+    <select id="gs-def-split" class="input" data-in="g-def-split" data-gid="${esc(g.id)}">${defOpts.map(([v, l]) => opt(v, l, defVal)).join('')}</select>
+    <p class="hint" style="text-align:left;margin-top:6px">Saved on this phone. Pre-fills new expenses in this group.</p>
     <div class="lbl">Group link</div>
     <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">Anyone with this link can join. Resetting stops the old link from working.</p>
       <div class="acts" style="margin:0"><button type="button" class="chip pri" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button>
@@ -637,10 +676,19 @@ const draftMembers = (d) => [...new Set([...group(d.groupId).memberIds, ...(d.ke
 const isPending = (id) => { const p = person(id); return !!(p.slot && p.pending); };
 /** New expenses tick everyone except pending invites, so people who haven't joined don't take a share. */
 const freshInc = (gid) => { const inc = {}; for (const id of group(gid)?.memberIds || []) if (isPending(id)) inc[id] = false; return inc; };
+const groupDefaultSplit = (gid) => {
+  const m = group(gid)?.memberIds || [];
+  const pendingSet = new Set(m.filter(isPending));
+  const def = applyGroupDefault(S.settings.groupDefaults?.[gid], m, pendingSet, S.settings.presets);
+  const vals = {};
+  if (def.method === 'shares') for (const id of m) if (def.inc[id] !== false) vals[id] = '1';
+  return { ...def, vals };
+};
 function newExpenseDraft(gid) {
   const g = group(gid) || liveGroups()[0];
+  const def = groupDefaultSplit(g.id);
   return { type: 'expense', id: null, groupId: g.id, desc: '', category: S.settings.categories[0]?.e || '🧾', amountStr: '', currency: S.settings.currency, date: today(), note: '',
-    method: 'equal', inc: freshInc(g.id), vals: {}, payerMode: 'single', payerId: S.me, payAmts: {}, with: {}, repeat: 'none', photos: [] };
+    method: def.method, inc: def.inc, vals: def.vals, payerMode: 'single', payerId: S.me, payAmts: {}, with: {}, repeat: 'none', photos: [] };
 }
 function draftCalc(d) {
   const cur = d.currency, m = draftMembers(d);
@@ -757,6 +805,7 @@ function vExpenseView() {
     ${e.repeat && e.repeat !== 'none' ? `<div class="lbl">Repeat</div><div>${esc(Object.hasOwn(REPEATS, e.repeat) ? REPEATS[e.repeat] : e.repeat)}</div>` : ''}
     ${tiles ? `<div class="lbl">Photos (${d.photos.length} of ${MAX_PHOTOS})</div><div class="ph-strip">${tiles}</div>` : ''}
     ${rcp ? `<button class="boxrow" style="width:100%;margin-top:12px" data-act="view-receipt" data-gid="${esc(e.groupId)}" data-id="${esc(e.id)}"><span>Receipt items (${esc(rcp.items.length)})</span><b class="pos">View</b></button>` : ''}
+    <button type="button" class="btn ghost" style="margin-top:20px" data-act="dup-expense" data-gid="${esc(e.groupId)}" data-id="${esc(e.id)}">Duplicate expense</button>
   </div>`;
 }
 function vSplit() {
@@ -1158,7 +1207,7 @@ function vFriends() {
     const keys = Object.keys(n).filter((c) => n[c] !== 0);
     const end = keys.length ? `<div class="end">${keys.map((c) => `<span class="${n[c] > 0 ? 'pos' : 'neg'}">${n[c] > 0 ? 'owes you' : 'you owe'}<b>${fmt(n[c], c)}</b></span>`).join('')}</div>` : `<div class="end mut">settled up</div>`;
     const shared = liveGroups().filter((g) => g.memberUids.includes(p.id)).map((g) => g.name);
-    return `<div class="row">${av(p.id)}<div class="mid"><b>${esc(p.name)}</b><small>${esc(shared.join(', '))}</small></div>${end}</div>`;
+    return `<button type="button" class="row" data-act="go" data-to="#/friend/${esc(encodeURIComponent(p.id))}">${av(p.id)}<div class="mid"><b>${esc(p.name)}</b><small>${esc(shared.join(', '))}</small></div>${end}<span class="row-chev" aria-hidden="true">›</span></button>`;
   }).join('');
   return `<div class="page"><div class="top"><h1>Friends</h1></div>
     ${anyErr ? '<div class="banner warn">Some group balances could not be calculated.</div>' : ''}
@@ -1166,13 +1215,58 @@ function vFriends() {
     ${rows ? '<p class="hint" style="margin-top:14px">Everyone who joined a group with you. Pending invites show only inside their group.</p>' : ''}
     </div>${liveGroups().length ? fab() : ''}${tabs('friends')}`;
 }
+function vFriend(fid) {
+  const f = person(fid);
+  const totals = Object.create(null);
+  let anyErr = false;
+  const entries = liveGroups().filter((g) => g.memberUids.includes(fid)).map((g) => {
+    const res = groupBalResult(g);
+    if (!res.ok) {
+      anyErr = true;
+      return { g, ok: false, lines: [], unsettled: false };
+    }
+    const lines = myLines(res.data).filter((x) => x.other === fid);
+    for (const l of lines) totals[l.cur] = (totals[l.cur] || 0) + l.amount;
+    return { g, ok: true, lines, unsettled: lines.some((l) => l.amount !== 0) };
+  }).sort((a, b) => (b.unsettled ? 1 : 0) - (a.unsettled ? 1 : 0) || a.g.name.localeCompare(b.g.name));
+  const netKeys = Object.keys(totals).filter((c) => totals[c] !== 0).sort((a, b) => Math.abs(totals[b]) - Math.abs(totals[a]));
+  const netHtml = netKeys.length
+    ? netKeys.map((c) => `<span class="net ${totals[c] > 0 ? 'pos' : 'neg'}">${totals[c] > 0 ? 'Owes you' : 'You owe'} ${fmt(totals[c], c)}</span>`).join('')
+    : `<span class="net mut">${anyErr ? 'Check balances' : 'All settled up'}</span>`;
+  const groupCards = entries.map(({ g, ok, lines }) => {
+    const body = !ok ? `<div class="lines neg">Balance could not be calculated.</div>`
+      : !lines.length ? `<div class="lines mut">Settled up</div>`
+        : lines.map((l) => {
+          const from = l.amount > 0 ? fid : S.me, to = l.amount > 0 ? S.me : fid, amt = Math.abs(l.amount);
+          return `<div class="lines">${debtText(from, to, amt, l.cur)}</div><div class="acts"><button type="button" class="chip" data-act="remind" data-gid="${esc(g.id)}" data-from="${esc(from)}" data-to="${esc(to)}" data-amount="${esc(amt)}" data-cur="${esc(l.cur)}">Remind</button><button type="button" class="chip pri" data-act="new-payment" data-gid="${esc(g.id)}" data-from="${esc(from)}" data-to="${esc(to)}" data-amount="${esc(amt)}" data-cur="${esc(l.cur)}">Settle up</button></div>`;
+        }).join('');
+    return `<div class="card"><button type="button" class="row" style="border-bottom:0;padding:0" data-act="go" data-to="#/g/${esc(g.id)}"><div class="tile">${typeIcon(g.type)}</div><div class="mid"><b>${esc(g.name)}</b><small>${esc(g.type)}${tripText(g)}</small></div><span class="row-chev" aria-hidden="true">›</span></button>${body}</div>`;
+  }).join('');
+  const sharedItems = friendItems(S, S.me, fid).map((it) => rowHtml(it, true)).join('');
+  return `<div class="page"><div class="top center"><button type="button" class="icon-btn" data-act="go" data-to="#/friends" aria-label="Back">${I.back}</button><h1>${esc(f.name)}</h1><span style="width:28px"></span></div>
+    <div class="friend-hero">${av(fid, 'lg')}<div class="fh-info"><b>${esc(f.name)}</b>${netHtml}</div></div>
+    ${anyErr ? '<div class="banner warn">Some group balances could not be calculated.</div>' : ''}
+    <div class="lbl">By group</div>
+    ${groupCards || '<div class="empty"><b>No shared groups</b>You do not share an active group with this person right now.</div>'}
+    <div class="lbl">Shared items</div>
+    ${sharedItems || '<div class="empty"><b>No shared items yet</b>Expenses and payments with this person will show up here.</div>'}
+    </div>${tabs('friends')}`;
+}
 function actTime(ts) {
   if (!ts) return '';
   const d = new Date(ts);
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 function vActivity() {
-  const rows = activityFeed(S, S.me).map((a) => {
+  const feed = activityFeed(S, S.me);
+  const gs = liveGroups();
+  const gid = gs.some((g) => g.id === ui.af.gid) ? ui.af.gid : '';
+  const chip = (k, label) => `<button type="button" class="chip" data-act="af-mode" data-m="${k}" aria-pressed="${ui.af.mode === k}">${label}</button>`;
+  const gSel = gs.length >= 2 || gid
+    ? `<select class="filter-sel${gid ? ' active' : ''}" data-in="af-gid" aria-label="Filter by group"><option value="">All groups</option>${gs.map((g) => opt(g.id, g.name, gid)).join('')}</select>` : '';
+  const filterBar = feed.length ? `<div class="chips" role="group" aria-label="Filter activity">${chip('all', 'All')}${chip('involved', 'Involved')}${chip('payments', 'Payments')}${gSel}</div>` : '';
+  const filtered = filterActivity(feed, { mode: ui.af.mode, groupId: gid });
+  const rows = filtered.map((a) => {
     const when = actTime(a.ts);
     if (a.kind === 'event') {
       return `<div class="act-item act-row"><div class="tile" aria-hidden="true">👥</div><div class="act-body"><div class="act-title">${esc(a.text)}</div>${when ? `<small>${when}</small>` : ''}</div></div>`;
@@ -1213,7 +1307,9 @@ function vActivity() {
     return a.deleted ? `<div class="act-item act-row is-del">${inner}</div>`
       : `<button type="button" class="act-item act-row" data-act="view-payment" data-gid="${esc(p.groupId)}" data-id="${esc(p.id)}">${inner}</button>`;
   }).join('');
-  return `<div class="page"><div class="top"><h1>Recent activity</h1></div>${rows || `<div class="empty"><b>Nothing yet</b>Changes you make will show up here.</div>`}</div>${tabs('activity')}`;
+  const body = !feed.length ? `<div class="empty"><b>Nothing yet</b>Changes you make will show up here.</div>`
+    : rows || `<div class="empty"><b>No activity matches this filter</b>Try switching back to All or clearing the group filter.<div style="margin-top:14px"><button type="button" class="chip" data-act="af-clear">Clear filter</button></div></div>`;
+  return `<div class="page"><div class="top"><h1>Recent activity</h1></div>${filterBar}${body}</div>${tabs('activity')}`;
 }
 function vAccount() {
   const light = S.settings.theme === 'light';
@@ -1405,6 +1501,14 @@ function render() {
   else if (parts[0] === 'g' && parts[1] && (parts[1] === ui.expectGroup || (!sync.groupsReady && !sync.error))) html = '<div class="boot">Split Pay</div>'; // still loading groups, or just created
   else if (parts[0] === 'search') html = vSearch();
   else if (parts[0] === 'friends') html = vFriends();
+  else if (parts[0] === 'friend' && parts[1]) {
+    let fid = '';
+    try { fid = decodeURIComponent(parts[1]); } catch {}
+    if (!fid) { history.replaceState(null, '', '#/friends'); html = vFriends(); }
+    else if (!sync.groupsReady && !sync.error && !friends().some((p) => p.id === fid)) html = '<div class="boot">Split Pay</div>';
+    else if (friends().some((p) => p.id === fid)) html = vFriend(fid);
+    else { history.replaceState(null, '', '#/friends'); html = vFriends(); }
+  }
   else if (parts[0] === 'activity') html = vActivity();
   else if (parts[0] === 'account') {
     html = parts[1] === 'rates' ? vRates() : parts[1] === 'categories' ? vCategories() : parts[1] === 'presets' ? vPresets() : parts[1] === 'lock' ? vLockSetup() : vAccount();
@@ -1599,7 +1703,7 @@ function resetUiTransient() {
   const stale = ui.modal;
   ui.modal = null;
   if (stale) stale.resolve(stale.kind === 'prompt' ? null : false);
-  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, locked: false, pinBusy: false });
+  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, gf: {}, af: { mode: 'all', gid: '' }, settledOpen: false, locked: false, pinBusy: false });
 }
 /** Someone logged in: their own (empty or saved) view on this phone. */
 function onAccount(uid) {
@@ -2076,7 +2180,7 @@ const actions = {
     S.settings.categories.push({ e, n }); await commit();
   },
   'cat-del': async (d) => { S.settings.categories.splice(+d.i, 1); await commit(); },
-  'preset-del': async (d) => { S.settings.presets = S.settings.presets.filter((p) => p.id !== d.id); await commit(); },
+  'preset-del': async (d) => { S.settings.presets = S.settings.presets.filter((p) => p.id !== d.id); S.settings.groupDefaults = cleanGroupDefaults(S.settings.groupDefaults, null, S.settings.presets); await commit(); },
   'lock-on': async () => {
     const a = document.getElementById('pin1').value, b = document.getElementById('pin2').value, err = document.getElementById('pin-err');
     if (!/^\d{4,8}$/.test(a)) { err.textContent = 'Use 4 to 8 digits.'; return; }
@@ -2213,6 +2317,29 @@ const actions = {
     if (await recheckVerified()) toast('Email verified');
     else toast('Not verified yet. Open the link in the email first.');
   },
+  'dup-expense': (d) => {
+    const e = S.expenses.find((x) => x.id === d.id && (!d.gid || x.groupId === d.gid));
+    const g = e && group(e.groupId);
+    if (!e || !g) return;
+    const memberSet = new Set(g.memberIds);
+    const prune = (m) => { const out = {}; for (const k of Object.keys(m || {})) if (memberSet.has(k)) out[k] = m[k]; return out; };
+    const copy = expenseDraft(e);
+    copy.id = null; copy.date = today(); copy.repeat = 'none'; copy.photos = []; copy.keep = [];
+    copy.inc = prune(copy.inc); copy.vals = prune(copy.vals); copy.payAmts = prune(copy.payAmts); copy.with = prune(copy.with);
+    if (copy.receipt?.items) for (const it of copy.receipt.items) it.who = it.who.filter((id) => memberSet.has(id));
+    if (!memberSet.has(copy.payerId)) copy.payerId = S.me;
+    if (copy.method === 'equal' && !g.memberIds.some((id) => copy.inc[id] !== false)) copy.inc = freshInc(g.id);
+    ui.fromView = false;
+    ui.draft = copy;
+    ui.payerSheet = false; ui.scanSheet = false;
+    history.replaceState(null, '', '#/expense');
+    render();
+    toast('Copied from previous expense');
+  },
+  'gf-mode': (d) => { ui.gf[d.gid] = { ...(ui.gf[d.gid] || { cat: '' }), mode: d.m }; render(); },
+  'gf-clear': (d) => { delete ui.gf[d.gid]; render(); },
+  'af-mode': (d) => { ui.af.mode = d.m; render(); },
+  'af-clear': () => { ui.af = { mode: 'all', gid: '' }; render(); },
 };
 
 function stepViewer(dir) {
@@ -2244,7 +2371,16 @@ const inputs = {
   d: (v, ds) => { ui.draft[ds.k] = v; if (ds.re) render(); },
   'x-amount': (v) => { ui.draft.amountStr = v; refreshSplit(); },
   'x-cur': (v) => { ui.draft.currency = v; refreshSplit(); },
-  'x-group': (v) => { const x = ui.draft; x.groupId = v; x.keep = []; x.inc = freshInc(v); x.vals = {}; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = 'equal'; render(); },
+  'x-group': (v) => { const x = ui.draft, def = groupDefaultSplit(v); x.groupId = v; x.keep = []; x.inc = def.inc; x.vals = def.vals; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = def.method; render(); },
+  'gf-cat': (v, ds) => { ui.gf[ds.gid] = { ...(ui.gf[ds.gid] || { mode: 'all' }), cat: v }; render(); },
+  'af-gid': (v) => { ui.af.gid = v; render(); },
+  'g-def-split': async (v, ds) => {
+    S.settings.groupDefaults ||= {};
+    if (v) S.settings.groupDefaults[ds.gid] = v;
+    else delete S.settings.groupDefaults[ds.gid];
+    await saveQuiet();
+    toast('Default split saved');
+  },
   'x-val': (v, ds) => { ui.draft.vals[ds.id] = v; refreshSplit(); },
   'x-pay': (v, ds) => { ui.draft.payAmts[ds.id] = v; refreshSplit(); },
   // Typing changes the screen at once; the upload waits until typing pauses.
@@ -2318,6 +2454,9 @@ document.addEventListener('change', async (e) => {
   const el = e.target.closest('select[data-in="slot-link"]');
   if (el) inputs[el.dataset.in](el.value, el.dataset, el);
 });
+$app.addEventListener('toggle', (e) => {
+  if (e.target?.id === 'settled-details') ui.settledOpen = e.target.open;
+}, true);
 document.addEventListener('keydown', (e) => {
   if (ui.viewer) {
     if (e.key === 'ArrowLeft') { e.preventDefault(); stepViewer(-1); return; }
