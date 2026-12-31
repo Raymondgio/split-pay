@@ -304,7 +304,7 @@ dialog.psheet .top { height: auto; }
 }
 dialog.psheet.form-sheet[open] { gap: 12px; }
 dialog.psheet .input { background: var(--bg); }
-.hero .big, .row .end, .person .amt, .stat b, .hbar-top b, .readout b, .rsums b, .field input.big, .num, .rtl, .ritem > b, .act-detail, .act-meta, .sum, .friend-hero .net, .mbar-meta, .tpl-amt {
+.hero .big, .row .end, .person .amt, .stat b, .hbar-top b, .readout b, .rsums b, .field input.big, .num, .rtl, .ritem > b, .act-detail, .act-meta, .sum, .gsum, .friend-hero .net, .mbar-meta, .tpl-amt {
   font-variant-numeric: tabular-nums;
 }
 .wb-meta { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 6px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -367,3 +367,47 @@ details.settled-box:not([open])::details-content { block-size: 0; }
 .tpl-chip { max-width: 240px; background: var(--surface); }
 .tpl-chip .tpl-name { overflow: hidden; text-overflow: ellipsis; }
 .tpl-chip .tpl-amt { color: var(--muted); font-size: 12px; font-weight: 500; flex: none; }
+
+/* Compact group main page: header, collapsible balances with inline Settle up, strict 1-row bar, and sheets */
+.gtop { gap: 6px; }
+.gtop-head { flex: 1; min-width: 0; }
+h2.gtop-title { font-size: 20px; line-height: 1.15; letter-spacing: -.3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gtop-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+.gsum { margin: 8px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line); font-size: 14px; }
+.gsum-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.gsum-toggle { flex: 1; min-width: 0; text-align: left; padding: 2px 0; min-height: 36px; border-radius: 8px; }
+.gsum-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.gsum-head { flex: 1; min-width: 0; }
+.gsum-head b { display: block; font-size: 15px; line-height: 1.25; }
+.gsum-meta { display: inline-flex; align-items: center; gap: 4px; margin-top: 2px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.gsum-meta::after {
+  content: ""; width: 14px; height: 14px; flex: none; background-color: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 6l4 4 4-4' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 6l4 4 4-4' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
+  rotate: 0deg;
+}
+.gsum-toggle[aria-expanded="true"] .gsum-meta::after { rotate: 180deg; }
+@media (prefers-reduced-motion: no-preference) {
+  .gsum-meta::after { transition: rotate 0.18s ease; }
+}
+.gsum-btn { flex: none; min-height: 36px; padding: 6px 14px; }
+.gsum-lines { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); display: grid; gap: 2px; font-size: 13.5px; }
+.gsum-lines[hidden] { display: none; }
+.gbar { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; margin: 10px 0 0; overflow-x: auto; scrollbar-width: none; }
+.gbar::-webkit-scrollbar { display: none; }
+.gbtn {
+  flex: 1 0 auto; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  min-height: 38px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--line);
+  font-size: 13px; font-weight: 600; white-space: nowrap;
+}
+.gbtn.active { border-color: var(--pos); color: var(--pos); }
+.gfilt-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0 0; }
+.gfilt-pill {
+  display: inline-flex; align-items: center; min-height: 32px; padding: 0 12px;
+  border-radius: 999px; border: 1px solid var(--pos); color: var(--pos);
+  font-size: 12.5px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.gfilt-clear { flex: none; min-height: 32px; padding: 0 6px; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.gmenu-ic { width: 36px; height: 36px; border-radius: 10px; background: var(--bg); border: 1px solid var(--line); display: grid; place-items: center; color: var(--muted); flex: none; }
+.gf-sheet-lbl { margin: 4px 0 0; }
+.gpage-list > .lbl:first-child { margin-top: 12px; }

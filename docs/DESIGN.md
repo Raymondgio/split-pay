@@ -195,7 +195,7 @@ What this means in practice:
 
 | Where | Holds |
 |---|---|
-| IndexedDB `splitpay` | The app's view, settings (including per-group default split and `activitySeenAt`), activity, app-lock PIN hash, photos |
+| IndexedDB `splitpay` | The app's view, settings (including per-group default split, `balMin`, and `activitySeenAt`), activity, app-lock PIN hash, photos |
 | Firestore offline cache | A copy of your groups |
 | `localStorage` | Ids of photos waiting to upload or already deleted |
 | Service worker cache | The app's own files and the receipt reader |
@@ -245,7 +245,7 @@ Font: Space Grotesk. Page width: 520 px at most, designed for a phone first.
 |---|---|
 | `.page`, `.top` | A screen and its title bar (`topBack()` in `app.js`) |
 | `.row`, `.tile`, `.av` | List row, icon square, round avatar |
-| `.card`, `.chip`, `.chips`, `.filter-sel`, `.tpl-chip` | Boxed content, pill buttons, filter dropdowns, and quick-fill chips |
+| `.card`, `.gsum`, `.gbar`, `.chip`, `.chips`, `.filter-sel`, `.tpl-chip` | Boxed content, collapsible group balance card, 1-row group action bar, pill buttons, filter dropdowns, and quick-fill chips |
 | `.btn` (`.ghost`, `.danger`, `.danger-solid`), `.bottom` | Main buttons, fixed at the bottom of forms |
 | `nav.tabs`, `.tab-dot`, `.fab` | Four tabs (Groups, Friends, Activity with unread dot, Account) and the Add button |
 | `.field`, `.input`, `.search-wrap`, `.seg`, `.check`, `.switch`, `.mbar`, `details.settled-box` | Form controls, search box with clear, member breakdown bars, and settled disclosure |

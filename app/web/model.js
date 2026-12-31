@@ -602,6 +602,14 @@ export function filterGroupItems(items, me, { mode = 'all', cat = '' } = {}) {
   });
 }
 
+/** Count active group filters (0, 1, or 2) from a group filter object. */
+export function activeGroupFilterCount(f) {
+  if (!isObj(f)) return 0;
+  const mode = f.mode === 'involved' || f.mode === 'paid' || f.mode === 'payments' ? 1 : 0;
+  const cat = typeof f.cat === 'string' && f.cat.trim() ? 1 : 0;
+  return mode + cat;
+}
+
 /** Filter activityFeed() entries by mode ('all' | 'involved' | 'payments') and optional groupId. */
 export function filterActivity(feed, { mode = 'all', groupId = '' } = {}) {
   const gid = typeof groupId === 'string' ? groupId : '';
