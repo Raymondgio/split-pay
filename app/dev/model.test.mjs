@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -671,7 +671,7 @@ test('totalsBreakdown aggregates integer amounts, converts currencies, handles m
   assert.deepEqual(miss, { ok: false, error: 'rate:SGD' });
 
   const empty = totalsBreakdown(null, { me: A, currency: 'IDR' });
-  assert.deepEqual(empty, { ok: true, error: '', currency: 'IDR', spent: 0, share: 0, paid: 0, count: 0, byCat: [], byMember: [] });
+  assert.deepEqual(empty, { ok: true, error: '', currency: 'IDR', spent: 0, share: 0, paid: 0, count: 0, byCat: [], byMember: [], byGroup: [] });
 });
 
 test('splitSettledFriends keeps zero-history and balance-error friends active', () => {
@@ -827,6 +827,78 @@ test('UX contracts for Phase A Quick Math, Activity/Search Filter sheets, and Se
   }
   assert.match(cssSrc, /\.top\s+\.gbtn\s*\{[^}]*flex:\s*none/);
   assert.match(cssSrc, /\.math-btn\s*\{[^}]*min-height:\s*44px/);
+  assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
+});
+
+test('totalsBreakdown aggregates byGroup in the same pass with safe sorting and proto resistance', () => {
+  const expenses = [
+    { groupId: 'g2', amount: 200000, currency: 'IDR', category: '🍽️', payers: [{ id: A, amount: 200000 }], shares: [{ id: A, amount: 100000 }, { id: B, amount: 100000 }] },
+    { groupId: 'g1', amount: 1000, currency: 'SGD', category: '🛵', payers: [{ id: B, amount: 1000 }], shares: [{ id: A, amount: 1000 }] },
+    { groupId: 'g3', amount: 50000, currency: 'IDR', category: '📦', payers: [{ id: B, amount: 50000 }], shares: [{ id: B, amount: 50000 }] },
+    { groupId: 'g0', amount: 50000, currency: 'IDR', category: '📦', payers: [{ id: B, amount: 50000 }], shares: [{ id: B, amount: 50000 }] },
+    { groupId: '__proto__', amount: 1000, currency: 'IDR', category: '📦', payers: [{ id: A, amount: 1000 }], shares: [{ id: A, amount: 1000 }] },
+    { groupId: 'constructor', amount: 2000, currency: 'IDR', category: '📦', payers: [{ id: A, amount: 2000 }], shares: [{ id: A, amount: 2000 }] },
+    { groupId: '', amount: 5000, currency: 'IDR', category: '📦', payers: [{ id: A, amount: 5000 }], shares: [{ id: A, amount: 5000 }] },
+  ];
+  const convFn = (amt, cur) => (cur === 'SGD' ? { ok: true, data: amt * 120 } : { ok: true, data: amt });
+  const r = totalsBreakdown(expenses, { me: A, currency: 'IDR', convFn });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.byGroup, [
+    { id: 'g1', spent: 120000, share: 120000, paid: 0, count: 1 },
+    { id: 'g2', spent: 200000, share: 100000, paid: 200000, count: 1 },
+    { id: 'constructor', spent: 2000, share: 2000, paid: 2000, count: 1 },
+    { id: '__proto__', spent: 1000, share: 1000, paid: 1000, count: 1 },
+    { id: 'g0', spent: 50000, share: 0, paid: 0, count: 1 },
+    { id: 'g3', spent: 50000, share: 0, paid: 0, count: 1 },
+  ]);
+});
+
+test('pairDebt finds direct and reverse debts safely for currency', () => {
+  const bal = [
+    { currency: 'IDR', debts: [{ from: B, to: A, amount: 150000 }, { from: A, to: C, amount: 20000 }, null, { from: B, to: A, amount: -5 }] },
+    { currency: 'SGD', debts: [{ from: A, to: B, amount: 1250 }] },
+  ];
+  assert.deepEqual(pairDebt(bal, B, A, 'IDR'), { owed: 150000, reverse: 0 });
+  assert.deepEqual(pairDebt(bal, A, B, 'IDR'), { owed: 0, reverse: 150000 });
+  assert.deepEqual(pairDebt(bal, A, B, 'SGD'), { owed: 1250, reverse: 0 });
+  assert.deepEqual(pairDebt(bal, B, C, 'IDR'), { owed: 0, reverse: 0 });
+  assert.deepEqual(pairDebt(bal, A, A, 'IDR'), { owed: 0, reverse: 0 });
+  assert.deepEqual(pairDebt(bal, B, A, 'MYR'), { owed: 0, reverse: 0 });
+  assert.deepEqual(pairDebt(null, B, A, 'IDR'), { owed: 0, reverse: 0 });
+});
+
+test('cleanPayInfo and buildRemindText enforce length cap and isMeTo privacy guard', () => {
+  assert.deepEqual(cleanPayInfo(null), { text: '', autoRemind: false });
+  assert.deepEqual(cleanPayInfo({ text: 123, autoRemind: 1 }), { text: '', autoRemind: true });
+  assert.equal(cleanPayInfo({ text: 'a'.repeat(300), autoRemind: true }).text.length, 240);
+
+  const info = 'BCA 1234567890 a/n Alex';
+  assert.equal(
+    buildRemindText({ fromName: 'Budi', toName: 'Alex', isMeTo: true, groupName: 'Bali', amountText: 'IDR 150,000', payInfoText: info, includePayInfo: true }),
+    `Hi Budi, a friendly reminder: you owe me IDR 150,000 for “Bali”. Thanks!\n\nPayment details:\n${info}`,
+  );
+  // Never leak payment details when reminding someone about a debt to a third party or to them.
+  assert.equal(
+    buildRemindText({ fromName: 'Alex', toName: 'Budi', isMeTo: false, groupName: 'Bali', amountText: 'IDR 150,000', payInfoText: info, includePayInfo: true }),
+    'Reminder for “Bali”: Alex owes Budi IDR 150,000.',
+  );
+  assert.equal(
+    buildRemindText({ fromName: 'Budi', toName: 'Alex', isMeTo: true, groupName: 'Bali', amountText: 'IDR 150,000', payInfoText: info, includePayInfo: false }),
+    'Hi Budi, a friendly reminder: you owe me IDR 150,000 for “Bali”. Thanks!',
+  );
+  assert.equal(
+    buildRemindText({ fromName: 'Budi', toName: 'Alex', isMeTo: true, groupName: 'Bali', amountText: 'IDR 150,000', payInfoText: '   \n  ', includePayInfo: true }),
+    'Hi Budi, a friendly reminder: you owe me IDR 150,000 for “Bali”. Thanks!',
+  );
+});
+
+test('UX contracts for Phase B Totals drill-downs, Overall Totals, Payment details, and Settle-Up preview', () => {
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const cssSrc = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
+  for (const token of ['vOverallTotals', 'vPayInfo', 'tot-cat-go', 'tot-me-go', 'otot-cat-go', 'pay-fill', 'pay-preview', 'payinfo-toggle', 'payinfo-copy', 'buildRemindText', 'pairDebt']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.equal(cssSrc.includes('clamp(14px, 4.2vw, 17px)'), true, 'Missing responsive .stat b clamp in styles.css');
   assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
 });
 

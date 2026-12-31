@@ -686,7 +686,9 @@ export function totalsBreakdown(expenses, { me = '', currency = '', convFn = nul
   let spent = 0, share = 0, paid = 0, count = 0;
   const byCat = Object.create(null);
   const byMem = Object.create(null);
+  const byGrp = Object.create(null);
   const mem = (id) => (byMem[id] ||= { id, paid: 0, share: 0 });
+  const grp = (id) => (byGrp[id] ||= { id, spent: 0, share: 0, paid: 0, count: 0 });
   for (const e of Array.isArray(expenses) ? expenses : []) {
     if (!isObj(e)) continue;
     const fromCur = sStr(e.currency);
@@ -696,26 +698,37 @@ export function totalsBreakdown(expenses, { me = '', currency = '', convFn = nul
     count += 1;
     const cat = typeof e.category === 'string' && e.category ? e.category : '📦';
     byCat[cat] = (byCat[cat] || 0) + cAmt.data;
+    const gid = typeof e.groupId === 'string' && e.groupId ? e.groupId : '';
+    let ePaid = 0, eShare = 0;
     for (const a of Array.isArray(e.payers) ? e.payers : []) {
       if (!isObj(a) || typeof a.id !== 'string' || !a.id) continue;
       const cv = toTarget(a.amount, fromCur);
       if (!cv?.ok) return { ok: false, error: cv?.error || 'Could not convert.' };
       mem(a.id).paid += cv.data;
-      if (a.id === me) paid += cv.data;
+      if (a.id === me) { paid += cv.data; ePaid += cv.data; }
     }
     for (const a of Array.isArray(e.shares) ? e.shares : []) {
       if (!isObj(a) || typeof a.id !== 'string' || !a.id) continue;
       const cv = toTarget(a.amount, fromCur);
       if (!cv?.ok) return { ok: false, error: cv?.error || 'Could not convert.' };
       mem(a.id).share += cv.data;
-      if (a.id === me) share += cv.data;
+      if (a.id === me) { share += cv.data; eShare += cv.data; }
+    }
+    if (gid) {
+      const g = grp(gid);
+      g.spent += cAmt.data;
+      g.paid += ePaid;
+      g.share += eShare;
+      g.count += 1;
     }
   }
   const byCatList = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
   const byMember = Object.values(byMem)
     .filter((m) => m.share !== 0 || m.paid !== 0)
     .sort((a, b) => b.share - a.share || b.paid - a.paid || (a.id === me ? -1 : b.id === me ? 1 : a.id.localeCompare(b.id)));
-  return { ok: true, error: '', currency, spent, share, paid, count, byCat: byCatList, byMember };
+  const byGroup = Object.values(byGrp)
+    .sort((a, b) => b.share - a.share || b.spent - a.spent || a.id.localeCompare(b.id));
+  return { ok: true, error: '', currency, spent, share, paid, count, byCat: byCatList, byMember, byGroup };
 }
 
 /** Partition friends into active vs settled; zero-history and balance-error friends stay active. */
@@ -914,3 +927,40 @@ export function evalMoneyExpr(raw, decimals = 0) {
   }
 }
 
+/** Return { owed, reverse } in non-negative integer minor units between fromId and toId in currency cur. */
+export function pairDebt(bal, fromId, toId, cur) {
+  if (!Array.isArray(bal) || typeof fromId !== 'string' || !fromId || typeof toId !== 'string' || !toId || typeof cur !== 'string' || !cur || fromId === toId) {
+    return { owed: 0, reverse: 0 };
+  }
+  const entry = bal.find((c) => isObj(c) && c.currency === cur);
+  if (!entry || !Array.isArray(entry.debts)) return { owed: 0, reverse: 0 };
+  let owed = 0, reverse = 0;
+  for (const d of entry.debts) {
+    if (!isObj(d) || !Number.isSafeInteger(d.amount) || d.amount <= 0) continue;
+    if (d.from === fromId && d.to === toId) owed += d.amount;
+    else if (d.from === toId && d.to === fromId) reverse += d.amount;
+  }
+  return { owed, reverse };
+}
+
+/** Normalize local-only payment details settings ({ text <= 240 chars, autoRemind boolean }). */
+export function cleanPayInfo(raw) {
+  if (!isObj(raw)) return { text: '', autoRemind: false };
+  return {
+    text: typeof raw.text === 'string' ? raw.text.slice(0, 240) : '',
+    autoRemind: Boolean(raw.autoRemind),
+  };
+}
+
+/** Build WhatsApp reminder text, appending payment details only when the user is the receiver and opted in. */
+export function buildRemindText({ fromName = 'Someone', toName = 'Someone', isMeTo = false, groupName = '', amountText = '', payInfoText = '', includePayInfo = false } = {}) {
+  const from = sStr(fromName) || 'Someone';
+  const to = sStr(toName) || 'Someone';
+  const gname = sStr(groupName);
+  const amt = sStr(amountText);
+  const base = isMeTo
+    ? `Hi ${from}, a friendly reminder: you owe me ${amt} for “${gname}”. Thanks!`
+    : `Reminder for “${gname}”: ${from} owes ${to} ${amt}.`;
+  const info = typeof payInfoText === 'string' ? payInfoText.trim().slice(0, 240) : '';
+  return isMeTo && includePayInfo && info ? `${base}\n\nPayment details:\n${info}` : base;
+}
