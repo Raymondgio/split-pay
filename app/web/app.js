@@ -5,11 +5,11 @@ import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signO
   markLocalPhoto, clearLocalSyncStorage } from './sync.js';
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed,
   esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats, sumFor, csvCell, isSafePhotoData,
-  friendItems, filterGroupItems, activeGroupFilterCount, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults,
-  totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates } from './model.js';
+  friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults,
+  totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo } from './model.js';
 
 // Constants
-const APP_VERSION = '2.4.10';
+const APP_VERSION = '2.5.0';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -40,14 +40,20 @@ const I = {
 // Groups, people, expenses and payments live in Firebase; settings, activity and the PIN stay on this phone.
 let S = null;
 let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so it can be downloaded)
-const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, conv: {},
+const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, totAll: { period: 'month', cur: '', sel: 5, conv: false }, conv: {},
   auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
   join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null,
   gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false,
-  sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false };
+  sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, payInfoTimer: null };
 const $app = document.getElementById('app');
 
 async function saveQuiet() { if (S) await kvPut('state', S); }
+function flushPayInfoSave() {
+  if (!ui.payInfoTimer) return;
+  clearTimeout(ui.payInfoTimer);
+  ui.payInfoTimer = null;
+  saveQuiet();
+}
 /** Send changes online first (synchronously, before any await), then save this phone's copy. */
 async function saveState() { push(); await saveQuiet(); }
 async function commit() { await saveState(); render(); }
@@ -68,6 +74,7 @@ function migrate(s) {
   s.settings.rates ||= {};
   s.settings.groupDefaults = cleanPlainMap(s.settings.groupDefaults);
   s.settings.balMin = cleanPlainMap(s.settings.balMin);
+  s.settings.payInfo = cleanPayInfo(s.settings.payInfo);
   s.settings.activitySeenAt = typeof s.settings.activitySeenAt === 'string' ? s.settings.activitySeenAt : '';
   s.settings.lock ??= null;
   s.people ||= []; s.groups ||= []; s.expenses ||= []; s.payments ||= []; s.activity ||= [];
@@ -136,12 +143,53 @@ function fmt(amount, cur) {
 }
 const fmtSigned = (amount, cur) => `${amount < 0 ? '-' : ''}${fmt(amount, cur)}`;
 const plain = (amount, cur) => (amount / 10 ** (CUR[cur] ?? 2)).toFixed(CUR[cur] ?? 2);
-/** "45.000", "45,000" and "Rp 45.000" are all 45000 rupiah (the Rust core reads thousands separators). */
-function parseAmt(str, cur) {
+const hasMathOp = (s) => /[+\-*/×÷−()]/.test(String(s ?? ''));
+/** Parse an amount or arithmetic expression into smallest units; plain numbers keep the Rust core path. */
+function parseAmtResult(str, cur) {
   const t = String(str ?? '').trim();
-  if (!t || t.startsWith('-')) return 0;
+  if (!t) return { ok: true, empty: true, amount: 0, isExpr: false, incomplete: false, err: '' };
+  if (hasMathOp(t)) return { empty: false, ...evalMoneyExpr(t, CUR[cur] ?? 2) };
   const r = parseAmount(t, CUR[cur] ?? 2);
-  return r.ok ? r.data : 0;
+  return r.ok
+    ? { ok: true, empty: false, amount: r.data, isExpr: false, incomplete: false, err: '' }
+    : { ok: false, empty: false, amount: 0, isExpr: false, incomplete: false, err: r.error || 'Check amount' };
+}
+function parseAmt(str, cur) {
+  const r = parseAmtResult(str, cur);
+  return r.ok ? r.amount : 0;
+}
+function mathBarHtml(target, val, cur, idPrefix) {
+  const ev = parseAmtResult(val, cur);
+  const cls = ev.isExpr ? (ev.ok ? ' pos' : ev.incomplete ? ' mut' : ' neg') : '';
+  const txt = ev.isExpr ? (ev.ok ? `= ${fmt(ev.amount, cur)}` : ev.err) : '';
+  const opBtn = (op, label, glyph) => `<button type="button" class="math-btn" data-act="math-op" data-target="${esc(target)}" data-op="${op}" aria-label="${label}">${glyph}</button>`;
+  return `<div class="math-bar" role="group" aria-label="Quick math">${opBtn('+', 'Add', '+')}${opBtn('-', 'Subtract', '−')}${opBtn('*', 'Multiply', '×')}${opBtn('/', 'Divide', '÷')}<button type="button" id="${esc(idPrefix)}-eq" class="math-btn eq${ev.ok && ev.isExpr ? ' ready' : ''}" data-act="math-eq" data-target="${esc(target)}" aria-label="Calculate">=</button></div><div id="${esc(idPrefix)}-val" class="math-readout${cls}" aria-live="polite">${esc(txt)}</div>`;
+}
+function updateMathUi(idPrefix, val, cur) {
+  const ro = document.getElementById(`${idPrefix}-val`);
+  const eq = document.getElementById(`${idPrefix}-eq`);
+  if (!ro && !eq) return;
+  const r = parseAmtResult(val, cur);
+  if (ro) {
+    ro.textContent = r.isExpr ? (r.ok ? `= ${fmt(r.amount, cur)}` : r.err) : '';
+    ro.className = `math-readout${r.isExpr ? (r.ok ? ' pos' : r.incomplete ? ' mut' : ' neg') : ''}`;
+  }
+  if (eq) eq.classList.toggle('ready', r.ok && r.isExpr);
+}
+function resolveMathInput(target) {
+  if (target === 'x-amount') return document.getElementById('x-amount-in');
+  if (target === 'p-amount') return document.getElementById('p-amount-in');
+  const mt = ui.mathTarget;
+  if (mt && (mt.kind === 'x-val' || mt.kind === 'x-pay') && typeof mt.id === 'string') {
+    const found = document.querySelector(`input[data-in="${mt.kind}"][data-id="${CSS.escape(mt.id)}"]`);
+    if (found) return found;
+  }
+  return document.querySelector('input[data-in="x-pay"], input[data-in="x-val"]');
+}
+function applyDraftInputValue(el, val) {
+  el.value = val;
+  const fn = inputs[el.dataset.in];
+  if (fn) fn(val, el.dataset, el);
 }
 const toInput = (amount, cur) => (amount ? String(amount / 10 ** (CUR[cur] ?? 2)) : '');
 const av = (id, cls = '') => { const p = person(id); return `<div class="av ${cls}" style="background:${esc(p.color)}">${esc((p.name || '?').trim()[0]?.toUpperCase() || '?')}</div>`; };
@@ -170,18 +218,19 @@ const go = (hash) => { location.hash = hash; };
 const back = () => history.back();
 
 // Balance helpers
-function groupReq(g) {
+function groupReq(g, excludePaymentId = '') {
   return {
     expenses: S.expenses.filter((e) => e.groupId === g.id && !e.deleted).map((e) => ({ currency: e.currency, payers: Array.isArray(e.payers) ? e.payers : [], shares: Array.isArray(e.shares) ? e.shares : [] })),
-    payments: S.payments.filter((p) => p.groupId === g.id && !p.deleted).map((p) => ({ currency: p.currency, from: p.from, to: p.to, amount: p.amount })),
+    payments: S.payments.filter((p) => p.groupId === g.id && !p.deleted && (!excludePaymentId || p.id !== excludePaymentId)).map((p) => ({ currency: p.currency, from: p.from, to: p.to, amount: p.amount })),
     simplify: !!g.simplify,
   };
 }
-function groupBalResult(g) {
+function groupBalResult(g, excludePaymentId = '') {
+  if (!g) return { ok: false, data: [], error: 'Group not found.' };
   if (sync.user && sync.groupState && Object.hasOwn(sync.groupState, g.id) && sync.groupState[g.id] === 'error') {
     return { ok: false, data: [], error: 'Could not load this group’s items from the server.' };
   }
-  const r = balances(groupReq(g));
+  const r = balances(groupReq(g, excludePaymentId));
   return r.ok ? { ok: true, data: r.data, error: '' } : { ok: false, data: [], error: r.error || 'Could not calculate balances.' };
 }
 function fxFor(target) {
@@ -343,9 +392,11 @@ function vGroups() {
   const keys = Object.keys(total).filter((c) => total[c] !== 0).sort((a, b) => Math.abs(total[b]) - Math.abs(total[a]));
   const line = (c) => `${total[c] > 0 ? 'you are owed' : 'you owe'} ${fmt(total[c], c)}`;
   const errSub = anyErr ? `<div class="sub neg">Some groups have a balance error</div>` : '';
+  const hasAnyExp = S.expenses.some((e) => !e.deleted && group(e.groupId));
+  const spendLink = hasAnyExp ? `<button type="button" class="gbtn hero-link" data-act="go" data-to="#/totals">Spending ›</button>` : '';
   const hero = !keys.length
-    ? `<div class="hero"><div class="small">Overall</div><div class="big">${anyErr ? 'Check balances' : 'All settled up'}</div>${errSub}</div>`
-    : `<div class="hero"><div class="small">Overall, ${total[keys[0]] > 0 ? 'you are owed' : 'you owe'}</div>
+    ? `<div class="hero"><div class="hero-head"><div class="small">Overall</div>${spendLink}</div><div class="big">${anyErr ? 'Check balances' : 'All settled up'}</div>${errSub}</div>`
+    : `<div class="hero"><div class="hero-head"><div class="small">Overall, ${total[keys[0]] > 0 ? 'you are owed' : 'you owe'}</div>${spendLink}</div>
        <div class="big ${total[keys[0]] > 0 ? 'pos' : 'neg'}">${fmt(total[keys[0]], keys[0])}</div>
        ${keys.slice(1).map((c) => `<div class="sub ${total[c] > 0 ? 'pos' : 'neg'}">and ${line(c)}</div>`).join('')}${errSub}</div>`;
   const canAdd = gs.length;
@@ -392,22 +443,37 @@ const itemsOf = (filter) => [
   ...S.payments.filter((p) => !p.deleted && filter(p, 'p')).map((p) => ({ kind: 'p', date: sStr(p.date), at: sStr(p.createdAt), groupId: p.groupId, p })),
 ].sort((a, b) => (b.date + b.at).localeCompare(a.date + a.at));
 
+function filterBarHtml({ summary, count, openAct, clearAct, gid = '' }) {
+  const ga = gid ? ` data-gid="${esc(gid)}"` : '';
+  return `<div class="gfilt-bar"><button type="button" class="gfilt-pill" data-act="${esc(openAct)}"${ga}>${esc(summary)} (${count})</button><button type="button" class="gfilt-clear" data-act="${esc(clearAct)}"${ga}>Clear ×</button></div>`;
+}
+
+function filterSheetHtml({ id, modal, title, hasActive, resetAct, gid = '', showLabel, chipsHtml, selectsHtml = '', count, noun = 'item' }) {
+  const ga = gid ? ` data-gid="${esc(gid)}"` : '';
+  const topBtn = hasActive
+    ? `<button type="button" class="act" data-act="${esc(resetAct)}"${ga} style="color:var(--muted)">Reset</button>`
+    : `<button type="button" class="act" data-act="gsheet-close" style="color:var(--muted)">Close</button>`;
+  return `<dialog id="${esc(id)}" class="psheet form-sheet" data-modal="${esc(modal)}" closedby="any" aria-labelledby="${esc(id)}-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="${esc(id)}-title">${esc(title)}</h1>${topBtn}</div>
+    <div class="lbl gf-sheet-lbl">Show</div>
+    <div class="chips wrap" style="margin:0" role="group" aria-label="${esc(showLabel)}">${chipsHtml}</div>
+    ${selectsHtml}
+    <button type="button" class="btn" data-act="gsheet-close" autofocus>Show ${count} ${count === 1 ? esc(noun) : `${esc(noun)}s`}</button>
+  </dialog>`;
+}
+
 function vGroupFilterSheet(g, cats, f, fCount, matchCount) {
   const chip = (k, label) => `<button type="button" class="chip" data-act="gf-mode" data-gid="${esc(g.id)}" data-m="${k}" aria-pressed="${f.mode === k}">${label}</button>`;
   const catOpts = f.cat && !cats.includes(f.cat) ? [f.cat, ...cats] : cats;
-  return `<dialog id="group-filter-sheet" class="psheet form-sheet" data-modal="gfilter" closedby="any" aria-labelledby="gfilter-title">
-    <div class="sheet-handle" aria-hidden="true"></div>
-    <div class="top"><h1 id="gfilter-title">Filter items</h1>
-      ${fCount > 0
-        ? `<button type="button" class="act" data-act="gf-clear" data-gid="${esc(g.id)}" style="color:var(--muted)">Reset</button>`
-        : `<button type="button" class="act" data-act="gsheet-close" style="color:var(--muted)">Close</button>`}</div>
-    <div class="lbl gf-sheet-lbl">Show</div>
-    <div class="chips wrap" style="margin:0" role="group" aria-label="Filter group items">${chip('all', 'All')}${chip('involved', 'Involved')}${chip('paid', 'Paid by me')}${chip('payments', 'Payments')}</div>
-    ${cats.length >= 2 || f.cat
-      ? `<label class="lbl gf-sheet-lbl" for="gf-cat-sel">Category</label><select id="gf-cat-sel" class="input" data-in="gf-cat" data-gid="${esc(g.id)}"><option value="">All categories</option>${catOpts.map((c) => opt(c, `${c} ${catName(c)}`, f.cat)).join('')}</select>`
-      : ''}
-    <button type="button" class="btn" data-act="gsheet-close" autofocus>Show ${matchCount} ${matchCount === 1 ? 'item' : 'items'}</button>
-  </dialog>`;
+  const cSel = cats.length >= 2 || f.cat
+    ? `<label class="lbl gf-sheet-lbl" for="gf-cat-sel">Category</label><select id="gf-cat-sel" class="input" data-in="gf-cat" data-gid="${esc(g.id)}"><option value="">All categories</option>${catOpts.map((c) => opt(c, `${c} ${catName(c)}`, f.cat)).join('')}</select>`
+    : '';
+  return filterSheetHtml({
+    id: 'group-filter-sheet', modal: 'gfilter', title: 'Filter items', hasActive: fCount > 0, resetAct: 'gf-clear', gid: g.id,
+    showLabel: 'Filter group items', chipsHtml: `${chip('all', 'All')}${chip('involved', 'Involved')}${chip('paid', 'Paid by me')}${chip('payments', 'Payments')}`,
+    selectsHtml: cSel, count: matchCount, noun: 'item',
+  });
 }
 
 function vGroupMoreSheet(g) {
@@ -415,7 +481,12 @@ function vGroupMoreSheet(g) {
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="top"><h1 id="gmore-title">${esc(groupTitle(g))}</h1><button type="button" class="act" data-act="gsheet-close" style="color:var(--muted)">Close</button></div>
     <div class="payer-list">
-      <button type="button" class="person payer-opt" data-act="go" data-to="#/g/${esc(g.id)}/wb" autofocus>
+      <button type="button" class="person payer-opt" data-act="g-search" data-gid="${esc(g.id)}" autofocus>
+        <span class="gmenu-ic" aria-hidden="true">${I.search}</span>
+        <div class="n">Search in group<small>Find expenses in ${esc(groupTitle(g))}</small></div>
+        <span class="row-chev" aria-hidden="true">›</span>
+      </button>
+      <button type="button" class="person payer-opt" data-act="go" data-to="#/g/${esc(g.id)}/wb">
         <span class="gmenu-ic" aria-hidden="true">${I.note}</span>
         <div class="n">Whiteboard<small>Shared group notes</small></div>
         <span class="row-chev" aria-hidden="true">›</span>
@@ -460,9 +531,8 @@ function vGroup(g) {
   const fParts = [];
   if (Object.hasOwn(modeNames, f.mode)) fParts.push(modeNames[f.mode]);
   if (typeof f.cat === 'string' && f.cat.trim()) fParts.push(`${f.cat} ${catName(f.cat)}`);
-  const fSummary = fParts.join(' · ');
   const activeFiltBar = items.length && fCount > 0
-    ? `<div class="gfilt-bar"><button type="button" class="gfilt-pill" data-act="gfilter-open" data-gid="${esc(g.id)}">${esc(fSummary)} (${filtered.length})</button><button type="button" class="gfilt-clear" data-act="gf-clear" data-gid="${esc(g.id)}">Clear ×</button></div>`
+    ? filterBarHtml({ summary: fParts.join(' · '), count: filtered.length, openAct: 'gfilter-open', clearAct: 'gf-clear', gid: g.id })
     : '';
   let lastMonth = '';
   const list = filtered.map((it) => {
@@ -697,6 +767,30 @@ function monthKey(offset) {
   const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() + offset);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
+function totalsFx(curs, conv) {
+  const target = S.settings.currency;
+  const fx = fxFor(target);
+  const convFn = (amount, from) => (from === target ? { ok: true, data: amount } : convert({ amount, from, to: target, fx }));
+  const rateErrText = (err) => (typeof err === 'string' && err.startsWith('rate:')
+    ? `Set the ${err.slice(5)} rate in Account → Exchange rates to see everything in ${target}.`
+    : (err || 'Could not convert currencies.'));
+  let showConv = !!conv, convErr = '';
+  if (showConv) {
+    for (const c of curs) {
+      const check = convFn(1, c);
+      if (!check.ok) { showConv = false; convErr = rateErrText(check.error); break; }
+    }
+  }
+  return { target, convFn, rateErrText, showConv, convErr };
+}
+function renderMonthChart({ months, selIdx, cur, act, gid = '', ariaLabel, hint }) {
+  const mMax = Math.max(1, ...months.map((m) => Math.max(0, m.v)));
+  const sel = months[selIdx] || months[5];
+  const ga = gid ? ` data-gid="${esc(gid)}"` : '';
+  return `<div class="readout"><span class="mut">${new Date(sel.k + '-01T00:00').toLocaleString('en-US', { month: 'long', year: 'numeric' })}</span><b>${fmtSigned(sel.v, cur)}</b></div>
+    <div class="bars" role="group" aria-label="${esc(ariaLabel)}">${months.map((m, i) => `<button type="button" class="bar ${m === sel ? 'on' : ''}" aria-pressed="${m === sel}" data-act="${esc(act)}"${ga} data-i="${i}" aria-label="${esc(m.label)}: ${fmtSigned(m.v, cur)}"><div class="col"><span style="height:${m.v > 0 ? Math.max(3, (m.v / mMax) * 100) : 0}%"></span></div><small>${esc(m.label)}</small></button>`).join('')}</div>
+    <div class="hint" style="margin-top:6px">${esc(hint)}</div>`;
+}
 function vTotals(g) {
   const all = S.expenses.filter((e) => e.groupId === g.id && !e.deleted);
   if (!all.length) return `<div class="page sheet">${topBack('Totals')}<div class="empty"><b>Nothing to total yet</b>Add an expense first.</div></div>`;
@@ -714,19 +808,9 @@ function vTotals(g) {
     return true;
   };
   const conv = !!t.conv, multiCur = curs.length > 1;
-  const target = S.settings.currency;
-  const fx = fxFor(target);
-  const convFn = (amount, from) => (from === target ? { ok: true, data: amount } : convert({ amount, from, to: target, fx }));
-  const rateErrText = (err) => (typeof err === 'string' && err.startsWith('rate:')
-    ? `Set the ${err.slice(5)} rate in Account → Exchange rates to see everything in ${target}.`
-    : (err || 'Could not convert currencies.'));
-  let showConv = conv, convErr = '';
-  if (conv) {
-    for (const c of curs) {
-      const check = convFn(1, c);
-      if (!check.ok) { showConv = false; convErr = rateErrText(check.error); break; }
-    }
-  }
+  const fxState = totalsFx(curs, conv);
+  let { showConv, convErr } = fxState;
+  const { target, convFn, rateErrText } = fxState;
   let summary = totalsBreakdown(all.filter((e) => inPeriod(e.date) && (showConv || e.currency === t.cur)), {
     me: S.me, currency: showConv ? target : t.cur, convFn: showConv ? convFn : null,
   });
@@ -736,13 +820,26 @@ function vTotals(g) {
     summary = totalsBreakdown(all.filter((e) => inPeriod(e.date) && e.currency === t.cur), { me: S.me, currency: t.cur });
   }
   const finalCur = showConv ? target : t.cur;
+  const emptyPeriodHint = t.period !== 'all'
+    ? `<div class="hint" style="text-align:left">No expenses in this period.<div style="margin-top:8px"><button type="button" class="chip" data-act="tot-period" data-gid="${esc(g.id)}" data-p="all">View all time</button></div></div>`
+    : '<div class="hint" style="text-align:left">No expenses in this period.</div>';
   const catMax = summary.byCat[0]?.[1] || 1;
+  const catHtml = summary.byCat.length
+    ? `<div class="hbar-list">${summary.byCat.map(([c, v]) => `<button type="button" class="hbar hbar-btn" data-act="tot-cat-go" data-gid="${esc(g.id)}" data-c="${esc(c)}"><div class="hbar-top"><span>${esc(c)} ${esc(catName(c))}</span><span><b>${fmtSigned(v, finalCur)}</b> <span class="mut" aria-hidden="true">›</span></span></div><div class="track"><span style="width:${Math.max(2, (Math.max(0, v) / Math.max(1, catMax)) * 100)}%"></span></div></button>`).join('')}</div>`
+    : emptyPeriodHint;
+  const friendIds = new Set(friends().map((p) => p.id));
   const maxShare = Math.max(1, ...summary.byMember.map((m) => Math.max(0, m.share)));
   const memberHtml = summary.byMember.length
     ? `<div class="mbar-list">${summary.byMember.map((m) => {
       const pct = summary.spent > 0 ? Math.round((Math.max(0, m.share) / summary.spent) * 100) : 0;
       const w = m.share > 0 ? Math.max(2, (m.share / maxShare) * 100) : 0;
-      return `<div class="mbar">${av(m.id, 'sm')}<div class="mbar-body"><div class="hbar-top"><span>${esc(nm(m.id))}${tag(m.id)}</span><b>${fmtSigned(m.share, finalCur)}</b></div><div class="track"><span style="width:${w}%"></span></div><div class="mbar-meta">Paid ${fmtSigned(m.paid, finalCur)} · ${pct}% of group</div></div></div>`;
+      const isMe = m.id === S.me;
+      const isFriend = !isMe && friendIds.has(m.id);
+      const chev = isMe || isFriend ? ' <span class="mut" aria-hidden="true">›</span>' : '';
+      const inner = `${av(m.id, 'sm')}<div class="mbar-body"><div class="hbar-top"><span>${esc(nm(m.id))}${tag(m.id)}</span><span><b>${fmtSigned(m.share, finalCur)}</b>${chev}</span></div><div class="track"><span style="width:${w}%"></span></div><div class="mbar-meta">Paid ${fmtSigned(m.paid, finalCur)} · ${pct}% of group</div></div>`;
+      if (isMe) return `<button type="button" class="mbar mbar-btn" data-act="tot-me-go" data-gid="${esc(g.id)}">${inner}</button>`;
+      if (isFriend) return `<button type="button" class="mbar mbar-btn" data-act="go" data-to="#/friend/${esc(encodeURIComponent(m.id))}">${inner}</button>`;
+      return `<div class="mbar">${inner}</div>`;
     }).join('')}</div>`
     : '<div class="hint" style="text-align:left">No expenses in this period.</div>';
   const months = [-5, -4, -3, -2, -1, 0].map((o) => {
@@ -759,8 +856,9 @@ function vTotals(g) {
     }
     return { k, label: new Date(k + '-01T00:00').toLocaleString('en-US', { month: 'short' }), v };
   });
-  const mMax = Math.max(1, ...months.map((m) => m.v));
-  const sel = months[t.sel] || months[5];
+  const chartHint = showConv
+    ? `Tap a month to see its total. All currencies converted to ${finalCur} with your exchange rates.`
+    : `Tap a month to see its total. All periods count only ${finalCur} expenses.`;
   return `<div class="page sheet">${topBack('Totals')}
     <div class="mut center" style="font-size:13px">${esc(groupTitle(g))}</div>
     <div class="seg" role="group" aria-label="Time period" style="margin-top:12px">${periods.map(([k, l]) => `<button type="button" class="${t.period === k ? 'on' : ''}" aria-pressed="${t.period === k}" data-act="tot-period" data-gid="${esc(g.id)}" data-p="${k}">${l}</button>`).join('')}</div>
@@ -774,14 +872,95 @@ function vTotals(g) {
       <div class="stat"><small>Expenses</small><b>${summary.count}</b></div>
     </div>
     <div class="lbl">By category</div>
-    ${summary.byCat.length ? summary.byCat.map(([c, v]) => `<div class="hbar"><div class="hbar-top"><span>${esc(c)} ${esc(catName(c))}</span><b>${fmtSigned(v, finalCur)}</b></div><div class="track"><span style="width:${Math.max(2, (Math.max(0, v) / Math.max(1, catMax)) * 100)}%"></span></div></div>`).join('')
-      : '<div class="hint" style="text-align:left">No expenses in this period.</div>'}
+    ${catHtml}
     <div class="lbl">By member</div>
     ${memberHtml}
     <div class="lbl">Group spending by month</div>
-    <div class="readout"><span class="mut">${new Date(sel.k + '-01T00:00').toLocaleString('en-US', { month: 'long', year: 'numeric' })}</span><b>${fmtSigned(sel.v, finalCur)}</b></div>
-    <div class="bars" role="group" aria-label="Group spending for the last six months">${months.map((m, i) => `<button type="button" class="bar ${m === sel ? 'on' : ''}" aria-pressed="${m === sel}" data-act="tot-month" data-gid="${esc(g.id)}" data-i="${i}" aria-label="${m.label}: ${fmtSigned(m.v, finalCur)}"><div class="col"><span style="height:${m.v ? Math.max(3, (Math.max(0, m.v) / mMax) * 100) : 0}%"></span></div><small>${m.label}</small></button>`).join('')}</div>
-    <div class="hint" style="margin-top:6px">${showConv ? `Tap a month to see its total. All currencies converted to ${esc(finalCur)} with your exchange rates.` : `Tap a month to see its total. All periods count only ${esc(finalCur)} expenses.`}</div></div>`;
+    ${renderMonthChart({ months, selIdx: t.sel, cur: finalCur, act: 'tot-month', gid: g.id, ariaLabel: 'Group spending for the last six months', hint: chartHint })}</div>`;
+}
+function vOverallTotals() {
+  const all = S.expenses.filter((e) => !e.deleted && group(e.groupId));
+  if (!all.length) {
+    return `<div class="page sheet">${topBack('Overall spending')}<div class="empty"><b>No expenses yet</b>Add an expense in any group to see your spending here.</div></div>`;
+  }
+  const curs = [...new Set(all.map((e) => e.currency))];
+  const t = ui.totAll;
+  if (!t.cur || !curs.includes(t.cur)) t.cur = curs.includes(S.settings.currency) ? S.settings.currency : curs[0];
+  const periods = [['month', 'This month'], ['last', 'Last month'], ['all', 'All time']];
+  const inPeriod = (date) => {
+    if (t.period === 'all') return true;
+    if (typeof date !== 'string') return false;
+    if (t.period === 'month') return date.startsWith(monthKey(0));
+    if (t.period === 'last') return date.startsWith(monthKey(-1));
+    return true;
+  };
+  const conv = !!t.conv, multiCur = curs.length > 1;
+  const fxState = totalsFx(curs, conv);
+  let { showConv, convErr } = fxState;
+  const { target, convFn, rateErrText } = fxState;
+  let summary = totalsBreakdown(all.filter((e) => inPeriod(e.date) && (showConv || e.currency === t.cur)), {
+    me: S.me, currency: showConv ? target : t.cur, convFn: showConv ? convFn : null,
+  });
+  if (!summary.ok) {
+    showConv = false;
+    convErr = rateErrText(summary.error);
+    summary = totalsBreakdown(all.filter((e) => inPeriod(e.date) && e.currency === t.cur), { me: S.me, currency: t.cur });
+  }
+  const finalCur = showConv ? target : t.cur;
+  const emptyPeriodHtml = t.period !== 'all'
+    ? `<div class="hint" style="text-align:left">No expenses in this period.<div style="margin-top:8px"><button type="button" class="chip" data-act="otot-period" data-p="all">View all time</button></div></div>`
+    : '<div class="hint" style="text-align:left">No expenses in this period.</div>';
+  const catMax = summary.byCat[0]?.[1] || 1;
+  const catHtml = summary.byCat.length
+    ? `<div class="hbar-list">${summary.byCat.map(([c, v]) => `<button type="button" class="hbar hbar-btn" data-act="otot-cat-go" data-c="${esc(c)}"><div class="hbar-top"><span>${esc(c)} ${esc(catName(c))}</span><span><b>${fmtSigned(v, finalCur)}</b> <span class="mut" aria-hidden="true">›</span></span></div><div class="track"><span style="width:${Math.max(2, (Math.max(0, v) / Math.max(1, catMax)) * 100)}%"></span></div></button>`).join('')}</div>`
+    : emptyPeriodHtml;
+  const liveByGroup = summary.byGroup.filter((bg) => !!group(bg.id));
+  const useShare = liveByGroup.some((bg) => bg.share > 0);
+  const grpMax = Math.max(1, ...liveByGroup.map((bg) => Math.max(0, useShare ? bg.share : bg.spent)));
+  const groupHtml = liveByGroup.length
+    ? `<div class="hbar-list">${liveByGroup.map((bg) => {
+      const g = group(bg.id);
+      const val = useShare ? bg.share : bg.spent;
+      const w = val > 0 ? Math.max(2, (val / grpMax) * 100) : 0;
+      return `<button type="button" class="hbar hbar-btn" data-act="go" data-to="#/g/${esc(bg.id)}/totals"><div class="hbar-top"><span>${typeIcon(g.type)} ${esc(g.name)}</span><span><b>${fmtSigned(bg.share, finalCur)}</b> <span class="mut" aria-hidden="true">›</span></span></div><div class="track"><span style="width:${w}%"></span></div><div class="mbar-meta">Group total ${fmtSigned(bg.spent, finalCur)} · ${bg.count} ${bg.count === 1 ? 'expense' : 'expenses'}</div></button>`;
+    }).join('')}</div>`
+    : '<div class="hint" style="text-align:left">No expenses in this period.</div>';
+  const months = [-5, -4, -3, -2, -1, 0].map((o) => {
+    const k = monthKey(o);
+    let v = 0;
+    for (const e of all) {
+      if (typeof e.date !== 'string' || !e.date.startsWith(k)) continue;
+      if (!showConv && e.currency !== finalCur) continue;
+      const sh = sumFor(Array.isArray(e.shares) ? e.shares : [], S.me);
+      if (Number.isNaN(sh) || sh <= 0) continue;
+      if (showConv) {
+        const r = convFn(sh, e.currency);
+        if (r.ok) v += r.data;
+      } else v += sh;
+    }
+    return { k, label: new Date(k + '-01T00:00').toLocaleString('en-US', { month: 'short' }), v };
+  });
+  const chartHint = showConv
+    ? `Tap a month to see your share. All currencies converted to ${finalCur} with your exchange rates.`
+    : `Tap a month to see your share. All periods count only ${finalCur} expenses.`;
+  return `<div class="page sheet">${topBack('Overall spending')}
+    <div class="mut center" style="font-size:13px">Across all groups · expenses only, excludes payments</div>
+    <div class="seg" role="group" aria-label="Time period" style="margin-top:12px">${periods.map(([k, l]) => `<button type="button" class="${t.period === k ? 'on' : ''}" aria-pressed="${t.period === k}" data-act="otot-period" data-p="${k}">${l}</button>`).join('')}</div>
+    ${multiCur || conv ? `<button type="button" role="switch" aria-checked="${conv}" class="setrow" data-act="otot-conv" style="margin-top:6px"><div><b>Show all in ${esc(target)}</b><small>${showConv ? 'Converted with your exchange rates.' : 'Uses the rates in Account → Exchange rates'}</small></div><div class="switch ${conv ? 'on' : ''}" aria-hidden="true"></div></button>` : ''}
+    ${convErr ? `<div class="hint err" style="margin-top:8px;text-align:left">${esc(convErr)}</div>` : ''}
+    ${!showConv && curs.length > 1 ? `<div class="chips">${curs.map((c) => `<button type="button" class="chip" aria-pressed="${c === t.cur}" data-act="otot-cur" data-c="${esc(c)}">${esc(c)}</button>`).join('')}</div>` : ''}
+    <div class="stats">
+      <div class="stat"><small>Your share</small><b class="pos">${fmtSigned(summary.share, finalCur)}</b></div>
+      <div class="stat"><small>You paid</small><b>${fmtSigned(summary.paid, finalCur)}</b></div>
+      <div class="stat"><small>All group spend</small><b>${fmtSigned(summary.spent, finalCur)}</b></div>
+      <div class="stat"><small>Expenses</small><b>${summary.count}</b></div>
+    </div>
+    <div class="lbl">By category</div>
+    ${catHtml}
+    <div class="lbl">By group</div>
+    ${groupHtml}
+    <div class="lbl">Your share by month</div>
+    ${renderMonthChart({ months, selIdx: t.sel, cur: finalCur, act: 'otot-month', ariaLabel: 'Your share for the last six months', hint: chartHint })}</div>`;
 }
 
 // Expense form
@@ -807,11 +986,17 @@ function newExpenseDraft(gid) {
 }
 function draftCalc(d) {
   const cur = d.currency, m = draftMembers(d);
-  const amount = d.method === 'receipt' && d.receipt ? d.receipt.total : parseAmt(d.amountStr, cur);
+  let mathErr = '', mathIncomplete = false;
+  const checkAmt = (str) => {
+    const r = parseAmtResult(str, cur);
+    if (!r.ok && !mathErr) { mathErr = r.err; mathIncomplete = r.incomplete; }
+    return r.ok ? r.amount : 0;
+  };
+  const amount = d.method === 'receipt' && d.receipt ? d.receipt.total : checkAmt(d.amountStr);
   const f = (id) => parseFloat(d.vals[id]) || 0;
   let parts;
   if (d.method === 'equal') parts = m.filter((id) => d.inc[id] !== false).map((id) => ({ id, value: 0 }));
-  else if (d.method === 'exact' || d.method === 'adjust') parts = m.map((id) => ({ id, value: parseAmt(d.vals[id], cur) }));
+  else if (d.method === 'exact' || d.method === 'adjust') parts = m.map((id) => ({ id, value: checkAmt(d.vals[id]) }));
   else parts = m.map((id) => ({ id, value: Math.max(0, Math.round(f(id) * 100)) }));
   let err = '', shares = [];
   const r = d.method === 'receipt' ? (d.receipt ? receiptSplit(receiptDoc(d.receipt)) : { ok: false, error: 'Scan or type the receipt items first.' }) : split({ amount, method: d.method, parts });
@@ -826,14 +1011,15 @@ function draftCalc(d) {
   let payers, payErr = '';
   if (d.payerMode === 'single') payers = [{ id: m.includes(d.payerId) ? d.payerId : S.me, amount }];
   else {
-    payers = m.map((id) => ({ id, amount: parseAmt(d.payAmts[id], cur) })).filter((x) => x.amount > 0);
+    payers = m.map((id) => ({ id, amount: checkAmt(d.payAmts[id]) })).filter((x) => x.amount > 0);
     const s = payers.reduce((a, x) => a + x.amount, 0);
     if (s !== amount) payErr = s < amount ? `Payers: ${fmt(amount - s, cur)} left to assign` : `Payers: ${fmt(s - amount, cur)} over the total`;
   }
-  return { amount, shares, err, payers, payErr, cur };
+  return { amount, shares, err, payers, payErr, mathErr, mathIncomplete, cur };
 }
 function expenseHint(d) {
   const c = draftCalc(d);
+  if (c.mathErr) return { text: c.mathErr, err: !c.mathIncomplete };
   if (!c.amount) return { text: 'Enter an amount', err: false };
   if (c.payErr) return { text: c.payErr, err: true };
   if (c.err) return { text: c.err, err: true };
@@ -862,7 +1048,8 @@ function vExpense() {
     <div class="field" style="margin-top:10px"><div class="tile pick"><span>${esc(d.category)}</span><select data-in="d" data-k="category" data-re="1" aria-label="Category">${cats.map((c) => opt(c.e, `${c.e} ${c.n}`, d.category)).join('')}</select></div>
       <input data-in="d" data-k="desc" aria-label="What was it for?" value="${esc(d.desc)}" placeholder="What was it for?" maxlength="60" autocomplete="off"></div>
     <div class="field"><div class="tile cur"><select data-in="x-cur" aria-label="Currency">${curOpts(d.currency)}</select></div>
-      ${rcp ? `<input class="big" value="${esc(toInput(d.receipt.total, d.currency))}" readonly aria-label="Amount from the receipt">` : `<input class="big" aria-label="Amount" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off">`}</div>
+      ${rcp ? `<input class="big" value="${esc(toInput(d.receipt.total, d.currency))}" readonly aria-label="Amount from the receipt">` : `<input id="x-amount-in" class="big" aria-label="Amount" data-in="x-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off">`}</div>
+    ${rcp ? '' : mathBarHtml('x-amount', d.amountStr, d.currency, 'x-math')}
     <div class="sentence">Paid by <button type="button" class="chip pri" data-act="payer-open">${esc(payer)}</button> and split <button type="button" class="chip pri" data-act="go" data-to="${esc(rcp ? '#/expense/receipt/assign' : '#/expense/split')}">${esc(methodLabel)}</button></div>
     <div class="hint ${h.err ? 'err' : ''}" id="x-hint">${esc(h.text)}</div>${rRow}
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
@@ -953,6 +1140,13 @@ function vSplit() {
   const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
   const ticked = m.filter((id) => d.inc[id] !== false).length, all = ticked === m.length, none = !ticked;
   const equal = d.method === 'equal';
+  const showSplitMath = d.method === 'exact' || d.method === 'adjust' || d.payerMode === 'multi';
+  const mt = ui.mathTarget;
+  const curSplitVal = mt?.kind === 'x-pay' && d.payerMode === 'multi' && m.includes(mt.id) ? (d.payAmts[mt.id] ?? '')
+    : mt?.kind === 'x-val' && (d.method === 'exact' || d.method === 'adjust') && m.includes(mt.id) ? (d.vals[mt.id] ?? '')
+      : '';
+  const splitMath = showSplitMath ? mathBarHtml('split', curSplitVal, d.currency, 's-math') : '';
+  const mathTop = d.payerMode === 'multi' && equal;
   const master = equal ? `<button type="button" role="checkbox" aria-checked="${all ? 'true' : none ? 'false' : 'mixed'}" class="person master" data-act="x-all"><div class="n mut">${ticked} of ${m.length} ticked</div><span class="pick">${all ? 'Deselect all' : 'Select all'}</span><div class="check ${all ? 'on' : none ? '' : 'some'}" aria-hidden="true">${all ? '✓' : none ? '' : '–'}</div></button>` : '';
   const people = list.map((id) => equal
     ? `<button type="button" role="checkbox" aria-checked="${d.inc[id] !== false}" class="person" data-act="x-inc" data-id="${esc(id)}">${av(id)}<div class="n">${who(id)}${tag(id)}</div><div class="amt" data-share="${esc(id)}"></div><div class="check ${d.inc[id] !== false ? 'on' : ''}" aria-hidden="true">✓</div></button>`
@@ -969,9 +1163,9 @@ function vSplit() {
       <button type="button" class="chip" data-act="x-preset-save">+ Save as preset</button></div>` : '';
   return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button type="button" class="act" data-act="back" ${equal && none ? 'disabled' : ''}>Done</button></div>
     <button type="button" class="boxrow payer-row" data-act="payer-open"><span class="mut">Paid by</span>${payerTrigger}</button>
-    ${multi}<div class="hint err" id="pay-hint" style="margin-top:6px"></div>
+    ${multi}<div class="hint err" id="pay-hint" style="margin-top:6px"></div>${mathTop ? splitMath : ''}
     <div class="lbl">Split method</div><div class="seg" role="group" aria-label="Split method">${METHODS.filter(([k]) => k !== 'receipt' || d.receipt).map(([k, label]) => `<button type="button" class="${d.method === k ? 'on' : ''}" aria-pressed="${d.method === k}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
-    <div class="hint" style="margin:10px 0 2px">${help}</div>
+    <div class="hint" style="margin:10px 0 2px">${help}</div>${showSplitMath && !mathTop ? splitMath : ''}
     ${presets}
     ${master}${people}<div class="hint" id="split-hint" style="margin-top:14px"></div>
     ${ui.payerSheet ? vPayerSheet(d) : ''}</div>`;
@@ -1002,13 +1196,26 @@ function refreshSplit() {
   const d = ui.draft;
   if (!d || d.type !== 'expense' || !location.hash.startsWith('#/expense') || location.hash.includes('/view') || !group(d.groupId)) return;
   const c = draftCalc(d);
+  updateMathUi('x-math', d.amountStr, d.currency);
+  if (document.getElementById('s-math-val')) {
+    const el = resolveMathInput('split');
+    updateMathUi('s-math', el ? el.value : '', d.currency);
+  }
   document.querySelectorAll('[data-share]').forEach((el) => {
     const s = c.shares.find((x) => x.id === el.dataset.share);
-    el.textContent = s && !c.err ? fmt(s.amount, c.cur) : d.method === 'equal' && d.inc[el.dataset.share] === false ? '–' : '';
+    el.textContent = s && !c.err && !c.mathErr ? fmt(s.amount, c.cur) : d.method === 'equal' && d.inc[el.dataset.share] === false ? '–' : '';
   });
   const sh = document.getElementById('split-hint');
-  if (sh) { sh.textContent = !c.amount ? 'Enter the amount on the previous screen first.' : c.err || `Total ${fmt(c.amount, c.cur)} · nothing left to assign`; sh.classList.toggle('err', !!c.err && !!c.amount); }
-  const ph = document.getElementById('pay-hint'); if (ph) ph.textContent = c.amount ? c.payErr : '';
+  if (sh) {
+    sh.textContent = c.mathErr || (!c.amount ? 'Enter the amount on the previous screen first.' : c.err || `Total ${fmt(c.amount, c.cur)} · nothing left to assign`);
+    sh.classList.toggle('err', c.mathErr ? !c.mathIncomplete : (!!c.err && !!c.amount));
+  }
+  const ph = document.getElementById('pay-hint');
+  if (ph) {
+    const pmsg = d.payerMode === 'multi' && c.mathErr ? c.mathErr : (c.amount ? c.payErr : '');
+    ph.textContent = pmsg;
+    ph.classList.toggle('err', d.payerMode === 'multi' && c.mathErr ? !c.mathIncomplete : !!pmsg);
+  }
   const xh = document.getElementById('x-hint');
   if (xh) { const h = expenseHint(d); xh.textContent = h.text; xh.classList.toggle('err', h.err); }
 }
@@ -1268,16 +1475,85 @@ function vPaymentView() {
     ${tiles ? `<div class="lbl">Photos (${d.photos.length} of ${MAX_PHOTOS})</div><div class="ph-strip">${tiles}</div>` : ''}
   </div>`;
 }
+function paymentPairDebt(d) {
+  if (!d || !group(d.groupId)) return { ok: false, owed: 0, reverse: 0 };
+  const res = groupBalResult(group(d.groupId), d.id || '');
+  if (!res.ok) return { ok: false, owed: 0, reverse: 0 };
+  return { ok: true, ...pairDebt(res.data, d.from, d.to, d.currency) };
+}
+function paymentPreviewState(d, pd = paymentPairDebt(d)) {
+  if (!pd.ok) return { tone: '', text: '' };
+  if (d.from === d.to) return { tone: 'neg', text: 'Pick two different people.' };
+  const cur = d.currency;
+  const fromOwe = d.from === S.me ? 'You still owe' : `${nm(d.from)} still owes`;
+  const toRef = d.to === S.me ? 'you' : nm(d.to);
+  const toWould = d.to === S.me ? 'you would owe' : `${nm(d.to)} would owe`;
+  const fromRef = d.from === S.me ? 'you' : nm(d.from);
+  if (pd.reverse > 0) {
+    return { tone: 'neg', text: `${nm(d.to)} currently owes ${fromRef} ${fmt(pd.reverse, cur)}. Check From and To.` };
+  }
+  const ar = parseAmtResult(d.amountStr, cur);
+  if (pd.owed > 0) {
+    if (!ar.ok) {
+      return ar.incomplete
+        ? { tone: '', text: `Currently owed: ${fmt(pd.owed, cur)}` }
+        : { tone: 'neg', text: ar.err || 'Check amount.' };
+    }
+    if (ar.empty || ar.amount === 0) {
+      return { tone: '', text: `Currently owed: ${fmt(pd.owed, cur)}. Enter an amount to preview.` };
+    }
+    const rem = pd.owed - ar.amount;
+    if (rem === 0) return { tone: 'pos', text: `After this payment: Settled up (${fmt(0, cur)})` };
+    if (rem > 0) return { tone: '', text: `After this payment: ${fromOwe} ${toRef} ${fmt(rem, cur)}` };
+    return { tone: 'neg', text: `After this payment: Overpays by ${fmt(-rem, cur)} (${toWould} ${fromRef})` };
+  }
+  if (!ar.ok) {
+    return ar.incomplete
+      ? { tone: '', text: `No open balance in ${safeCur(cur)}.` }
+      : { tone: 'neg', text: ar.err || 'Check amount.' };
+  }
+  if (ar.amount > 0) {
+    return { tone: '', text: `No open balance in ${safeCur(cur)}. After this payment, ${toWould} ${fromRef} ${fmt(ar.amount, cur)}.` };
+  }
+  return { tone: '', text: `No open balance between ${nm(d.from)} and ${nm(d.to)} in ${safeCur(cur)}.` };
+}
+function refreshPayment() {
+  const d = ui.draft;
+  if (!d || d.type !== 'payment') return;
+  const pd = paymentPairDebt(d);
+  const pv = paymentPreviewState(d, pd);
+  const el = document.getElementById('pay-preview');
+  if (el) {
+    el.textContent = pv.text;
+    el.className = `pay-preview${pv.tone ? ` ${pv.tone}` : ''}`;
+    el.hidden = !pv.text;
+  }
+  const ar = parseAmtResult(d.amountStr, d.currency);
+  for (const btn of document.querySelectorAll('[data-act="pay-fill"]')) {
+    const targetAmt = Number(btn.dataset.amount);
+    btn.setAttribute('aria-pressed', String(ar.ok && !ar.empty && ar.amount === targetAmt));
+  }
+}
 function vPayment() {
   const d = ui.draft;
   const who = (id) => id === S.me ? `You (${esc(person(id).name)})` : esc(nm(id));
   const rowBtn = (field, label, id) => `<button type="button" class="boxrow payer-row" data-act="person-open" data-field="${field}"><span class="mut">${label}</span><span class="payer-val">${av(id, 'sm')}<span>${who(id)}</span><span class="mut chev" aria-hidden="true">›</span></span></button>`;
+  const pd = paymentPairDebt(d);
+  const pv = paymentPreviewState(d, pd);
+  const ar = parseAmtResult(d.amountStr, d.currency);
+  const halfAmt = Math.round(pd.owed / 2);
+  const chipsHtml = pd.ok && pd.owed > 0
+    ? `<div class="chips wrap pay-chips" role="group" aria-label="Quick fill payment amount"><button type="button" class="chip" data-act="pay-fill" data-amount="${esc(pd.owed)}" aria-pressed="${ar.ok && !ar.empty && ar.amount === pd.owed}">Full (${fmt(pd.owed, d.currency)})</button>${pd.owed >= 2 ? `<button type="button" class="chip" data-act="pay-fill" data-amount="${esc(halfAmt)}" aria-pressed="${ar.ok && !ar.empty && ar.amount === halfAmt}">Half (${fmt(halfAmt, d.currency)})</button>` : ''}</div>`
+    : '';
   return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Close">${I.close}</button><h1>${d.id ? 'Edit payment' : 'Record a payment'}</h1><button type="button" class="act" data-act="save-payment">Save</button></div>
     <div class="flow">${av(d.from, 'lg')}<div class="arrow">→</div>${av(d.to, 'lg')}</div>
     ${rowBtn('from', 'From', d.from)}
     ${rowBtn('to', 'To', d.to)}
-    <div class="field" style="margin-top:10px"><div class="tile cur"><select data-in="d" data-k="currency" aria-label="Currency">${curOpts(d.currency)}</select></div>
-      <input class="big" aria-label="Amount" data-in="d" data-k="amountStr" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off"></div>
+    <div class="field" style="margin-top:10px"><div class="tile cur"><select data-in="p-cur" aria-label="Currency">${curOpts(d.currency)}</select></div>
+      <input id="p-amount-in" class="big" aria-label="Amount" data-in="p-amount" value="${esc(d.amountStr)}" placeholder="0" inputmode="decimal" autocomplete="off"></div>
+    ${mathBarHtml('p-amount', d.amountStr, d.currency, 'p-math')}
+    ${chipsHtml}
+    <div id="pay-preview" class="pay-preview${pv.tone ? ` ${pv.tone}` : ''}" role="status" aria-live="polite"${pv.text ? '' : ' hidden'}>${esc(pv.text)}</div>
     <div class="tools"><label>📅<input type="date" data-in="d" data-k="date" value="${esc(d.date)}"></label><label>📝<input data-in="d" data-k="note" value="${esc(d.note)}" placeholder="Add note" maxlength="120"></label></div>
     ${photoStrip(d, 'For example the bank transfer screenshot.')}
     <div class="hint" style="margin-top:18px">This only records the payment.<br>No money moves inside the app.</div>
@@ -1315,31 +1591,53 @@ function searchItemText(it) {
   }
   return ['payment', x.note, gname, person(x.from).name, person(x.to).name, plain(x.amount, x.currency)].join(' ');
 }
-function searchResults() {
+function searchMatchData() {
   const gs = liveGroups();
   const gid = gs.some((g) => g.id === ui.sf.gid) ? ui.sf.gid : '';
-  const hasFilter = !!(ui.q.trim() || ui.sf.kind !== 'all' || gid || ui.sf.cat);
-  if (!hasFilter) return '<div class="hint" style="margin-top:20px">Type a word, or pick a filter above to browse across all groups.</div>';
-  const all = itemsOf((x) => !!group(x.groupId));
-  const matched = filterSearchItems(all, { q: ui.q, kind: ui.sf.kind, groupId: gid, cat: ui.sf.cat, getText: searchItemText });
-  const items = matched.slice(0, 100);
-  return items.length ? `<div class="hint" style="text-align:left;margin:12px 0 4px">${matched.length > 100 ? 'First 100 results' : `${items.length} result${items.length === 1 ? '' : 's'}`}</div>${items.map((it) => rowHtml(it, true)).join('')}`
+  const fCount = activeSearchFilterCount({ kind: ui.sf.kind, gid, cat: ui.sf.cat });
+  const hasFilter = !!(ui.q.trim() || fCount > 0);
+  const matched = hasFilter
+    ? filterSearchItems(itemsOf((x) => !!group(x.groupId)), { q: ui.q, kind: ui.sf.kind, groupId: gid, cat: ui.sf.cat, getText: searchItemText })
+    : [];
+  const kindNames = { e: 'Expenses', p: 'Payments' };
+  const parts = [];
+  if (Object.hasOwn(kindNames, ui.sf.kind)) parts.push(kindNames[ui.sf.kind]);
+  if (gid) parts.push(groupTitle(group(gid) || {}));
+  if (typeof ui.sf.cat === 'string' && ui.sf.cat.trim()) parts.push(`${ui.sf.cat} ${catName(ui.sf.cat)}`);
+  return { gs, gid, fCount, hasFilter, matched, summary: parts.join(' · ') };
+}
+function searchBarHtml(data) {
+  return data.fCount > 0
+    ? filterBarHtml({ summary: data.summary, count: data.matched.length, openAct: 'sfilter-open', clearAct: 'sf-reset' })
+    : '';
+}
+function searchResults(data = searchMatchData()) {
+  if (!data.hasFilter) return '<div class="hint" style="margin-top:20px">Type a word, or tap Filter to browse across all groups.</div>';
+  const items = data.matched.slice(0, 100);
+  return items.length ? `<div class="hint" style="text-align:left;margin:12px 0 4px">${data.matched.length > 100 ? 'First 100 results' : `${items.length} result${items.length === 1 ? '' : 's'}`}</div>${items.map((it) => rowHtml(it, true)).join('')}`
     : '<div class="empty"><b>No matches</b>Try another word or clear your filters.<div style="margin-top:14px"><button type="button" class="chip" data-act="sf-clear">Clear filters</button></div></div>';
 }
 function vSearch() {
-  const gs = liveGroups();
-  const gid = gs.some((g) => g.id === ui.sf.gid) ? ui.sf.gid : '';
+  const data = searchMatchData();
+  const { gs, gid, fCount, matched } = data;
   const catSet = new Set(S.settings.categories.map((c) => c.e));
   for (const e of S.expenses) if (!e.deleted && group(e.groupId) && typeof e.category === 'string' && e.category) catSet.add(e.category);
   const cats = [...catSet];
   const chip = (k, label) => `<button type="button" class="chip" data-act="sf-kind" data-k="${k}" aria-pressed="${ui.sf.kind === k}">${label}</button>`;
   const gSel = gs.length >= 2 || gid
-    ? `<select class="filter-sel${gid ? ' active' : ''}" data-in="sf-gid" aria-label="Filter by group"><option value="">All groups</option>${gs.map((g) => opt(g.id, g.name, gid)).join('')}</select>` : '';
-  const cSel = `<select class="filter-sel${ui.sf.cat ? ' active' : ''}" data-in="sf-cat" aria-label="Filter by category"><option value="">All categories</option>${(ui.sf.cat && !catSet.has(ui.sf.cat) ? [ui.sf.cat, ...cats] : cats).map((c) => opt(c, `${c} ${catName(c)}`, ui.sf.cat)).join('')}</select>`;
+    ? `<label class="lbl gf-sheet-lbl" for="sf-gid-sel">Group</label><select id="sf-gid-sel" class="input" data-in="sf-gid"><option value="">All groups</option>${gs.map((g) => opt(g.id, g.name, gid)).join('')}</select>` : '';
+  const cSel = `<label class="lbl gf-sheet-lbl" for="sf-cat-sel">Category</label><select id="sf-cat-sel" class="input" data-in="sf-cat"><option value="">All categories</option>${(ui.sf.cat && !catSet.has(ui.sf.cat) ? [ui.sf.cat, ...cats] : cats).map((c) => opt(c, `${c} ${catName(c)}`, ui.sf.cat)).join('')}</select>`;
+  const sheet = ui.gSheet === 'sfilter'
+    ? filterSheetHtml({
+      id: 'search-filter-sheet', modal: 'sfilter', title: 'Filter search', hasActive: fCount > 0, resetAct: 'sf-reset',
+      showLabel: 'Filter search results', chipsHtml: `${chip('all', 'All')}${chip('e', 'Expenses')}${chip('p', 'Payments')}`,
+      selectsHtml: `${gSel}${cSel}`, count: matched.length, noun: 'result',
+    }) : '';
   return `<div class="page sheet"><div class="top"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${I.back}</button>
-    <div class="search-wrap"><input class="input" id="search-box" type="search" data-in="search" value="${esc(ui.q)}" placeholder="Search expenses" aria-label="Search expenses" autocomplete="off">${ui.q ? '<button type="button" class="search-x" data-act="search-clear" aria-label="Clear search">×</button>' : ''}</div></div>
-    <div class="chips" role="group" aria-label="Filter search results">${chip('all', 'All')}${chip('e', 'Expenses')}${chip('p', 'Payments')}${gSel}${cSel}</div>
-    <div id="results">${searchResults()}</div></div>`;
+    <div class="search-wrap"><input class="input" id="search-box" type="search" data-in="search" value="${esc(ui.q)}" placeholder="Search expenses" aria-label="Search expenses" autocomplete="off">${ui.q ? '<button type="button" class="search-x" data-act="search-clear" aria-label="Clear search">×</button>' : ''}</div>
+    <button type="button" class="gbtn${fCount ? ' active' : ''}" data-act="sfilter-open">${fCount ? `Filter · ${fCount}` : 'Filter'}</button></div>
+    <div id="sf-bar">${searchBarHtml(data)}</div>
+    <div id="results">${searchResults(data)}</div>${sheet}</div>`;
 }
 
 // Friends / activity / account
@@ -1436,11 +1734,26 @@ function vActivity() {
   const prevSeenMs = ui.actPrevSeen ? Date.parse(ui.actPrevSeen) : NaN;
   const gs = liveGroups();
   const gid = gs.some((g) => g.id === ui.af.gid) ? ui.af.gid : '';
+  const fCount = activeActivityFilterCount({ mode: ui.af.mode, gid });
+  const filtered = filterActivity(feed, { mode: ui.af.mode, groupId: gid });
+  const modeNames = { involved: 'Involved', payments: 'Payments' };
+  const fParts = [];
+  if (Object.hasOwn(modeNames, ui.af.mode)) fParts.push(modeNames[ui.af.mode]);
+  if (gid) fParts.push(groupTitle(group(gid) || {}));
+  const activeBar = feed.length && fCount > 0
+    ? filterBarHtml({ summary: fParts.join(' · '), count: filtered.length, openAct: 'afilter-open', clearAct: 'af-clear' })
+    : '';
   const chip = (k, label) => `<button type="button" class="chip" data-act="af-mode" data-m="${k}" aria-pressed="${ui.af.mode === k}">${label}</button>`;
   const gSel = gs.length >= 2 || gid
-    ? `<select class="filter-sel${gid ? ' active' : ''}" data-in="af-gid" aria-label="Filter by group"><option value="">All groups</option>${gs.map((g) => opt(g.id, g.name, gid)).join('')}</select>` : '';
-  const filterBar = feed.length ? `<div class="chips" role="group" aria-label="Filter activity">${chip('all', 'All')}${chip('involved', 'Involved')}${chip('payments', 'Payments')}${gSel}</div>` : '';
-  const filtered = filterActivity(feed, { mode: ui.af.mode, groupId: gid });
+    ? `<label class="lbl gf-sheet-lbl" for="af-gid-sel">Group</label><select id="af-gid-sel" class="input" data-in="af-gid"><option value="">All groups</option>${gs.map((g) => opt(g.id, g.name, gid)).join('')}</select>` : '';
+  const sheet = ui.gSheet === 'afilter' && feed.length
+    ? filterSheetHtml({
+      id: 'activity-filter-sheet', modal: 'afilter', title: 'Filter activity', hasActive: fCount > 0, resetAct: 'af-clear',
+      showLabel: 'Filter activity', chipsHtml: `${chip('all', 'All')}${chip('involved', 'Involved')}${chip('payments', 'Payments')}`,
+      selectsHtml: gSel, count: filtered.length, noun: 'item',
+    }) : '';
+  const filterBtn = feed.length
+    ? `<button type="button" class="gbtn${fCount ? ' active' : ''}" data-act="afilter-open">${fCount ? `Filter · ${fCount}` : 'Filter'}</button>` : '';
   const rows = filtered.map((a) => {
     const when = actTime(a.ts);
     if (a.kind === 'event') {
@@ -1486,12 +1799,14 @@ function vActivity() {
   }).join('');
   const body = !feed.length ? `<div class="empty"><b>Nothing yet</b>Changes you make will show up here.</div>`
     : rows || `<div class="empty"><b>No activity matches this filter</b>Try switching back to All or clearing the group filter.<div style="margin-top:14px"><button type="button" class="chip" data-act="af-clear">Clear filter</button></div></div>`;
-  return `<div class="page"><div class="top"><h1>Recent activity</h1></div>${filterBar}${body}</div>${tabs('activity')}`;
+  return `<div class="page"><div class="top"><h1>Recent activity</h1>${filterBtn}</div>${activeBar}${body}${sheet}</div>${tabs('activity')}`;
 }
 function vAccount() {
   const light = S.settings.theme === 'light';
   const rateCount = Object.keys(CUR).filter((c) => c !== BASE && Object.hasOwn(S.settings.rates, c) && parseFloat(S.settings.rates[c]) > 0).length;
   const catCount = S.settings.categories.length;
+  const pi = cleanPayInfo(S.settings.payInfo);
+  const piSub = pi.text.trim() ? (pi.autoRemind ? 'Included in Remind messages' : 'Saved on this phone') : 'Not set yet';
   return `<div class="page"><div class="top"><h1>Account</h1></div>
     ${verifyBanner()}
     <div class="card"><div class="head">${av(S.me, 'lg')}<div style="flex:1"><label class="mut" for="me-name-input" style="font-size:12px">Your name</label><input id="me-name-input" class="input" data-in="me-name" value="${esc(person(S.me).name)}" maxlength="30"></div></div></div>
@@ -1501,15 +1816,44 @@ function vAccount() {
     <button type="button" class="setrow" data-act="go" data-to="#/account/rates"><div><b>Exchange rates</b><small>${rateCount ? `${rateCount} of ${Object.keys(CUR).length - 1} set` : 'Not set yet'}</small></div><span class="mut">›</span></button>
     <button type="button" class="setrow" data-act="go" data-to="#/account/categories"><div><b>Categories</b><small>${catCount} ${catCount === 1 ? 'category' : 'categories'}</small></div><span class="mut">›</span></button>
     <button type="button" class="setrow" data-act="go" data-to="#/account/presets"><div><b>People presets</b><small>${S.settings.presets.length ? `${S.settings.presets.length} saved` : 'Save one from “Adjust split”'}</small></div><span class="mut">›</span></button>
+    <button type="button" class="setrow" data-act="go" data-to="#/account/payinfo"><div><b>Payment details</b><small>${esc(piSub)}</small></div><span class="mut">›</span></button>
     <div class="lbl">Account</div>
     <div class="setrow"><div><b>Logged in</b><small>${esc(sync.user?.email || '')}${sync.error ? ` · <span class="neg">${esc(syncErrorText(sync.error))}</span>` : ''}</small></div><button type="button" class="chip" data-act="sign-out">Log out</button></div>
     <div class="lbl">Security</div>
     <button type="button" class="setrow" data-act="go" data-to="#/account/lock"><div><b>App lock</b><small>${S.settings.lock ? `On${S.settings.lock.bio ? ', with fingerprint' : ''}` : 'Off'}</small></div><span class="mut">›</span></button>
     <div class="lbl">Your data</div>
+    <button type="button" class="setrow" data-act="go" data-to="#/totals"><div><b>Overall spending</b><small>Totals across all groups</small></div><span class="mut">›</span></button>
     <button type="button" class="setrow" data-act="backup"><div><b>Download a copy</b><small>All your groups and expenses as one file</small></div><span class="pos">Save</span></button>
     ${legacy ? `<button type="button" class="setrow" data-act="legacy-download"><div><b>Download your 1.x data</b><small>What was on this phone before 2.0 (also saved online when you logged in)</small></div><span class="pos">Save</span></button>` : ''}
     <p class="hint" style="margin-top:22px">Split Pay ${APP_VERSION} · ${(() => { const n = S.expenses.filter((e) => !e.deleted).length; return `${n} ${n === 1 ? 'expense' : 'expenses'}`; })()} · stored online in Firebase, with a copy on this phone for offline use</p>
     </div>${tabs('account')}`;
+}
+function payInfoPreviewText(pi) {
+  const cur = S.settings.currency;
+  const sample = (CUR[cur] ?? 2) === 0 ? 150000 : 1500;
+  return buildRemindText({
+    fromName: 'Budi',
+    toName: person(S.me).name,
+    isMeTo: true,
+    groupName: 'Bali Trip',
+    amountText: fmt(sample, cur),
+    payInfoText: pi.text,
+    includePayInfo: pi.autoRemind,
+  });
+}
+function vPayInfo() {
+  const pi = cleanPayInfo(S.settings.payInfo);
+  const len = pi.text.length;
+  return `<div class="page sheet">${topBack('Payment details')}
+    <p class="hint" style="text-align:left;margin:6px 0 10px">Saved on this phone only. Never uploaded to Firebase, and cleared when you log out.</p>
+    <label class="lbl" for="payinfo-text">Your bank or e-wallet details</label>
+    <textarea id="payinfo-text" class="input payinfo-ta" data-in="payinfo-text" maxlength="240" rows="3" placeholder="Bank name, account number, or e-wallet">${esc(pi.text)}</textarea>
+    <div class="wb-meta${len >= 220 ? ' warn' : ''}" id="payinfo-meta"><span>Saved automatically on this phone.</span><span id="payinfo-count">${len} / 240</span></div>
+    <button type="button" role="switch" aria-checked="${pi.autoRemind}" class="setrow" style="margin-top:8px" data-act="payinfo-toggle"><div><b>Include in Remind messages</b><small>Only added when someone owes you</small></div><div class="switch ${pi.autoRemind ? 'on' : ''}" aria-hidden="true"></div></button>
+    <div class="lbl">WhatsApp preview</div>
+    <div id="payinfo-preview" class="card payinfo-preview">${esc(payInfoPreviewText(pi))}</div>
+    <button type="button" class="btn ghost" style="margin-top:14px" data-act="payinfo-copy">Copy details</button>
+    <span class="hint" id="payinfo-copy-status" role="status" style="display:block;margin-top:6px"></span></div>`;
 }
 function vRates() {
   return `<div class="page sheet">${topBack('Exchange rates')}
@@ -1622,13 +1966,17 @@ function mountModal() {
   dlg.addEventListener('close', () => {
     const open = (kind === 'payer' && ui.payerSheet) || (kind === 'person' && ui.personSheet)
       || (kind === 'gmore' && ui.gSheet === 'more') || (kind === 'gfilter' && ui.gSheet === 'filter')
+      || (kind === 'afilter' && ui.gSheet === 'afilter') || (kind === 'sfilter' && ui.gSheet === 'sfilter')
       || (kind === 'scan' && ui.scanSheet) || (kind === 'receipt' && ui.rs) || (kind === 'pin-off' && ui.pinOff)
       || (kind === 'confirm' && ui.modal?.kind === 'confirm') || (kind === 'prompt' && ui.modal?.kind === 'prompt')
       || (kind === 'viewer' && ui.viewer);
     if (!open) return;
     if (kind === 'payer') ui.payerSheet = false;
     else if (kind === 'person') ui.personSheet = null;
-    else if (kind === 'gmore' || kind === 'gfilter') ui.gSheet = null;
+    else if (kind === 'gmore' || kind === 'gfilter' || kind === 'afilter' || kind === 'sfilter') {
+      if (kind === 'sfilter') ui.searchSkipFocus = true;
+      ui.gSheet = null;
+    }
     else if (kind === 'scan') ui.scanSheet = false;
     else if (kind === 'receipt') ui.rs = null;
     else if (kind === 'pin-off') ui.pinOff = null;
@@ -1695,6 +2043,7 @@ function render() {
   else if (parts[0] === 'slot' && parts[1] && parts[2] && parts[3]) html = vJoin(parts[1], parts[3], parts[2]);
   else if (parts[0] === 'g' && parts[1] && (parts[1] === ui.expectGroup || (!sync.groupsReady && !sync.error))) html = '<div class="boot">Split Pay</div>'; // still loading groups, or just created
   else if (parts[0] === 'search') html = vSearch();
+  else if (parts[0] === 'totals') html = vOverallTotals();
   else if (parts[0] === 'friends') html = vFriends();
   else if (parts[0] === 'friend' && parts[1]) {
     let fid = '';
@@ -1706,7 +2055,7 @@ function render() {
   }
   else if (parts[0] === 'activity') html = vActivity();
   else if (parts[0] === 'account') {
-    html = parts[1] === 'rates' ? vRates() : parts[1] === 'categories' ? vCategories() : parts[1] === 'presets' ? vPresets() : parts[1] === 'lock' ? vLockSetup() : vAccount();
+    html = parts[1] === 'rates' ? vRates() : parts[1] === 'categories' ? vCategories() : parts[1] === 'presets' ? vPresets() : parts[1] === 'payinfo' ? vPayInfo() : parts[1] === 'lock' ? vLockSetup() : vAccount();
   } else {
     if (parts[0]) history.replaceState(null, '', '#/');
     html = vGroups();
@@ -1725,11 +2074,14 @@ function render() {
   mountModal();
   refreshSplit();
   if (parts[0] === 'search') {
-    const shouldFocus = !ui.searchSkipFocus && !ui.q && ui.sf.kind === 'all' && !ui.sf.gid && !ui.sf.cat;
+    const force = ui.searchForceFocus;
+    ui.searchForceFocus = false;
+    const shouldFocus = !ui.gSheet && !ui.modal && (force || (!ui.searchSkipFocus && !ui.q && ui.sf.kind === 'all' && !ui.sf.gid && !ui.sf.cat));
     ui.searchSkipFocus = false;
     if (shouldFocus) { const b = document.getElementById('search-box'); b?.focus(); b?.setSelectionRange(b.value.length, b.value.length); }
   } else {
     ui.searchSkipFocus = false;
+    ui.searchForceFocus = false;
   }
 }
 /** Which way a screen change should move: deeper = 'fwd', shallower = 'back', forms open 'up' and close 'down', same level = 'fade'. */
@@ -1748,10 +2100,11 @@ function navKind(oldHash, newHash) {
 }
 window.addEventListener('hashchange', (ev) => {
   const swap = () => {
+    flushPayInfoSave();
     const staleModal = ui.modal;
     ui.modal = null;
     if (staleModal) staleModal.resolve(staleModal.kind === 'prompt' ? null : false);
-    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null; ui.gSheet = null;
+    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null; ui.gSheet = null; ui.mathTarget = null;
     if (!/\/add$/.test(location.hash)) ui.amQ = '';
     if (!invitedHash()) ui.join = null;
     if (ui.draft?.id && /^#\/(expense|payment)\/view$/.test(location.hash)) {
@@ -1901,10 +2254,12 @@ document.addEventListener('visibilitychange', () => {
 
 // Online data hooks
 function resetUiTransient() {
+  clearTimeout(ui.payInfoTimer);
+  clearTimeout(ui.payInfoCopyTimer);
   const stale = ui.modal;
   ui.modal = null;
   if (stale) stale.resolve(stale.kind === 'prompt' ? null : false);
-  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, conv: {}, gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, locked: false, pinBusy: false });
+  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, totAll: { period: 'month', cur: '', sel: 5, conv: false }, conv: {}, gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, payInfoTimer: null, payInfoCopyTimer: null, lastCopyMsg: '', locked: false, pinBusy: false });
 }
 /** Someone logged in: their own (empty or saved) view on this phone. */
 function onAccount(uid) {
@@ -2195,18 +2550,31 @@ const actions = {
   'save-expense': async () => {
     const d = ui.draft, c = draftCalc(d), desc = d.desc.trim();
     if (!desc) return toast('Type what the expense was for.');
+    if (c.mathErr) return toast(c.mathErr);
     if (!c.amount) return toast('Enter an amount.');
     if (c.err) return toast(c.err);
     if (c.payErr) return toast(c.payErr);
     const g = group(d.groupId);
     // A new photo always gets a new ID, so shared groups upload it once.
     if (d.id && viewState(S.expenses, d.id, d.groupId) !== 'ok') return leaveDeleted(d);
+    const normMap = (obj) => {
+      const out = {};
+      for (const [k, v] of Object.entries(obj || {})) {
+        if (typeof v === 'string' && hasMathOp(v)) {
+          const r = parseAmtResult(v, d.currency);
+          out[k] = r.ok ? (r.amount ? toInput(r.amount, d.currency) : '0') : v;
+        } else out[k] = v;
+      }
+      return out;
+    };
+    const savedVals = d.method === 'exact' || d.method === 'adjust' ? normMap(d.vals) : d.vals;
+    const savedPayAmts = d.payerMode === 'multi' ? normMap(d.payAmts) : d.payAmts;
     const { photos, removed } = await savePhotos(d, d.id && S.expenses.find((x) => x.groupId === d.groupId && x.id === d.id));
     const date = parseIsoDate(d.date) ? d.date : today();
     const repeat = REPEAT_KINDS.has(d.repeat) ? d.repeat : 'none';
     const rec = { groupId: d.groupId, desc, category: d.category, amount: c.amount, currency: d.currency, date, note: d.note.trim(), payers: c.payers, shares: c.shares,
       repeat, repeatDay: Number(date.slice(8, 10)), photos, receipt: d.method === 'receipt' && d.receipt ? receiptDoc(d.receipt) : null,
-      input: { method: d.method, inc: d.inc, vals: d.vals, payerMode: d.payerMode, payerId: d.payerId, payAmts: d.payAmts, with: d.with }, updatedAt: nowIso(), updatedBy: S.me, deleted: false };
+      input: { method: d.method, inc: d.inc, vals: savedVals, payerMode: d.payerMode, payerId: d.payerId, payAmts: savedPayAmts, with: d.with }, updatedAt: nowIso(), updatedBy: S.me, deleted: false };
     if (d.id) Object.assign(S.expenses.find((x) => x.groupId === d.groupId && x.id === d.id), { ...rec, edited: true });
     else S.expenses.push({ id: uid(), createdAt: nowIso(), createdBy: S.me, ...rec });
     const repeated = runRepeats();
@@ -2255,8 +2623,10 @@ const actions = {
     loadDraftPhotos(p.groupId);
   },
   'save-payment': async () => {
-    const d = ui.draft, amount = parseAmt(d.amountStr, d.currency);
+    const d = ui.draft, ar = parseAmtResult(d.amountStr, d.currency);
     if (d.from === d.to) return toast('Pick two different people.');
+    if (!ar.ok) return toast(ar.err || 'Check amount.');
+    const amount = ar.amount;
     if (!amount) return toast('Enter an amount.');
     if (d.id && viewState(S.payments, d.id, d.groupId) !== 'ok') return leaveDeleted(d);
     const { photos, removed } = await savePhotos(d, d.id && S.payments.find((x) => x.groupId === d.groupId && x.id === d.id));
@@ -2308,15 +2678,94 @@ const actions = {
     if (r === 'downloaded') toast('Spreadsheet saved to Downloads');
   },
   remind: (d) => {
-    const g = group(d.gid), amt = fmt(+d.amount, d.cur);
-    const text = d.to === S.me ? `Hi ${person(d.from).name}, a friendly reminder: you owe me ${amt} for “${groupTitle(g)}”. Thanks!`
-      : `Reminder for “${groupTitle(g)}”: ${debtPlain(d.from, d.to, +d.amount, d.cur)}.`;
+    const g = group(d.gid);
+    if (!g) return;
+    const pi = cleanPayInfo(S.settings.payInfo);
+    const text = buildRemindText({
+      fromName: person(d.from).name,
+      toName: person(d.to).name,
+      isMeTo: d.to === S.me,
+      groupName: groupTitle(g),
+      amountText: fmt(+d.amount, d.cur),
+      payInfoText: pi.text,
+      includePayInfo: pi.autoRemind,
+    });
     shareText(text);
   },
   'tot-period': (d) => { ui.tot[d.gid].period = d.p; render(); },
   'tot-cur': (d) => { ui.tot[d.gid].cur = d.c; render(); },
   'tot-month': (d) => { ui.tot[d.gid].sel = +d.i; render(); },
   'tot-conv': (d) => { ui.tot[d.gid].conv = !ui.tot[d.gid].conv; render(); },
+  'tot-cat-go': (d) => {
+    const g = group(d.gid);
+    if (!g) return;
+    const period = ui.tot[d.gid]?.period;
+    ui.gf[d.gid] = { mode: 'all', cat: d.c || '' };
+    go(`#/g/${d.gid}`);
+    if (period && period !== 'all') toast(`Showing all ${catName(d.c)} expenses in ${groupTitle(g)}`);
+  },
+  'tot-me-go': (d) => {
+    const g = group(d.gid);
+    if (!g) return;
+    const period = ui.tot[d.gid]?.period;
+    ui.gf[d.gid] = { mode: 'involved', cat: '' };
+    go(`#/g/${d.gid}`);
+    if (period && period !== 'all') toast(`Showing all your items in ${groupTitle(g)}`);
+  },
+  'otot-period': (d) => { ui.totAll.period = d.p; render(); },
+  'otot-cur': (d) => { ui.totAll.cur = d.c; render(); },
+  'otot-month': (d) => { ui.totAll.sel = +d.i; render(); },
+  'otot-conv': () => { ui.totAll.conv = !ui.totAll.conv; render(); },
+  'otot-cat-go': (d) => {
+    ui.q = '';
+    ui.sf = { kind: 'e', gid: '', cat: d.c || '' };
+    ui.searchSkipFocus = true;
+    go('#/search');
+  },
+  'pay-fill': (d) => {
+    if (!ui.draft || ui.draft.type !== 'payment') return;
+    const amt = Number(d.amount);
+    if (!Number.isSafeInteger(amt) || amt <= 0) return;
+    const next = toInput(amt, ui.draft.currency);
+    const el = document.getElementById('p-amount-in');
+    if (el) applyDraftInputValue(el, next);
+    else { ui.draft.amountStr = next; render(); }
+  },
+  'payinfo-toggle': async () => {
+    const pi = cleanPayInfo(S.settings.payInfo);
+    pi.autoRemind = !pi.autoRemind;
+    S.settings.payInfo = pi;
+    clearTimeout(ui.payInfoTimer);
+    ui.payInfoTimer = null;
+    await saveQuiet();
+    render();
+  },
+  'payinfo-copy': async () => {
+    const text = cleanPayInfo(S.settings.payInfo).text.trim();
+    const statusEl = document.getElementById('payinfo-copy-status');
+    const reportStatus = (msg) => {
+      if (!statusEl) return;
+      clearTimeout(ui.payInfoCopyTimer);
+      const next = msg === ui.lastCopyMsg ? `${msg}\u00A0` : msg;
+      ui.lastCopyMsg = next;
+      statusEl.textContent = '';
+      requestAnimationFrame(() => { statusEl.textContent = next; });
+      ui.payInfoCopyTimer = setTimeout(() => { if (statusEl) statusEl.textContent = ''; }, 2000);
+    };
+    if (!text) {
+      reportStatus('Nothing to copy yet');
+      toast('Add your payment details first.');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      reportStatus('Copied');
+      toast('Payment details copied.');
+    } catch {
+      reportStatus('Copy failed');
+      toast('Could not copy on this device.');
+    }
+  },
   'send-slot': (d) => {
     const g = group(d.gid);
     shareText(`Join “${g.name}” on Split Pay. This link is just for you: ${slotLink(g, d.id)}`);
@@ -2559,14 +3008,48 @@ const actions = {
   },
   'gmore-open': () => { ui.gSheet = 'more'; render(); },
   'gfilter-open': () => { ui.gSheet = 'filter'; render(); },
-  'gsheet-close': () => { ui.gSheet = null; render(); },
+  'afilter-open': () => { ui.gSheet = 'afilter'; render(); },
+  'sfilter-open': () => { ui.gSheet = 'sfilter'; ui.searchSkipFocus = true; render(); },
+  'gsheet-close': () => { if (ui.gSheet === 'sfilter') ui.searchSkipFocus = true; ui.gSheet = null; render(); },
+  'g-search': (d) => {
+    ui.gSheet = null; ui.q = '';
+    ui.sf = { kind: 'all', gid: d.gid || '', cat: '' };
+    ui.searchForceFocus = true; ui.searchSkipFocus = false;
+    go('#/search');
+  },
   'gf-mode': (d) => { ui.gf[d.gid] = { ...(ui.gf[d.gid] || { cat: '' }), mode: d.m }; render(); },
   'gf-clear': (d) => { delete ui.gf[d.gid]; render(); },
   'af-mode': (d) => { ui.af.mode = d.m; render(); },
   'af-clear': () => { ui.af = { mode: 'all', gid: '' }; render(); },
   'search-clear': () => { ui.q = ''; ui.searchSkipFocus = true; render(); document.getElementById('search-box')?.focus(); },
   'sf-kind': (d) => { ui.sf.kind = d.k; ui.searchSkipFocus = true; render(); },
+  'sf-reset': () => { ui.sf = { kind: 'all', gid: '', cat: '' }; ui.searchSkipFocus = true; render(); },
   'sf-clear': () => { ui.q = ''; ui.sf = { kind: 'all', gid: '', cat: '' }; ui.searchSkipFocus = true; render(); },
+  'math-op': (d) => {
+    if (!ui.draft) return;
+    const el = resolveMathInput(d.target);
+    if (!el || el.readOnly) return;
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    const next = el.value.slice(0, start) + d.op + el.value.slice(end);
+    if (next.length > 80) return;
+    applyDraftInputValue(el, next);
+    el.focus();
+    const caret = start + d.op.length;
+    try { el.setSelectionRange(caret, caret); } catch {}
+  },
+  'math-eq': (d) => {
+    if (!ui.draft) return;
+    const el = resolveMathInput(d.target);
+    if (!el || el.readOnly) return;
+    const r = parseAmtResult(el.value, ui.draft.currency);
+    if (!r.ok) { toast(r.err || 'Check expression.'); el.focus(); return; }
+    if (!r.isExpr) return;
+    const next = r.amount ? toInput(r.amount, ui.draft.currency) : '0';
+    applyDraftInputValue(el, next);
+    el.focus();
+    try { el.setSelectionRange(next.length, next.length); } catch {}
+  },
 };
 
 function stepViewer(dir) {
@@ -2584,6 +3067,20 @@ document.addEventListener('touchend', (e) => {
   swipeX = null;
   if (Math.abs(dx) > 50) { ui.swiped = Date.now(); stepViewer(dx < 0 ? 1 : -1); }
 });
+document.addEventListener('pointerdown', (e) => {
+  // Keep focus inside the active amount input while tapping Quick Math buttons on touch screens.
+  if (e.target.closest?.('.math-btn')) e.preventDefault();
+});
+document.addEventListener('focusin', (e) => {
+  const el = e.target;
+  if (el?.matches?.('input[data-in="x-val"], input[data-in="x-pay"]') && ui.draft?.type === 'expense') {
+    ui.mathTarget = { kind: el.dataset.in, id: el.dataset.id };
+    updateMathUi('s-math', el.value, ui.draft.currency);
+  }
+});
+document.addEventListener('focusout', (e) => {
+  if (e.target?.dataset?.in === 'payinfo-text') flushPayInfoSave();
+});
 document.addEventListener('click', (e) => {
   if (ui.swiped && Date.now() - ui.swiped < 400) return; // the tap that ended a swipe must not close the viewer
   const el = e.target.closest('[data-act]');
@@ -2598,7 +3095,22 @@ const inputs = {
   d: (v, ds) => { ui.draft[ds.k] = v; if (ds.re) render(); },
   'x-amount': (v) => { ui.draft.amountStr = v; refreshSplit(); },
   'x-cur': (v) => { ui.draft.currency = v; refreshSplit(); },
-  'x-group': (v) => { const x = ui.draft, def = groupDefaultSplit(v); x.groupId = v; x.keep = []; x.inc = def.inc; x.vals = def.vals; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = def.method; render(); },
+  'p-amount': (v) => { ui.draft.amountStr = v; updateMathUi('p-math', v, ui.draft.currency); refreshPayment(); },
+  'p-cur': (v) => { ui.draft.currency = v; render(); },
+  'payinfo-text': (v) => {
+    const pi = cleanPayInfo(S.settings.payInfo);
+    pi.text = v.slice(0, 240);
+    S.settings.payInfo = pi;
+    const cnt = document.getElementById('payinfo-count');
+    const meta = document.getElementById('payinfo-meta');
+    const prev = document.getElementById('payinfo-preview');
+    if (cnt) cnt.textContent = `${pi.text.length} / 240`;
+    if (meta) meta.classList.toggle('warn', pi.text.length >= 220);
+    if (prev) prev.textContent = payInfoPreviewText(pi);
+    clearTimeout(ui.payInfoTimer);
+    ui.payInfoTimer = setTimeout(() => { ui.payInfoTimer = null; saveQuiet(); }, 200);
+  },
+  'x-group': (v) => { const x = ui.draft, def = groupDefaultSplit(v); x.groupId = v; x.keep = []; x.inc = def.inc; x.vals = def.vals; x.payAmts = {}; x.with = {}; x.payerMode = 'single'; x.payerId = S.me; x.method = def.method; ui.mathTarget = null; render(); },
   'gf-cat': (v, ds) => { ui.gf[ds.gid] = { ...(ui.gf[ds.gid] || { mode: 'all' }), cat: v }; render(); },
   'af-gid': (v) => { ui.af.gid = v; render(); },
   'g-def-split': async (v, ds) => {
@@ -2640,8 +3152,11 @@ const inputs = {
   },
   search: (v) => {
     ui.q = v;
+    const data = searchMatchData();
     const res = document.getElementById('results');
-    if (res) res.innerHTML = searchResults();
+    if (res) res.innerHTML = searchResults(data);
+    const sfb = document.getElementById('sf-bar');
+    if (sfb) sfb.innerHTML = searchBarHtml(data);
     const wrap = document.getElementById('search-box')?.closest('.search-wrap');
     if (!wrap) return;
     const x = wrap.querySelector('.search-x');
@@ -2701,12 +3216,17 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowLeft') { e.preventDefault(); stepViewer(-1); return; }
     if (e.key === 'ArrowRight') { e.preventDefault(); stepViewer(1); return; }
   }
-  if (e.key !== 'Enter') return;
+  if (e.key !== 'Enter' || e.isComposing) return;
   if (e.target.id === 'prompt-input') { e.preventDefault(); actions['modal-ok'](); }
   if (e.target.id === 'ob-name') actions.onboard();
   if (e.target.id === 'lock-pin') actions.unlock();
   if (e.target.id === 'pin-off-input') actions['lock-off-confirm']();
   if (e.target.id?.startsWith('auth-')) actions['auth-submit']();
+  if (e.target.matches?.('#x-amount-in, #p-amount-in, input[data-in="x-val"], input[data-in="x-pay"]') && hasMathOp(e.target.value)) {
+    e.preventDefault();
+    const target = e.target.id === 'x-amount-in' ? 'x-amount' : e.target.id === 'p-amount-in' ? 'p-amount' : 'split';
+    actions['math-eq']({ target });
+  }
 });
 
 // Boot

@@ -8,13 +8,22 @@ Newest state first. Update this file when a decision is made; keep it short. Cur
 - `C:\Claude\ai-export-2026-11-21\project-export\split-pay` is an old 21 Nov snapshot of some docs: outdated, don't use.
 - `_private\reference-screens\` (14 screenshots) exists on the PC only, never in git.
 
-## Current state (24 Dec 2026)
-- Live version **2.4.3** once its PR is merged, offline cache `split-pay-v15`.
-- Open for Ray: publish the updated `firestore.rules` in the Firebase console (Firestore → Rules → paste whole file → Publish).
+## Current state (31 Dec 2026)
+- Live version **2.5.0** once its PR is merged, offline cache `split-pay-v24`.
+- Open for Ray: publish the hardened `firestore.rules` (2.4.7) in the Firebase console (Firestore -> Rules -> paste whole file -> Publish).
 
 ## Decisions log
-- 24 Dec 2026, 2.4.2: reload stays on group page until groups snapshot loads; payment view mode (`#/payment/view`, pencil opens Edit payment, save returns to view, delete returns to group); Recent Activity derived from synced expenses and payments plus local group events (Option 1), showing personal paid/owed/received amounts and tap-to-view.
+- 31 Dec 2026, 2.5.0: interactive Totals drill-downs on Group Totals (By category filters group, By member links self/friends while keeping pending invites and departed members non-clickable); Overall spending (`#/totals`) extending `totalsBreakdown` with `byGroup` in the same pass, `This month`/`Last month`/`All time`, FX toggle, and 6-month `Your share` chart; local-only Payment details (`#/account/payinfo`, max 240 chars, opt-in Remind attachment only when `isMeTo`, cleared on logout); live Settle-Up preview (settled, remaining, overpay, reverse debt) with `Full`/`Half` chips and edit exclusion.
+- 31 Dec 2026, 2.4.11: Quick Math (`evalMoneyExpr`, no `eval()`) with a 5-column 44px operator bar and full-width live readout on Expense, Split (`exact`/`adjust`/`multi`), and Payment inputs (calm incomplete state, invalid math blocked on Save, normalized plain strings stored); unified native `<dialog>` Filter sheets on Activity and Search sharing `filterBarHtml`/`filterSheetHtml` helpers, `.top .gbtn`, autofocus guard while dialogs are open, and **Search in group** in Group `More ▾`.
+- 31 Dec 2026, 2.4.10: compact Group main page (`#/g/{gid}`): 48px header, collapsible balance card showing all owe/owed lines by default (`balMin` toggle) with inline `Settle up`, strictly 1-row `Balances`/`Totals`/`Filter`/`More ▾` bar, and native `<dialog>` Filter/More bottom sheets.
+- 29 Dec 2026, 2.4.9: Totals By member breakdown and FX conversion toggle (using Rust core convert); collapsible Settled friends drawer; Search filters with preserved state; local Activity unread dot and New badges; recent Quick fill chips on Add expense.
+- 28 Dec 2026, 2.4.8: Friend Detail (`#/friend/{uid}`); `Settled groups` `<details>` drawer; Group and Activity filters; `Duplicate expense`; local-only per-group Default split.
+- 27 Dec 2026, 2.4.7: hardened `firestore.rules` (70/70 Firestore Emulator assertions, owner-only group delete and link reset, `leftAt` + `pastUids` rejoin gating, write-once raster photos, strict item schemas); Reset link UI; replaced all native popups with Ink & Lime `<dialog>` sheets; `<dialog>` photo viewer.
+- 26 Dec 2026, 2.4.6: Content Security Policy `<meta>` tag; masked PIN-off `<dialog>`; unified `<dialog>` sheets for Scan receipt, item edit, and Payment From/To picker; accessibility, `tabular-nums`, and 44px touch target polish.
+- 26 Dec 2026, 2.4.5: "Who paid?" `<dialog>` bottom sheet from Add expense and Adjust split; Recent Activity shows `Paid by ... · Total ...` when payer differs from creator/editor or multiple people paid.
+- 25 Dec 2026, 2.4.4: security hardening across Rust/WASM (`serde`/`serde_json` patch), safe CSV export, bounded repeats/retries, full sign-out/account-switch wipe, PIN cooldown, allowlisted drafts, `#/join`/`#/slot` confirmation screen, and `THREAT-MODEL.md`.
 - 25 Dec 2026, 2.4.3: anything from Firestore goes into HTML only through `esc` / `photoSrc` (`model.js`); a test in `model.test.mjs` guards this. Next hardening idea: a Content-Security-Policy, to be tested with real log-in and receipt scan first.
+- 24 Dec 2026, 2.4.2: reload stays on group page until groups snapshot loads; payment view mode (`#/payment/view`, pencil opens Edit payment, save returns to view, delete returns to group); Recent Activity derived from synced expenses and payments plus local group events (Option 1), showing personal paid/owed/received amounts and tap-to-view.
 - 23 Dec 2026, 2.4.1: expense view mode (tap expense = read-only details, payer and shares by name; pencil = existing edit form). Mockup approved by Ray; verified on fake Firebase with two accounts before push.
 - 11 Dec 2026, 2.4.0 (PR #3, merged to main 15 Dec 2026 on Ray's go; Gemini reader later): mockup approved ("lanjutkan"); screens built. Tesseract.js 7.0.0 self-hosted in `app/web/vendor/tesseract/` with its own SW cache that survives releases. Tax/service spread in proportion; receipt photo kept as photo 1. Amount input now parsed by Rust (`45.000` = 45,000).
 - 11 Dec 2026: receipt reader = **Tesseract.js on the phone** + Rust text parser (core op 8), free and offline. Must stay swappable: every reader returns the same `Receipt` JSON; a cloud reader (Gemini via Google AI Pro credits, or Claude) can be added later through a Rust Worker. Screens still wait for Ray's mockup approval.
@@ -29,3 +38,4 @@ Newest state first. Update this file when a decision is made; keep it short. Cur
 
 ## Working agreements with Ray
 See "How Ray wants to work" in [../AGENTS.md](../AGENTS.md): mockup first, push only after Ray says go, one question at a time with a recommendation, no new connectors until Ray says go.
+- Standing branch rule (31 Dec 2026): never delete a fork branch automatically when merging a fork PR. Delete a fork branch only after it is merged into upstream `main` and Ray explicitly confirms.

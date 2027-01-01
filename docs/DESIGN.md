@@ -1,6 +1,6 @@
 # Split Pay design guide
 
-Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.4.10.
+Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.5.0.
 
 **If this page and the code disagree, the code is right.** Please fix this page in the same pull request.
 
@@ -195,7 +195,7 @@ What this means in practice:
 
 | Where | Holds |
 |---|---|
-| IndexedDB `splitpay` | The app's view, settings (including per-group default split, `balMin`, and `activitySeenAt`), activity, app-lock PIN hash, photos |
+| IndexedDB `splitpay` | The app's view, settings (including per-group default split, `balMin`, `payInfo`, and `activitySeenAt`), activity, app-lock PIN hash, photos |
 | Firestore offline cache | A copy of your groups |
 | `localStorage` | Ids of photos waiting to upload or already deleted |
 | Service worker cache | The app's own files and the receipt reader |
@@ -245,22 +245,22 @@ Font: Space Grotesk. Page width: 520 px at most, designed for a phone first.
 |---|---|
 | `.page`, `.top` | A screen and its title bar (`topBack()` in `app.js`) |
 | `.row`, `.tile`, `.av` | List row, icon square, round avatar |
-| `.card`, `.gsum`, `.gbar`, `.chip`, `.chips`, `.filter-sel`, `.tpl-chip` | Boxed content, collapsible group balance card, 1-row group action bar, pill buttons, filter dropdowns, and quick-fill chips |
+| `.card`, `.gsum`, `.gbar`, `.hero-link`, `.chip`, `.chips`, `.filter-sel`, `.tpl-chip` | Boxed content, collapsible group balance card, 1-row group action bar, hero Spending link, pill buttons, filter dropdowns, and quick-fill chips |
 | `.btn` (`.ghost`, `.danger`, `.danger-solid`), `.bottom` | Main buttons, fixed at the bottom of forms |
 | `nav.tabs`, `.tab-dot`, `.fab` | Four tabs (Groups, Friends, Activity with unread dot, Account) and the Add button |
-| `.field`, `.input`, `.search-wrap`, `.seg`, `.check`, `.switch`, `.mbar`, `details.settled-box` | Form controls, search box with clear, member breakdown bars, and settled disclosure |
-| `dialog.psheet`, `dialog.viewer`, `.rsheet`, `.backdrop` | Bottom sheets, `#confirm-sheet` / `#prompt-sheet` dialogs (replacing browser popups), and photo viewer |
-| `.empty`, `.hint`, `.banner`, `.toast` | Empty state, help or error text, messages |
+| `.field`, `.input`, `.search-wrap`, `.math-bar`, `.math-btn`, `.math-readout`, `.seg`, `.check`, `.switch`, `.hbar-btn`, `.mbar`, `.mbar-btn`, `details.settled-box` | Form controls, search box with clear, Quick Math 5-column operator bar and live readout, tappable category and member breakdown bars, and settled disclosure |
+| `dialog.psheet`, `dialog.viewer`, `.rsheet`, `.backdrop` | Bottom sheets (including unified Group, Activity, and Search filter sheets plus `Search in group` in Group `More ▾`), `#confirm-sheet` / `#prompt-sheet` dialogs (replacing browser popups), and photo viewer |
+| `.empty`, `.hint`, `.banner`, `.pay-preview`, `.toast` | Empty state, help or error text, messages, and live settle-up balance preview |
 
 ### 4.3 Screen map
 
 | Route | Screen |
 |---|---|
-| `#/`, `#/friends`, `#/friend/{uid}`, `#/activity`, `#/account` | The four tabs and Friend Detail |
+| `#/`, `#/totals`, `#/friends`, `#/friend/{uid}`, `#/activity`, `#/account` | The four tabs, Overall spending, and Friend Detail |
 | `#/g/{gid}` + `/bal`, `/totals`, `/set`, `/add`, `/wb` | Group, balances, totals, settings, add members, whiteboard |
 | `#/expense`, `/view`, `/split`, `/receipt`, `/receipt/assign` | Add or edit, read-only view, split, receipt items, who had what |
 | `#/payment`, `/view` | Record a payment, read-only view |
-| `#/new-group`, `#/search`, `#/account/…` | Create group, search, account pages |
+| `#/new-group`, `#/search`, `#/account/…` (incl. `/payinfo`) | Create group, search, account pages (rates, categories, presets, payment details, lock) |
 | `#/join/{gid}/{code}`, `#/slot/{gid}/{slot}/{code}` | Invite confirmation |
 
 Log-in, name entry and the PIN lock appear before any route.

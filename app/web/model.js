@@ -686,7 +686,9 @@ export function totalsBreakdown(expenses, { me = '', currency = '', convFn = nul
   let spent = 0, share = 0, paid = 0, count = 0;
   const byCat = Object.create(null);
   const byMem = Object.create(null);
+  const byGrp = Object.create(null);
   const mem = (id) => (byMem[id] ||= { id, paid: 0, share: 0 });
+  const grp = (id) => (byGrp[id] ||= { id, spent: 0, share: 0, paid: 0, count: 0 });
   for (const e of Array.isArray(expenses) ? expenses : []) {
     if (!isObj(e)) continue;
     const fromCur = sStr(e.currency);
@@ -696,26 +698,37 @@ export function totalsBreakdown(expenses, { me = '', currency = '', convFn = nul
     count += 1;
     const cat = typeof e.category === 'string' && e.category ? e.category : '📦';
     byCat[cat] = (byCat[cat] || 0) + cAmt.data;
+    const gid = typeof e.groupId === 'string' && e.groupId ? e.groupId : '';
+    let ePaid = 0, eShare = 0;
     for (const a of Array.isArray(e.payers) ? e.payers : []) {
       if (!isObj(a) || typeof a.id !== 'string' || !a.id) continue;
       const cv = toTarget(a.amount, fromCur);
       if (!cv?.ok) return { ok: false, error: cv?.error || 'Could not convert.' };
       mem(a.id).paid += cv.data;
-      if (a.id === me) paid += cv.data;
+      if (a.id === me) { paid += cv.data; ePaid += cv.data; }
     }
     for (const a of Array.isArray(e.shares) ? e.shares : []) {
       if (!isObj(a) || typeof a.id !== 'string' || !a.id) continue;
       const cv = toTarget(a.amount, fromCur);
       if (!cv?.ok) return { ok: false, error: cv?.error || 'Could not convert.' };
       mem(a.id).share += cv.data;
-      if (a.id === me) share += cv.data;
+      if (a.id === me) { share += cv.data; eShare += cv.data; }
+    }
+    if (gid) {
+      const g = grp(gid);
+      g.spent += cAmt.data;
+      g.paid += ePaid;
+      g.share += eShare;
+      g.count += 1;
     }
   }
   const byCatList = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
   const byMember = Object.values(byMem)
     .filter((m) => m.share !== 0 || m.paid !== 0)
     .sort((a, b) => b.share - a.share || b.paid - a.paid || (a.id === me ? -1 : b.id === me ? 1 : a.id.localeCompare(b.id)));
-  return { ok: true, error: '', currency, spent, share, paid, count, byCat: byCatList, byMember };
+  const byGroup = Object.values(byGrp)
+    .sort((a, b) => b.share - a.share || b.spent - a.spent || a.id.localeCompare(b.id));
+  return { ok: true, error: '', currency, spent, share, paid, count, byCat: byCatList, byMember, byGroup };
 }
 
 /** Partition friends into active vs settled; zero-history and balance-error friends stay active. */
@@ -778,4 +791,176 @@ export function recentTemplates(expenses, groupId, limit = 4) {
     if (out.length >= limit) break;
   }
   return out;
+}
+
+/** Count active activity filters (0, 1, or 2) from an activity filter object. */
+export function activeActivityFilterCount(af) {
+  if (!isObj(af)) return 0;
+  const mode = af.mode === 'involved' || af.mode === 'payments' ? 1 : 0;
+  const gid = typeof af.gid === 'string' && af.gid.trim() ? 1 : 0;
+  return mode + gid;
+}
+
+/** Count active search filters (0, 1, 2, or 3) from a search filter object. */
+export function activeSearchFilterCount(sf) {
+  if (!isObj(sf)) return 0;
+  const kind = sf.kind === 'e' || sf.kind === 'p' ? 1 : 0;
+  const gid = typeof sf.gid === 'string' && sf.gid.trim() ? 1 : 0;
+  const cat = typeof sf.cat === 'string' && sf.cat.trim() ? 1 : 0;
+  return kind + gid + cat;
+}
+
+/** Parse and evaluate a bounded money expression without eval(), matching Rust parse_amount separator rules. */
+export function evalMoneyExpr(raw, decimals = 0) {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 4) {
+    return { ok: false, amount: 0, isExpr: false, incomplete: false, err: 'Unknown currency' };
+  }
+  const s = String(raw ?? '').trim().replace(/−/g, '-').replace(/×/g, '*').replace(/÷/g, '/').replace(/\s+/g, '');
+  if (!s) return { ok: false, amount: 0, isExpr: false, incomplete: false, err: '' };
+  const isExpr = /[+\-*/()]/.test(s);
+  if (s.length > 80) return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Expression too long' };
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (/[0-9.,]/.test(ch)) {
+      let num = '';
+      while (i < s.length && /[0-9.,]/.test(s[i])) num += s[i++];
+      if (!/\d/.test(num)) return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Check number' };
+      if ((num.endsWith('.') || num.endsWith(',')) && isExpr) {
+        return { ok: false, amount: 0, isExpr, incomplete: true, err: 'Type next number…' };
+      }
+      let parsed;
+      if (/^0[.,]\d+$/.test(num)) {
+        // Leading 0. or 0, is always a decimal fraction, even with 3+ digits (e.g. 0.125).
+        parsed = parseFloat(num.replace(',', '.'));
+      } else {
+        const lastSep = Math.max(num.lastIndexOf('.'), num.lastIndexOf(','));
+        if (lastSep !== -1 && num.length - lastSep - 1 >= 1 && num.length - lastSep - 1 <= 2) {
+          const intPart = num.slice(0, lastSep).replace(/[.,]/g, '');
+          const fracPart = num.slice(lastSep + 1);
+          parsed = parseFloat(`${intPart || '0'}.${fracPart}`);
+        } else {
+          parsed = parseFloat(num.replace(/[.,]/g, ''));
+        }
+      }
+      if (!Number.isFinite(parsed)) return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Check number' };
+      tokens.push({ t: 'n', v: parsed });
+    } else if ('+-*/()'.includes(ch)) {
+      tokens.push({ t: ch });
+      i++;
+    } else {
+      return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Invalid symbol' };
+    }
+  }
+  let pos = 0;
+  let depth = 0;
+  let unaryDepth = 0;
+  let incomplete = false;
+  const parseExpr = () => {
+    let left = parseTerm();
+    while (pos < tokens.length && (tokens[pos].t === '+' || tokens[pos].t === '-')) {
+      const op = tokens[pos++].t;
+      const right = parseTerm();
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  };
+  const parseTerm = () => {
+    let left = parseFactor();
+    while (pos < tokens.length && (tokens[pos].t === '*' || tokens[pos].t === '/')) {
+      const op = tokens[pos++].t;
+      const right = parseFactor();
+      if (op === '/') {
+        if (right === 0) throw new Error('Cannot divide by 0');
+        left /= right;
+      } else left *= right;
+    }
+    return left;
+  };
+  const parseFactor = () => {
+    if (pos >= tokens.length) {
+      incomplete = true;
+      throw new Error('Type next number…');
+    }
+    const tok = tokens[pos++];
+    if (tok.t === '+' || tok.t === '-') {
+      if (++unaryDepth > 8) throw new Error('Too many signs');
+      try {
+        const v = parseFactor();
+        return tok.t === '-' ? -v : v;
+      } finally {
+        unaryDepth--;
+      }
+    }
+    if (tok.t === '(') {
+      if (++depth > 8) throw new Error('Too many brackets');
+      try {
+        const v = parseExpr();
+        if (!tokens[pos]) {
+          incomplete = true;
+          throw new Error('Missing ")"');
+        }
+        if (tokens[pos++].t !== ')') throw new Error('Missing ")"');
+        return v;
+      } finally {
+        depth--;
+      }
+    }
+    if (tok.t === 'n') return tok.v;
+    throw new Error('Check expression');
+  };
+  try {
+    const res = parseExpr();
+    if (pos !== tokens.length) throw new Error('Check expression');
+    if (!Number.isFinite(res)) throw new Error('Invalid number');
+    if (res < 0) return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Cannot be negative' };
+    const scale = 10 ** decimals;
+    // Epsilon avoids binary float drops like 1.005 * 100 = 100.49999999999999.
+    const amount = Math.floor(res * scale + 0.5 + 1e-9);
+    if (!Number.isSafeInteger(amount) || amount > 1e15) {
+      return { ok: false, amount: 0, isExpr, incomplete: false, err: 'Amount too large' };
+    }
+    return { ok: true, amount, isExpr, incomplete: false, err: '' };
+  } catch (e) {
+    return { ok: false, amount: 0, isExpr, incomplete, err: e.message || 'Check expression' };
+  }
+}
+
+/** Return { owed, reverse } in non-negative integer minor units between fromId and toId in currency cur. */
+export function pairDebt(bal, fromId, toId, cur) {
+  if (!Array.isArray(bal) || typeof fromId !== 'string' || !fromId || typeof toId !== 'string' || !toId || typeof cur !== 'string' || !cur || fromId === toId) {
+    return { owed: 0, reverse: 0 };
+  }
+  const entry = bal.find((c) => isObj(c) && c.currency === cur);
+  if (!entry || !Array.isArray(entry.debts)) return { owed: 0, reverse: 0 };
+  let owed = 0, reverse = 0;
+  for (const d of entry.debts) {
+    if (!isObj(d) || !Number.isSafeInteger(d.amount) || d.amount <= 0) continue;
+    if (d.from === fromId && d.to === toId) owed += d.amount;
+    else if (d.from === toId && d.to === fromId) reverse += d.amount;
+  }
+  return { owed, reverse };
+}
+
+/** Normalize local-only payment details settings ({ text <= 240 chars, autoRemind boolean }). */
+export function cleanPayInfo(raw) {
+  if (!isObj(raw)) return { text: '', autoRemind: false };
+  return {
+    text: typeof raw.text === 'string' ? raw.text.slice(0, 240) : '',
+    autoRemind: Boolean(raw.autoRemind),
+  };
+}
+
+/** Build WhatsApp reminder text, appending payment details only when the user is the receiver and opted in. */
+export function buildRemindText({ fromName = 'Someone', toName = 'Someone', isMeTo = false, groupName = '', amountText = '', payInfoText = '', includePayInfo = false } = {}) {
+  const from = sStr(fromName) || 'Someone';
+  const to = sStr(toName) || 'Someone';
+  const gname = sStr(groupName);
+  const amt = sStr(amountText);
+  const base = isMeTo
+    ? `Hi ${from}, a friendly reminder: you owe me ${amt} for “${gname}”. Thanks!`
+    : `Reminder for “${gname}”: ${from} owes ${to} ${amt}.`;
+  const info = typeof payInfoText === 'string' ? payInfoText.trim().slice(0, 240) : '';
+  return isMeTo && includePayInfo && info ? `${base}\n\nPayment details:\n${info}` : base;
 }
