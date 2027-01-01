@@ -13,13 +13,35 @@ let authCb = null;
 function userNow() {
   const m = JSON.parse(sessionStorage.getItem(ME) || 'null');
   if (!m) return null;
-  return { ...m, emailVerified: !!load(USERS, {})[m.email]?.verified, async reload() {} };
+  const rec = load(USERS, {})[m.email];
+  return {
+    ...m,
+    emailVerified: !!rec?.verified,
+    displayName: m.displayName ?? rec?.displayName ?? '',
+    providerData: m.providerData || [{ providerId: rec?.providerId || 'password' }],
+    async reload() {},
+  };
 }
 window.fakeVerify = (email) => { const users = load(USERS, {}); if (users[email]) { users[email].verified = true; save(USERS, users); } };
 function setUser(u) { sessionStorage.setItem(ME, JSON.stringify(u)); authCb?.(userNow()); }
 const auth = {
   getAuth: () => ({ get currentUser() { return userNow(); } }),
   onAuthStateChanged: (_, cb) => { authCb = cb; setTimeout(() => cb(userNow()), 50); },
+  GoogleAuthProvider: class GoogleAuthProvider {
+    setCustomParameters(params) { this.customParameters = params; return this; }
+  },
+  async signInWithPopup() {
+    if (window.fakeGoogleError) throw err(window.fakeGoogleError);
+    const src = window.fakeGoogleUser || { email: 'google-user@gmail.com', displayName: 'Google Tester' };
+    const email = String(src.email || '').trim().toLowerCase();
+    const displayName = typeof src.displayName === 'string' ? src.displayName : '';
+    const users = load(USERS, {});
+    const existing = users[email];
+    const uid = existing?.uid || ('u' + Math.random().toString(36).slice(2, 12));
+    users[email] = { ...(existing || {}), uid, verified: true, displayName, providerId: 'google.com' };
+    save(USERS, users);
+    setUser({ uid, email, displayName, providerData: [{ providerId: 'google.com' }] });
+  },
   async sendEmailVerification(user) {
     const users = load(USERS, {});
     if (users[user.email]) { users[user.email].mails = (users[user.email].mails || 0) + 1; save(USERS, users); }
@@ -27,13 +49,13 @@ const auth = {
   async createUserWithEmailAndPassword(_, email, pw) {
     const users = load(USERS, {});
     if (users[email]) throw err('auth/email-already-in-use');
-    users[email] = { uid: 'u' + Math.random().toString(36).slice(2, 12), pw };
-    save(USERS, users); setUser({ uid: users[email].uid, email });
+    users[email] = { uid: 'u' + Math.random().toString(36).slice(2, 12), pw, providerId: 'password' };
+    save(USERS, users); setUser({ uid: users[email].uid, email, displayName: '', providerData: [{ providerId: 'password' }] });
   },
   async signInWithEmailAndPassword(_, email, pw) {
     const u = load(USERS, {})[email];
     if (!u || u.pw !== pw) throw err('auth/invalid-credential');
-    setUser({ uid: u.uid, email });
+    setUser({ uid: u.uid, email, displayName: u.displayName || '', providerData: [{ providerId: u.providerId || 'password' }] });
   },
   async sendPasswordResetEmail() {},
   async signOut() { sessionStorage.removeItem(ME); authCb?.(null); },

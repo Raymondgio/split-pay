@@ -1,11 +1,11 @@
-# Split Pay: handoff (state on 31 Dec 2026)
+# Split Pay: handoff (state on 1 Jan 2027)
 
 Short summary for a new chat. Read this instead of the old conversation. Agent rules: [../AGENTS.md](../AGENTS.md). Saved decisions: [PROJECT-MEMORY.md](PROJECT-MEMORY.md).
 
 ## Where things are
 - Code: `C:\Claude\split-pay` (GitHub `Raymondgio/split-pay`, branch `main`). Live: https://raymondgio.github.io/split-pay/
-- Live version: **2.5.0** once its PR is merged (offline cache `split-pay-v24`, receipt reader cache `split-pay-ocr-tess7.0.0`). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
-- Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Email/Password auth.
+- Live version: **2.5.1** once its PR is merged (offline cache `split-pay-v25`, receipt reader cache `split-pay-ocr-tess7.0.0`). Push = GitHub Actions `test` + `deploy`. Receipt scan design: `docs/09-receipt-scan.md`.
+- Backend: Firebase project `split-pay-5cf1a`, free Spark plan, Firestore only (Cloud Storage needs paid Blaze). Google Sign-In (once enabled in Firebase Console) + Email/Password auth.
 - Main files: `app/web/app.js` (screens, actions), `sync.js` (Firestore), `model.js` (pure logic, tested), `media.js` (photos), `styles.css`, `sw.js`, `firestore.rules`.
 - Release notes: `docs/releases/"dd-Mmm vX.Y.Z.md"`, one per push. 2.0 design: `docs/08-central-db.md`.
 
@@ -27,8 +27,10 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 - 2.4.10 (31 Dec): Compact Group main page (`#/g/{gid}`): 48px header with title, subtitle, and settings; collapsible balance card showing all owe/owed lines by default with local tap-to-minimize toggle (`balMin`) and inline `Settle up`; strictly 1-row `Balances`/`Totals`/`Filter`/`More ▾` bar; on-demand filter strip and native `<dialog>` Filter/More bottom sheets.
 - 2.4.11 (31 Dec): Quick Math (`evalMoneyExpr`, no `eval()`) with a 5-column 44px operator bar and full-width readout on Expense, Split (`exact`/`adjust`/`multi`), and Payment inputs (calm incomplete state, invalid math blocked on Save, normalized plain strings stored); unified native `<dialog>` Filter sheets and active filter bars on Activity and Search; **Search in group** in Group `More ▾`; `PROJECT-MEMORY.md` synced through 2.4.11.
 - 2.5.0 (31 Dec): Interactive Totals drill-downs on Group Totals (By category filters group expenses; By member routes to your items or Friend Detail, keeping pending invites and departed members non-clickable); Overall spending (`#/totals`) from Groups hero and Account with `This month`/`Last month`/`All time`, empty-period shortcut, FX toggle, tappable categories/groups, and 6-month `Your share` chart; local-only Payment details (`#/account/payinfo`, max 240 chars, opt-in Remind attachment only when someone owes you, cleared on logout); live Settle-Up preview (settled, remaining, overpay, reverse debt) with `Full`/`Half` chips and edit exclusion.
+- 2.5.1 (1 Jan): 1-tap Google Sign-In (`GoogleAuthProvider` with `prompt: 'select_account'` + `signInWithPopup`, CSP updated), collapsible semantic `<form>` Email & Password fallback (single password field with `44px` `Show`/`Hide` toggle, `16px` inputs, `44px` links), in-app browser hint & error auto-expand, pre-filled onboarding (`suggestDisplayName`), and auth reliability fixes (offline-safe logout / Forgot PIN, awaited `setProfile`, `resetUiTransient` cleanup, removed dead `warm()`/`afterLogin`, updated stale lock/sign-out copy).
 
 ## Open items
+- **Raymond must enable Google Sign-In (2.5.1)** in Firebase Console -> Authentication -> Sign-in method -> enable **Google**, and confirm `raymondgio.github.io` is in Authorized domains (no `firestore.rules` change required for Google Sign-In; Email & Password expands automatically until enabled).
 - **Raymond must publish the hardened `firestore.rules` (2.4.7)** in Firebase Console → Firestore → Rules → paste whole file → Publish (needed for the new server rules and **Reset link** buttons to work live; also covers 2.2 photo deletes).
 - Receipt scan accuracy: clean restaurant bills are near perfect; crumpled, small or blue-ink receipts need manual edits (3 real receipts tested 12-14 Dec). Next idea: Gemini as main reader through a Rust Worker (needs Google AI Pro + API key, only after Raymond says go); Tesseract stays as offline fallback. The reader is swappable.
 - Real-phone tests not done yet: verify email (spam?), mail app invite, Android contact picker, camera/gallery, WebP on iPhone, swipe, Share.
@@ -41,5 +43,5 @@ Short summary for a new chat. Read this instead of the old conversation. Agent r
 ## Testing on this PC
 - `python -m http.server 8767 --bind 127.0.0.1 --directory C:\Claude\split-pay\app` → `http://localhost:8767/web/?fake` = pretend Firebase in localStorage; two tabs = two phones.
 - In test tabs: `document.startViewTransition = undefined;`. `fakeVerify('a@b.co')` marks an email verified.
-- Unit tests: `node app/dev/model.test.mjs` (52 tests), `node app/dev/core.test.mjs` (10, built wasm), `cargo test` in `app/core` (47). `gh` is not installed; check CI via the public GitHub API.
+- Unit tests: `node app/dev/model.test.mjs` (54 tests), `node app/dev/core.test.mjs` (10, built wasm), `cargo test` in `app/core` (47). `gh` is not installed; check CI via the public GitHub API.
 - PowerShell: use full paths with `[IO.File]` (a relative path once emptied `sw.js`); write commit messages to a file and use `git commit -F`.

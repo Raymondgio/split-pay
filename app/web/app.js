@@ -1,15 +1,15 @@
 import { loadCore, split, balances, convert, balancesConverted, receiptCheck, receiptSplit, parseAmount, parseReceiptText } from './core.js';
 import { kvGet, kvPut, kvDel, photoGet, photoPut, photoDel, photoClear, photoAll, compressImage, summaryImage, shareFile, dataUrlToBlob } from './media.js';
-import { sync, initSync, start, warm, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
+import { sync, initSync, start, logInWithGoogle, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
   createGroup, addFriend, revokeSlot, rotateSlotCode, resetGroupLink, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos,
   markLocalPhoto, clearLocalSyncStorage } from './sync.js';
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed,
   esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats, sumFor, csvCell, isSafePhotoData,
   friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults,
-  totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo } from './model.js';
+  totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo, isInAppBrowser, suggestDisplayName } from './model.js';
 
 // Constants
-const APP_VERSION = '2.5.0';
+const APP_VERSION = '2.5.1';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -18,6 +18,8 @@ const COLORS = ['#8AB4FF', '#FFB5D0', '#FFD27A', '#B9A6FF', '#7FE0C3', '#FF9F80'
 const METHODS = [['equal', 'Equal', 'equally'], ['exact', 'Exact', 'by exact amounts'], ['percent', '%', 'by percentages'], ['shares', 'Shares', 'by shares'], ['adjust', 'Adjust', 'by adjustment'], ['receipt', 'Items', 'by receipt items']];
 const REPEATS = { none: 'Does not repeat', weekly: 'Every week', fortnightly: 'Every 2 weeks', monthly: 'Every month', yearly: 'Every year' };
 const LOCK_AFTER_MS = 60_000;
+const GOOGLE_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" style="flex:none"><path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/><path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z"/><path fill="#FBBC05" d="M5.27 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.98-3.09z"/><path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/></svg>';
+const freshAuthState = () => ({ mode: 'login', email: '', password: '', err: '', googleErr: '', info: '', busy: '', emailOpen: false, showPw: false });
 
 const I = {
   back: '<svg class="i" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>',
@@ -41,7 +43,7 @@ const I = {
 let S = null;
 let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so it can be downloaded)
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, totAll: { period: 'month', cur: '', sel: 5, conv: false }, conv: {},
-  auth: { mode: 'login', email: '', password: '', password2: '', err: '', info: '', busy: false }, afterLogin: '',
+  auth: freshAuthState(), gateSet: false, gateInAppInit: false, obBusy: false, obName: '', obInitFor: '', obErr: '', authFailed: false, nameTimer: null,
   join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null,
   gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false,
   sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, payInfoTimer: null };
@@ -324,22 +326,49 @@ const invitedHash = () => /^#\/(join|slot)\//.test(location.hash);
 /** Step 2 after log-in, once per account: your name. Friends see it in every group you share. */
 function vOnboard() {
   const invited = invitedHash();
+  if (sync.user?.uid && ui.obInitFor !== sync.user.uid) {
+    ui.obInitFor = sync.user.uid;
+    ui.obName = sync.user.name || '';
+    ui.obErr = '';
+  }
+  const isGoogle = sync.user?.provider === 'google.com';
   return `<div class="page"><div style="height:12vh"></div>
     <h2 class="title">Welcome to<br><span class="pos">Split Pay</span></h2>
     <p class="mut" style="margin:10px 0 22px">${invited ? 'A friend invited you to a group. First, type your name.' : 'Split costs with friends. No ads.'} Friends see this name in every group you share, and only you can change it.</p>
-    <label class="lbl" for="ob-name">Your name</label>
-    <input class="input" id="ob-name" placeholder="e.g. Raymond" autocomplete="off" maxlength="30">
-    <div class="bottom"><button type="button" class="btn" data-act="onboard" ${ui.obBusy ? 'disabled' : ''}>${ui.obBusy ? 'Saving…' : 'Start'}</button></div>
-    <p class="hint" style="margin-top:14px">Logged in as ${esc(sync.user?.email || '')} · <button type="button" class="link" data-act="sign-out">Log out</button></p></div>`;
+    <form id="ob-form" novalidate>
+      <label class="lbl" for="ob-name">Your name</label>
+      <input class="input" id="ob-name" name="displayName" data-in="ob-name" value="${esc(ui.obName)}" placeholder="e.g. Raymond" autocomplete="name" enterkeyhint="done" maxlength="30" required>
+      ${isGoogle && sync.user?.name ? '<p class="hint" style="text-align:left;margin-top:8px">Pre-filled from your Google account. Friends see this name in every group.</p>' : ''}
+      <div class="hint err" id="ob-err" role="alert" style="text-align:left;margin-top:8px">${esc(ui.obErr)}</div>
+      <div class="bottom"><button type="submit" class="btn" ${ui.obBusy ? 'disabled' : ''}>${ui.obBusy ? 'Saving…' : 'Start'}</button></div>
+    </form>
+    <p class="hint" style="margin-top:14px">Logged in as ${esc(sync.user?.email || '')}${isGoogle ? ' (Google)' : ''} · <button type="button" class="link inline" data-act="sign-out">Log out</button></p></div>`;
 }
 /** Step 1: nobody may use the app without logging in. */
 function vGate() {
   const invited = invitedHash();
   if (invited && !ui.gateSet) { ui.gateSet = true; ui.auth.mode = 'signup'; }
-  return `<div class="page"><div style="height:7vh"></div>
-    <div class="center"><img src="icons/icon.svg" alt="" width="64" height="64" style="border-radius:16px"></div>
-    <p class="mut center" style="margin:10px 0 4px">${invited ? 'A friend invited you to a shared group on Split Pay.' : 'Split costs with friends. No ads.'}</p>
-    ${authForm()}</div>`;
+  const inApp = isInAppBrowser(navigator.userAgent);
+  if (inApp && !ui.gateInAppInit) { ui.gateInAppInit = true; ui.auth.emailOpen = true; }
+  const a = ui.auth;
+  return `<div class="page"><div style="height:6vh"></div>
+    <div class="center">
+      <img src="icons/icon.svg" alt="" width="64" height="64" style="border-radius:16px">
+      <h2 class="title" style="margin-top:14px">${invited ? 'You’re invited' : 'Split Pay'}</h2>
+      <p class="mut" style="margin:6px 0 0">${invited ? 'A friend invited you to a shared group on Split Pay.' : 'Split costs with friends. No ads.'}</p>
+    </div>
+    ${inApp ? '<div class="auth-note" role="note"><b>Opened inside an in-app browser?</b><br>Open this page in Chrome or Safari for Google sign-in, or use email and password below.</div>' : ''}
+    ${a.googleErr ? `<div class="auth-alert" id="auth-g-err" role="alert">${esc(a.googleErr)}</div>` : ''}
+    <div style="margin-top:24px">
+      <button type="button" class="btn btn-google" data-act="auth-google" ${a.busy ? 'disabled' : ''}>${GOOGLE_ICON}<span>${a.busy === 'google' ? 'Opening Google…' : 'Continue with Google'}</span></button>
+      <p class="hint" style="margin-top:10px">One tap to sign in or create an account. No password needed.</p>
+    </div>
+    <div class="auth-sep"><span>or</span></div>
+    <button type="button" class="btn ghost auth-toggle" data-act="auth-email-toggle" aria-expanded="${a.emailOpen}" aria-controls="auth-form">
+      <span>Use email and password</span>
+      <svg class="auth-chev${a.emailOpen ? ' open' : ''}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+    </button>
+    ${a.emailOpen ? authForm() : ''}</div>`;
 }
 function vNoConnection() {
   return `<div class="page"><div style="height:20vh"></div>
@@ -355,7 +384,7 @@ function vLock() {
     <h2 class="title center" style="margin-top:18px">Split Pay is locked</h2>
     <label class="lbl center" for="lock-pin">Enter your PIN</label>
     <input class="input center pin" id="lock-pin" type="password" inputmode="numeric" autocomplete="off" maxlength="8">
-    <div class="hint err" id="lock-err"></div>
+    <div class="hint err" id="lock-err" role="alert"></div>
     <button type="button" class="btn" style="margin-top:14px" data-act="unlock" ${ui.pinBusy ? 'disabled' : ''}>${ui.pinBusy ? 'Checking…' : 'Unlock'}</button>
     ${bio ? `<button type="button" class="btn ghost" style="margin-top:10px" data-act="unlock-bio">Use fingerprint</button>` : ''}
     <button type="button" class="link center" style="margin-top:26px" data-act="forgot-pin">Forgot PIN?</button></div>`;
@@ -690,28 +719,33 @@ function mailInvite(emails, g) {
   location.href = `mailto:${emails.map(addr).join(',')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 }
 
-/** Log in / create account / forgot password. Used on its own page and inside the join screen. */
+/** Log in / create account / forgot password. Used inside the collapsible fallback on the gate screen. */
 function authForm() {
   const a = ui.auth, m = a.mode;
-  const title = m === 'signup' ? 'Create an account' : m === 'reset' ? 'Reset your password' : 'Log in';
-  const field = (k, label, type, auto, ph) => `<label class="lbl" for="auth-${k}">${label}</label><input class="input" id="auth-${k}" data-in="auth" data-k="${k}" type="${type}" value="${esc(a[k])}" autocomplete="${auto}" placeholder="${ph}" ${k === 'email' ? 'inputmode="email" autocapitalize="off"' : ''}>`;
-  return `<h2 class="title" style="font-size:24px">${title}</h2>
-    ${m === 'signup' ? '<p class="mut" style="margin:6px 0 0">Use any email you can open, so you can reset the password later.</p>' : ''}
-    ${m === 'reset' ? '<p class="mut" style="margin:6px 0 0">We will email you a link to choose a new password.</p>' : ''}
-    ${field('email', 'Email', 'email', 'email', 'you@example.com')}
-    ${m !== 'reset' ? field('password', 'Password', 'password', m === 'signup' ? 'new-password' : 'current-password', m === 'signup' ? 'At least 6 characters' : '') : ''}
-    ${m === 'signup' ? field('password2', 'Type the password again', 'password', 'new-password', '') : ''}
-    <div class="hint err" id="auth-err" style="margin-top:8px;text-align:left">${esc(a.err)}</div>
-    ${a.info ? `<div class="hint pos" style="margin-top:8px;text-align:left">${esc(a.info)}</div>` : ''}
-    <button class="btn" style="margin-top:12px" data-act="auth-submit" ${a.busy ? 'disabled' : ''}>${a.busy ? 'Please wait…' : m === 'signup' ? 'Create account' : m === 'reset' ? 'Send reset link' : 'Log in'}</button>
-    <div class="center" style="margin-top:16px;display:flex;flex-direction:column;gap:12px">
-      ${m !== 'login' ? '<button class="link" data-act="auth-mode" data-m="login">I already have an account: log in</button>' : '<button class="link" data-act="auth-mode" data-m="signup">New here? Create an account</button>'}
-      ${m === 'login' ? '<button class="link" data-act="auth-mode" data-m="reset">Forgot password?</button>' : ''}
-    </div>`;
+  const title = m === 'signup' ? 'Create an account' : m === 'reset' ? 'Reset your password' : 'Log in with email';
+  return `<form id="auth-form" class="auth-form" novalidate>
+    <h3 class="auth-h">${title}</h3>
+    ${m === 'signup' ? '<p class="hint" style="text-align:left;margin:4px 0 0">Use any email you can open, so you can reset your password later.</p>' : ''}
+    ${m === 'reset' ? '<p class="hint" style="text-align:left;margin:4px 0 0">We will email you a link to choose a new password.</p>' : ''}
+    <label class="lbl" for="auth-email">Email</label>
+    <input class="input" id="auth-email" name="email" data-in="auth" data-k="email" type="email" value="${esc(a.email)}" autocomplete="username" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="${m === 'reset' ? 'done' : 'next'}" placeholder="you@example.com" required>
+    ${m !== 'reset' ? `<label class="lbl" for="auth-password">Password</label>
+      <div class="pw-wrap">
+        <input class="input" id="auth-password" name="password" data-in="auth" data-k="password" type="${a.showPw ? 'text' : 'password'}" value="${esc(a.password)}" autocomplete="${m === 'signup' ? 'new-password' : 'current-password'}" enterkeyhint="done" minlength="6" placeholder="At least 6 characters" required>
+        <button type="button" class="pw-toggle" data-act="auth-pw-toggle" aria-pressed="${a.showPw}" aria-controls="auth-password">${a.showPw ? 'Hide' : 'Show'}</button>
+      </div>` : ''}
+    <div class="hint err" id="auth-err" role="alert" style="margin-top:10px;text-align:left">${esc(a.err)}</div>
+    ${a.info ? `<div class="hint pos" id="auth-info" role="status" style="margin-top:8px;text-align:left">${esc(a.info)}</div>` : ''}
+    <button type="submit" class="btn" style="margin-top:14px" ${a.busy ? 'disabled' : ''}>${a.busy === 'email' ? 'Please wait…' : m === 'signup' ? 'Create account' : m === 'reset' ? 'Send reset link' : 'Log in'}</button>
+    <div class="auth-links">
+      ${m !== 'login' ? `<button type="button" class="link" data-act="auth-mode" data-m="login" ${a.busy ? 'disabled' : ''}>I already have an account: log in</button>` : `<button type="button" class="link" data-act="auth-mode" data-m="signup" ${a.busy ? 'disabled' : ''}>New here? Create an account</button>`}
+      ${m === 'login' ? `<button type="button" class="link" data-act="auth-mode" data-m="reset" ${a.busy ? 'disabled' : ''}>Forgot password?</button>` : ''}
+    </div>
+  </form>`;
 }
 
 function vJoin(gid, code, sid = '') {
-  const head = `<div class="page"><div class="top center"><button class="icon-btn" data-act="join-cancel" aria-label="Close">${I.close}</button><h1>Join a group</h1><span style="width:28px"></span></div>`;
+  const head = `<div class="page"><div class="top center"><button type="button" class="icon-btn" data-act="join-cancel" aria-label="Close">${I.close}</button><h1>Join a group</h1><span style="width:28px"></span></div>`;
   // Wait for the log-in check (this phone's saved copy may belong to someone else) and for your groups,
   // so re-opening a link to a group you are already in opens it instead of trying to join twice.
   if (!sync.user || sync.user.uid !== S.me || !sync.groupsReady) return `${head}<div style="height:6vh"></div><h2 class="title">Checking invite…</h2></div>`;
@@ -724,17 +758,22 @@ function vJoin(gid, code, sid = '') {
     return `${head}<div style="height:6vh"></div><h2 class="title">Join this group?</h2>
       <p class="mut" style="margin:10px 0 8px">You opened ${sid ? 'an invite slot link' : 'an invite link'}. Logged in as ${esc(sync.user?.email || '')}.</p>
       <p class="mut" style="margin:0 0 22px">Joining shares your name and account with the group and adds its expenses to your app.</p>
-      <button class="btn" data-act="join-go">Join group</button>
-      <button class="btn ghost" style="margin-top:10px" data-act="join-cancel">Cancel</button></div>`;
+      <button type="button" class="btn" data-act="join-go">Join group</button>
+      <button type="button" class="btn ghost" style="margin-top:10px" data-act="join-cancel">Cancel</button></div>`;
   }
   return `${head}<div style="height:6vh"></div><h2 class="title">${j.state === 'err' ? 'Could not join' : 'Joining…'}</h2>
     <p class="mut" style="margin:10px 0 22px">${j.state === 'err' ? esc(j.err) : j.state === 'done' ? 'Joined. Getting the group…' : `Logged in as ${esc(sync.user?.email || '')}. This needs the internet.`}</p>
-    ${j.state === 'err' ? `<button class="btn" data-act="join-go">Try again</button><button class="btn ghost" style="margin-top:10px" data-act="join-cancel">Cancel</button>` : ''}</div>`;
+    ${j.state === 'err' ? `<button type="button" class="btn" data-act="join-go">Try again</button><button type="button" class="btn ghost" style="margin-top:10px" data-act="join-cancel">Cancel</button>` : ''}</div>`;
 }
 function syncErrorText(code) {
   const e = code || sync.error;
   if (e === 'not-found') return 'This invite link does not work any more. Ask for a new one.';
   if (e === 'permission-denied') return 'This invite link was not accepted. It may have been used already or removed. Ask your friend for a new one.';
+  if (e === 'auth/popup-blocked') return 'Your browser blocked the Google sign-in window. Allow popups for this site, or use email and password below.';
+  if (e === 'auth/operation-not-allowed') return 'Google sign-in is not turned on yet for this project. Use email and password below for now.';
+  if (e === 'auth/unauthorized-domain') return 'This address is not allowed for Google sign-in yet. Use email and password below for now.';
+  if (e === 'auth/account-exists-with-different-credential') return 'This email already uses a different sign-in method. Log in with email and password below.';
+  if (e === 'auth/user-disabled') return 'This account has been disabled.';
   if (e === 'auth/invalid-credential' || e === 'auth/wrong-password' || e === 'auth/user-not-found') return 'Wrong email or password.';
   if (e === 'auth/invalid-email' || e === 'auth/missing-email') return 'That email address does not look right.';
   if (e === 'auth/email-already-in-use') return 'There is already an account with this email. Log in instead.';
@@ -1818,7 +1857,7 @@ function vAccount() {
     <button type="button" class="setrow" data-act="go" data-to="#/account/presets"><div><b>People presets</b><small>${S.settings.presets.length ? `${S.settings.presets.length} saved` : 'Save one from “Adjust split”'}</small></div><span class="mut">›</span></button>
     <button type="button" class="setrow" data-act="go" data-to="#/account/payinfo"><div><b>Payment details</b><small>${esc(piSub)}</small></div><span class="mut">›</span></button>
     <div class="lbl">Account</div>
-    <div class="setrow"><div><b>Logged in</b><small>${esc(sync.user?.email || '')}${sync.error ? ` · <span class="neg">${esc(syncErrorText(sync.error))}</span>` : ''}</small></div><button type="button" class="chip" data-act="sign-out">Log out</button></div>
+    <div class="setrow"><div><b>Logged in</b><small>${esc(sync.user?.email || '')}${sync.user?.provider === 'google.com' ? ' · Google' : ''}${sync.error ? ` · <span class="neg">${esc(syncErrorText(sync.error))}</span>` : ''}</small></div><button type="button" class="chip" data-act="sign-out">Log out</button></div>
     <div class="lbl">Security</div>
     <button type="button" class="setrow" data-act="go" data-to="#/account/lock"><div><b>App lock</b><small>${S.settings.lock ? `On${S.settings.lock.bio ? ', with fingerprint' : ''}` : 'Off'}</small></div><span class="mut">›</span></button>
     <div class="lbl">Your data</div>
@@ -1890,7 +1929,7 @@ function vLockSetup() {
     <div class="setrow"><div><b>App lock is on</b><small>Locks on open and after one minute in the background</small></div><span class="pos">On</span></div>
     ${bioOk ? `<button type="button" role="switch" aria-checked="${!!L.bio}" class="setrow" data-act="toggle-bio"><div><b>Unlock with fingerprint</b><small>Uses the phone’s own fingerprint or face unlock</small></div><div class="switch ${L.bio ? 'on' : ''}" aria-hidden="true"></div></button>` : ''}
     <button type="button" class="btn danger" style="margin-top:22px" data-act="lock-off">Turn off app lock</button>
-    <p class="hint" style="margin-top:14px">If you forget the PIN, tap “Forgot PIN?” to log out, then log in again with your email and password. Your groups are online, so nothing is lost.</p>
+    <p class="hint" style="margin-top:14px">If you forget the PIN, tap “Forgot PIN?” to log out, then log in again to your account. Your groups are online, so nothing is lost.</p>
     ${ui.pinOff ? vPinOffSheet() : ''}</div>`;
 }
 function vPinOffSheet() {
@@ -2226,7 +2265,7 @@ async function checkPinWithLimit(pin) {
       await saveQuiet();
       await openConfirm({
         title: 'Too many wrong PIN attempts',
-        body: 'Please log in again with your email and password.',
+        body: 'Please log in again to your account.',
         okLabel: 'Log out',
         noticeOnly: true,
       });
@@ -2256,10 +2295,13 @@ document.addEventListener('visibilitychange', () => {
 function resetUiTransient() {
   clearTimeout(ui.payInfoTimer);
   clearTimeout(ui.payInfoCopyTimer);
+  clearTimeout(ui.nameTimer);
+  clearTimeout(wbTimer);
+  wbTimer = null;
   const stale = ui.modal;
   ui.modal = null;
   if (stale) stale.resolve(stale.kind === 'prompt' ? null : false);
-  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, totAll: { period: 'month', cur: '', sel: 5, conv: false }, conv: {}, gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, payInfoTimer: null, payInfoCopyTimer: null, lastCopyMsg: '', locked: false, pinBusy: false });
+  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, totAll: { period: 'month', cur: '', sel: 5, conv: false }, conv: {}, gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, payInfoTimer: null, payInfoCopyTimer: null, nameTimer: null, lastCopyMsg: '', locked: false, pinBusy: false, auth: freshAuthState(), gateSet: false, gateInAppInit: false, verify: '', obBusy: false, obName: '', obInitFor: '', obErr: '', expectGroup: null, authFailed: false });
 }
 /** Someone logged in: their own (empty or saved) view on this phone. */
 function onAccount(uid) {
@@ -2278,7 +2320,7 @@ function onAccount(uid) {
 function setView(v, opts = {}) {
   if (!S) return;
   S.groups = v.groups; S.people = v.people; S.expenses = v.expenses; S.payments = v.payments;
-  if (sync.profile) S.named = true;
+  if (sync.profile && !ui.obBusy) S.named = true;
   if (ui.expectGroup && group(ui.expectGroup)) ui.expectGroup = null;
   if (sync.groupsReady) {
     const onAct = location.hash === '#/activity';
@@ -2296,7 +2338,7 @@ function setView(v, opts = {}) {
 async function doSignOut() {
   resetUiTransient();
   S = null; legacy = null;
-  const res = await signOut();
+  const res = await signOut().catch(() => ({ cacheCleared: true }));
   await Promise.allSettled([photoClear(), kvDel('state'), kvDel('legacy-1x'), kvDel('legacy-1x-uploaded')]);
   if (res?.cacheCleared === false) {
     await openConfirm({
@@ -2330,13 +2372,32 @@ const actions = {
   },
   'modal-cancel': dismissModal,
   onboard: async () => {
-    const name = document.getElementById('ob-name').value.trim();
-    if (!name) return toast('Please type your name.');
-    ui.obBusy = true; render();
+    if (ui.obBusy) return;
+    const rawName = ui.obName || document.getElementById('ob-name')?.value || '';
+    const name = suggestDisplayName(rawName);
+    if (!name) {
+      ui.obErr = 'Please type your name.';
+      render();
+      document.getElementById('ob-name')?.focus();
+      return;
+    }
+    if (navigator.onLine === false) {
+      ui.obErr = 'No internet connection. Connect to save your name.';
+      render();
+      return;
+    }
+    ui.obName = name; ui.obErr = ''; ui.obBusy = true; render();
     navigator.storage?.persist?.();
-    setProfile(name, colorFor(S.me)).catch((e) => toast(`Could not save your name: ${syncErrorText(e.code || String(e))}`));
-    S.named = true; ui.obBusy = false;
-    await saveQuiet(); render();
+    try {
+      await setProfile(name, colorFor(S.me));
+      S.named = true;
+      await saveQuiet();
+    } catch (e) {
+      ui.obErr = `Could not save your name: ${syncErrorText(e?.code || String(e))}`;
+    } finally {
+      ui.obBusy = false;
+      render();
+    }
   },
   reload: () => location.reload(),
   unlock: async () => {
@@ -2357,7 +2418,7 @@ const actions = {
   'forgot-pin': async () => {
     if (!(await openConfirm({
       title: 'Log out to remove PIN?',
-      body: 'Log in again with your email and password afterwards. Your groups are online, so nothing is lost.',
+      body: 'Log in again to your account afterwards. Your groups are online, so nothing is lost.',
       okLabel: 'Log out',
       danger: true,
     }))) return;
@@ -2903,30 +2964,78 @@ const actions = {
   },
 
   // ---- log-in and joining
-  'auth-mode': (d) => { Object.assign(ui.auth, { mode: d.m, err: '', info: '', password: '', password2: '' }); render(); },
+  'auth-google': async () => {
+    const a = ui.auth;
+    if (a.busy) return;
+    a.err = ''; a.googleErr = ''; a.info = '';
+    a.busy = 'google'; render();
+    try {
+      await logInWithGoogle();
+      toast('Signed in with Google');
+    } catch (e) {
+      const code = e?.code || String(e);
+      if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        sync.error = '';
+        a.googleErr = syncErrorText(code);
+        if (['auth/popup-blocked', 'auth/operation-not-allowed', 'auth/unauthorized-domain', 'auth/account-exists-with-different-credential'].includes(code)) {
+          a.emailOpen = true;
+        }
+      }
+    } finally {
+      a.busy = '';
+      render();
+    }
+  },
+  'auth-email-toggle': () => {
+    const a = ui.auth;
+    if (a.busy) return;
+    a.emailOpen = !a.emailOpen;
+    a.err = ''; a.info = '';
+    render();
+    if (a.emailOpen) document.getElementById('auth-email')?.focus();
+  },
+  'auth-pw-toggle': () => {
+    ui.auth.showPw = !ui.auth.showPw;
+    render();
+    document.getElementById('auth-password')?.focus();
+  },
+  'auth-mode': (d) => {
+    if (ui.auth.busy) return;
+    Object.assign(ui.auth, { mode: d.m, err: '', info: '', password: '', showPw: false });
+    render();
+  },
   'auth-submit': async () => {
     const a = ui.auth;
     if (a.busy) return;
     a.err = ''; a.info = '';
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(a.email.trim())) a.err = 'Type your email address.';
-    else if (a.mode !== 'reset' && a.password.length < 6) a.err = 'Use a password of at least 6 characters.';
-    else if (a.mode === 'signup' && a.password !== a.password2) a.err = 'The two passwords are different.';
-    if (a.err) return render();
-    a.busy = true; render();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(a.email.trim())) {
+      a.err = 'Type your email address.';
+      render();
+      document.getElementById('auth-email')?.focus();
+      return;
+    }
+    if (a.mode !== 'reset' && a.password.length < 6) {
+      a.err = 'Use a password of at least 6 characters.';
+      render();
+      document.getElementById('auth-password')?.focus();
+      return;
+    }
+    a.busy = 'email'; render();
     try {
       if (a.mode === 'reset') { await resetPassword(a.email); a.info = 'If this email has an account, a reset link is on its way. Check your inbox (and spam).'; a.mode = 'login'; }
       else {
-        if (a.mode === 'signup') await createAccount(a.email, a.password); else await logIn(a.email, a.password);
-        Object.assign(a, { password: '', password2: '' });
-        toast(a.mode === 'signup' ? 'Account created' : 'Logged in');
+        const mode = a.mode;
+        if (mode === 'signup') await createAccount(a.email, a.password); else await logIn(a.email, a.password);
+        Object.assign(a, { password: '', showPw: false });
+        toast(mode === 'signup' ? 'Account created' : 'Logged in');
       }
     } catch (e) { sync.error = ''; a.err = syncErrorText.call(null, e.code || String(e)); }
-    a.busy = false; render();
+    finally { a.busy = ''; render(); }
   },
   'sign-out': async () => {
     if (!(await openConfirm({
       title: 'Log out?',
-      body: 'Your groups stay online. Log in again with your email and password to see them.',
+      body: 'Your groups stay online. Log in again to see them.',
       okLabel: 'Log out',
     }))) return;
     await doSignOut();
@@ -3172,7 +3281,18 @@ const inputs = {
     ui.nameTimer = setTimeout(() => setProfile(v.trim().slice(0, 30), person(S.me).color || colorFor(S.me)).catch(() => toast('Could not save your name. It will retry when you change it again.')), 700);
   },
   'set-cur': (v) => { S.settings.currency = v; saveState(); },
-  auth: (v, ds) => { ui.auth[ds.k] = v; },
+  auth: (v, ds) => {
+    ui.auth[ds.k] = v;
+    ui.auth.err = '';
+    const err = document.getElementById('auth-err');
+    if (err) err.textContent = '';
+  },
+  'ob-name': (v) => {
+    ui.obName = v;
+    ui.obErr = '';
+    const err = document.getElementById('ob-err');
+    if (err) err.textContent = '';
+  },
   // Receipt edit sheets: typing changes the sheet's values; the receipt changes on Save.
   rs: (v, ds) => {
     const s = ui.rs; if (!s) return;
@@ -3188,6 +3308,11 @@ const inputs = {
     } else { const el = document.getElementById('rs-check'); if (el) el.textContent = totalsCheck(s, ui.draft); }
   },
 };
+document.addEventListener('submit', (e) => {
+  const id = e.target?.id;
+  if (id === 'auth-form') { e.preventDefault(); actions['auth-submit'](); }
+  else if (id === 'ob-form') { e.preventDefault(); actions.onboard(); }
+});
 document.addEventListener('input', (e) => {
   const el = e.target.closest('[data-in]');
   if (!el || el.dataset.in === 'slot-link') return; // handled on "change"
@@ -3218,10 +3343,8 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key !== 'Enter' || e.isComposing) return;
   if (e.target.id === 'prompt-input') { e.preventDefault(); actions['modal-ok'](); }
-  if (e.target.id === 'ob-name') actions.onboard();
   if (e.target.id === 'lock-pin') actions.unlock();
   if (e.target.id === 'pin-off-input') actions['lock-off-confirm']();
-  if (e.target.id?.startsWith('auth-')) actions['auth-submit']();
   if (e.target.matches?.('#x-amount-in, #p-amount-in, input[data-in="x-val"], input[data-in="x-pay"]') && hasMathOp(e.target.value)) {
     e.preventDefault();
     const target = e.target.id === 'x-amount-in' ? 'x-amount' : e.target.id === 'p-amount-in' ? 'p-amount' : 'split';
