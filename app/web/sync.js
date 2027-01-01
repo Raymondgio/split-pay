@@ -2,7 +2,7 @@
 // This file listens to Firestore, builds the app's view with model.js, and writes changes back.
 // Firestore keeps its own offline cache, so the app works without signal and uploads later.
 import { firebaseConfig } from './firebase-config.js';
-import { derive, overlay, sigs, pending, itemDoc, itemDocValid, groupEdit, inviteCode, newSlotId, isSlot, itemKey, rowSig, photoList, photoCutoff, photoExpired, isSafePhotoId, isSafePhotoData } from './model.js';
+import { derive, overlay, sigs, pending, itemDoc, itemDocValid, groupEdit, inviteCode, newSlotId, isSlot, itemKey, rowSig, photoList, photoCutoff, photoExpired, isSafePhotoId, isSafePhotoData, suggestDisplayName } from './model.js';
 import { photoGet, photoPut, shrinkDataUrl } from './media.js';
 
 const CDN = 'https://www.gstatic.com/firebasejs/10.14.1';
@@ -47,7 +47,13 @@ async function load() {
     fb = { auth, fs, db, au };
     await new Promise((resolve) => {
       auth.onAuthStateChanged(au, (u) => {
-        sync.user = u ? { uid: u.uid, email: u.email || '', verified: !!u.emailVerified } : null;
+        sync.user = u ? {
+          uid: u.uid,
+          email: u.email || '',
+          verified: !!u.emailVerified,
+          name: suggestDisplayName(u.displayName),
+          provider: u.providerData?.[0]?.providerId || '',
+        } : null;
         sync.ready = true;
         onUser();
         resolve();
@@ -58,12 +64,16 @@ async function load() {
   try { return await loading; } catch (e) { loading = null; throw e; }
 }
 
-/** Start loading Firebase early. */
-export function warm() { if (!fb) load().catch(() => {}); }
 /** Called at start-up: everyone must be logged in. Throws when Firebase cannot load (offline, first time). */
 export async function start() { await load(); }
 
 const cleanEmail = (e) => String(e || '').trim().toLowerCase();
+export async function logInWithGoogle() {
+  const { auth, au } = await load();
+  const provider = new auth.GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  await auth.signInWithPopup(au, provider);
+}
 export async function logIn(email, password) { const { auth, au } = await load(); await auth.signInWithEmailAndPassword(au, cleanEmail(email), password); }
 export async function createAccount(email, password) {
   const { auth, au } = await load();
@@ -85,17 +95,24 @@ export async function resetPassword(email) { const { auth, au } = await load(); 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Log out and wipe Firestore's copy on this phone, so the next person can't read it offline. */
 export async function signOut() {
-  const { auth, au, fs, db } = await load();
   stopAll();
   clearLocalSyncStorage();
   authChannel?.postMessage({ type: 'signout' });
-  await auth.signOut(au);
-  if (authChannel) await sleep(250);
-  let cacheCleared = false;
-  try { await fs.terminate(db); } catch {}
-  try { await fs.clearIndexedDbPersistence(db); cacheCleared = true; } catch {
-    await sleep(300);
-    try { await fs.clearIndexedDbPersistence(db); cacheCleared = true; } catch { cacheCleared = false; }
+  const cur = fb || await load().catch(() => null);
+  let cacheCleared = true;
+  if (cur) {
+    const { auth, au, fs, db } = cur;
+    stopAll();
+    try { await auth.signOut(au); } catch {}
+    stopAll();
+    clearLocalSyncStorage();
+    if (authChannel) await sleep(250);
+    cacheCleared = false;
+    try { await fs.terminate(db); } catch {}
+    try { await fs.clearIndexedDbPersistence(db); cacheCleared = true; } catch {
+      await sleep(300);
+      try { await fs.clearIndexedDbPersistence(db); cacheCleared = true; } catch { cacheCleared = false; }
+    }
   }
   fb = null; loading = null;
   return { cacheCleared };
@@ -355,11 +372,14 @@ const write = (p) => p.catch(fail);
 export async function setProfile(name, color) {
   await load();
   const { fs, db } = fb;
+  const uid = me();
   const p = { name, color, updatedAt: fs.serverTimestamp() };
-  sync.profile = { name, color };
-  raw.profiles[me()] = { name, color };
-  rebuild();
-  return fs.setDoc(fs.doc(db, 'profiles', me()), p);
+  await fs.setDoc(fs.doc(db, 'profiles', uid), p);
+  if (sync.user?.uid === uid) {
+    sync.profile = { name, color };
+    raw.profiles[uid] = { name, color };
+    rebuild();
+  }
 }
 
 /** New group: you, friends you already share a group with, and invite slots added after creation. */
