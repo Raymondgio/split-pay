@@ -1,4 +1,4 @@
-# Split Pay v2.4.12 (31 Dec 2026)
+# Split Pay v2.5.0 (31 Dec 2026)
 
 Phase B release: interactive Totals drill-downs, Overall spending across all groups, local-only WhatsApp payment details, and live Settle-Up preview with `Full`/`Half` chips.
 
@@ -24,7 +24,7 @@ Phase B release: interactive Totals drill-downs, Overall spending across all gro
   - Added `Full` chip (when `owed > 0`) and `Half` chip (only when `owed >= 2`), plus a live `role="status"` `#pay-preview` box covering settled up, remaining balance, overpayment, reverse-debt warning, and no open balance.
   - Wired `p-amount` to update both Quick Math and `#pay-preview` live, and `p-cur` to re-render chips and preview when switching currencies.
 - **Housekeeping & cache:**
-  - Bumped `APP_VERSION` to `2.4.12` and service worker `CACHE` to `split-pay-v24`.
+  - Bumped `APP_VERSION` to `2.5.0` and service worker `CACHE` to `split-pay-v24`.
   - Updated `docs/DESIGN.md`, `docs/HANDOFF.md`, `docs/PROJECT-MEMORY.md` (including Ray's standing rule to never auto-delete fork branches), and `README.md`.
 
 ## What was checked

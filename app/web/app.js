@@ -9,7 +9,7 @@ import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseI
   totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo } from './model.js';
 
 // Constants
-const APP_VERSION = '2.4.12';
+const APP_VERSION = '2.5.0';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };

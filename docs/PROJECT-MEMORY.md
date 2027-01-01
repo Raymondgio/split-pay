@@ -9,11 +9,11 @@ Newest state first. Update this file when a decision is made; keep it short. Cur
 - `_private\reference-screens\` (14 screenshots) exists on the PC only, never in git.
 
 ## Current state (31 Dec 2026)
-- Live version **2.4.12** once its PR is merged, offline cache `split-pay-v24`.
+- Live version **2.5.0** once its PR is merged, offline cache `split-pay-v24`.
 - Open for Ray: publish the hardened `firestore.rules` (2.4.7) in the Firebase console (Firestore -> Rules -> paste whole file -> Publish).
 
 ## Decisions log
-- 31 Dec 2026, 2.4.12: interactive Totals drill-downs on Group Totals (By category filters group, By member links self/friends while keeping pending invites and departed members non-clickable); Overall spending (`#/totals`) extending `totalsBreakdown` with `byGroup` in the same pass, `This month`/`Last month`/`All time`, FX toggle, and 6-month `Your share` chart; local-only Payment details (`#/account/payinfo`, max 240 chars, opt-in Remind attachment only when `isMeTo`, cleared on logout); live Settle-Up preview (settled, remaining, overpay, reverse debt) with `Full`/`Half` chips and edit exclusion.
+- 31 Dec 2026, 2.5.0: interactive Totals drill-downs on Group Totals (By category filters group, By member links self/friends while keeping pending invites and departed members non-clickable); Overall spending (`#/totals`) extending `totalsBreakdown` with `byGroup` in the same pass, `This month`/`Last month`/`All time`, FX toggle, and 6-month `Your share` chart; local-only Payment details (`#/account/payinfo`, max 240 chars, opt-in Remind attachment only when `isMeTo`, cleared on logout); live Settle-Up preview (settled, remaining, overpay, reverse debt) with `Full`/`Half` chips and edit exclusion.
 - 31 Dec 2026, 2.4.11: Quick Math (`evalMoneyExpr`, no `eval()`) with a 5-column 44px operator bar and full-width live readout on Expense, Split (`exact`/`adjust`/`multi`), and Payment inputs (calm incomplete state, invalid math blocked on Save, normalized plain strings stored); unified native `<dialog>` Filter sheets on Activity and Search sharing `filterBarHtml`/`filterSheetHtml` helpers, `.top .gbtn`, autofocus guard while dialogs are open, and **Search in group** in Group `More ▾`.
 - 31 Dec 2026, 2.4.10: compact Group main page (`#/g/{gid}`): 48px header, collapsible balance card showing all owe/owed lines by default (`balMin` toggle) with inline `Settle up`, strictly 1-row `Balances`/`Totals`/`Filter`/`More ▾` bar, and native `<dialog>` Filter/More bottom sheets.
 - 29 Dec 2026, 2.4.9: Totals By member breakdown and FX conversion toggle (using Rust core convert); collapsible Settled friends drawer; Search filters with preserved state; local Activity unread dot and New badges; recent Quick fill chips on Add expense.
