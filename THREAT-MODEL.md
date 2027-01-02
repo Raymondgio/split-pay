@@ -8,7 +8,7 @@ Non-shipping files: `app/dev/` (local fake Firebase and JS unit tests), `docs/`,
 
 ## Principals
 - P1 Unauthenticated internet user: anyone who reaches the public GitHub Pages site or Firebase project endpoints (`firebase-config.js` is public). Controls: HTTP requests, auth signup/login/reset attempts, URL hashes, public Firestore reads. Trusted for: nothing.
-- P2 Signed-in non-member (unverified or verified account): any registered Firebase Email/Password account not in a target group's `memberUids`. Controls: own `profiles/{uid}`, own `users/{uid}/**`, creation of new groups, join/claim attempts with invite/slot codes. Trusted for: managing their own profile and own groups.
+- P2 Signed-in non-member (unverified or verified account): any registered Firebase Google or Email/Password account not in a target group's `memberUids`. Controls: own `profiles/{uid}`, own `users/{uid}/**`, creation of new groups, join/claim attempts with invite/slot codes, linking Google via `linkWithPopup`. Trusted for: managing their own profile and own groups.
 - P3 Group member (non-owner): an account listed in `groups2/{gid}.memberUids` with `uid != ownerUid`. Controls: group settings edits, invite slots they create, expenses, payments, receipt photos, whiteboard text, leaving the group. Trusted for: adding/editing shared expenses, payments, and group settings within that group.
 - P4 Group owner: the account matching `groups2/{gid}.ownerUid`. Controls: all P3 inputs plus managing all group slots and deleting the group in the UI. Trusted for: administering that group.
 - P5 Local device user / repository maintainer: person with physical access to a phone/browser (potentially shared after sign-out or while App Lock is enabled) or GitHub maintainer pushing to `main` / pasting `firestore.rules` into the Firebase Console. Controls: local IndexedDB/localStorage, PIN/biometric unlock, GitHub PRs/merges. Trusted for: maintaining the repo and publishing rules (maintainer); local device access is untrusted for prior signed-out accounts.
@@ -40,7 +40,7 @@ Non-shipping files: `app/dev/` (local fake Firebase and JS unit tests), `docs/`,
 
 ## Surfaces
 ### S1 Firestore Security Rules
-- paths: `firestore.rules`
+- paths: `firestore.rules` (hardened 2.4.7 rules published to `split-pay-5cf1a`)
 - reached by: P1, P2, P3, P4
 - input: Firestore `get`/`list`/`create`/`update`/`delete` requests (`request.auth`, `request.resource.data`, document paths)
 - invariants:
@@ -56,19 +56,19 @@ Non-shipping files: `app/dev/` (local fake Firebase and JS unit tests), `docs/`,
 ### S2 Firebase Sync, Auth & Service Worker
 - paths: `app/web/sync.js`, `app/web/firebase-config.js`, `app/web/sw.js`
 - reached by: P1, P2, P3, P4
-- input: Firebase Auth state, Firestore snapshots (`groups2`, `items`, `profiles`, `hints`, `photos`), invite/slot route parameters, Service Worker `fetch` requests
+- input: Firebase Auth state (Google Sign-In `signInWithPopup`, `linkWithPopup`, and Email/Password), Firestore snapshots (`groups2`, `items`, `profiles`, `hints`, `photos`, including metadata-only pending write events), invite/slot route parameters, Service Worker `fetch` requests
 - invariants:
   - I8 Local fake Firebase module loads only when `location.hostname` is `localhost` or `127.0.0.1` and `?fake` is present. Enforced: `app/web/sync.js` `FAKE`.
-  - I9 Service Worker caches only `GET` requests for `self.location.host`, Google Fonts, and `www.gstatic.com/firebasejs/`, excluding `/__/` auth paths and live Firestore API calls. Enforced: `app/web/sw.js` `fetch` event listener.
-  - I10 Signing out stops Firestore snapshot listeners, calls `auth.signOut`, terminates Firestore, and clears Firestore IndexedDB persistence. Enforced: `app/web/sync.js` `signOut`.
-- sinks: Firestore writes/deletes (`setDoc`, `updateDoc`, `deleteDoc`), dynamic ES imports from `gstatic.com`, IndexedDB persistence, Service Worker Cache API.
+  - I9 Service Worker caches only `GET` requests for `self.location.host` (including `qr.js`), Google Fonts, and `www.gstatic.com/firebasejs/`, excluding `/__/` auth paths and live Firestore API calls. Enforced: `app/web/sw.js` `fetch` event listener.
+  - I10 Signing out stops Firestore snapshot listeners, calls `auth.signOut`, terminates Firestore, and clears Firestore IndexedDB persistence (and clears local app data offline even if Firebase fails to load). Google linking preserves the existing `uid` and intentionally omits unlink to prevent accidental lockout. Enforced: `app/web/sync.js` `signOut`, `linkWithGoogle`.
+- sinks: Firestore writes/deletes (`setDoc`, `updateDoc`, `deleteDoc`), dynamic ES imports from `gstatic.com`, Google OAuth popups (`accounts.google.com`, `apis.google.com`), IndexedDB persistence, Service Worker Cache API.
 
 ### S3 Web Client UI, Rendering, Export & App Lock
-- paths: `app/web/index.html`, `app/web/app.js`, `app/web/model.js`, `app/web/styles.css`, `app/web/manifest.webmanifest`
+- paths: `app/web/index.html`, `app/web/app.js`, `app/web/model.js`, `app/web/qr.js`, `app/web/styles.css`, `app/web/manifest.webmanifest`
 - reached by: P1, P2, P3, P4, P5
 - input: Synced Firestore fields (group/profile names, descriptions, notes, whiteboards, categories, receipt items, photo URLs), URL hash routes, user form inputs, PIN/WebAuthn inputs
 - invariants:
-  - I11 Shared strings interpolated into HTML are escaped via `esc()`, currency codes checked via `safeCur()`, and image URLs checked via `photoSrc()`. Enforced: `app/web/model.js` `esc`, `safeCur`, `photoSrc`.
+  - I11 Shared strings interpolated into HTML are escaped via `esc()`, currency codes checked via `safeCur()`, QR SVG labels escaped via `escAttr()`, and image URLs checked via `photoSrc()`. Private group invite URLs are encoded locally in `app/web/qr.js` and never sent to external QR APIs. Local payment details are included in Remind messages and trip recap PNGs only when opted in and someone owes `me`. Enforced: `app/web/model.js` `esc`, `safeCur`, `photoSrc`, `buildRemindText`, `recapPayInfo`; `app/web/qr.js` `qrSvg`.
   - I12 Viewing/editing an item deleted remotely returns the user to the group and refuses to save over it. Enforced: `app/web/model.js` `viewState`; `app/web/app.js` `leaveDeleted`, `save-expense`, `save-payment`.
   - I13 Local App Lock PIN is derived with PBKDF2-SHA256 (150,000 iterations) and a 16-byte random salt. Enforced: `app/web/app.js` `hashPin`, `lock-on`.
 - sinks: `$app.innerHTML`, `mailto:` links, CSV export (`groupCsv`), JSON backup export (`backupText`), Web Share API / file download, WebAuthn API.

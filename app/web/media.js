@@ -56,8 +56,9 @@ function encode(img, side, q) {
 }
 const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
 
-/** Shrink a camera photo or screenshot for saving: 900 px, WebP (JPEG on phones without WebP). */
+/** Shrink a camera photo, screenshot, or cropped canvas for saving: 900 px, WebP (JPEG on phones without WebP). */
 export async function compressImage(file) {
+  if (typeof HTMLCanvasElement !== 'undefined' && file instanceof HTMLCanvasElement) return encode(file, PHOTO_SIDE, PHOTO_Q);
   const url = URL.createObjectURL(file);
   try { return encode(await loadImg(url), PHOTO_SIDE, PHOTO_Q); } finally { URL.revokeObjectURL(url); }
 }
@@ -90,36 +91,154 @@ export function dataUrlToBlob(dataUrl) {
   } catch { return null; }
 }
 
+function roundRectPath(g, x, y, w, h, r) {
+  if (typeof g.roundRect === 'function') {
+    g.beginPath(); g.roundRect(x, y, w, h, r); return;
+  }
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+function wrapLines(g, text, maxW, maxLines = 5) {
+  const out = [];
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const words = rawLine.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    let cur = words[0];
+    for (let i = 1; i < words.length; i++) {
+      const next = `${cur} ${words[i]}`;
+      if (g.measureText(next).width <= maxW) cur = next;
+      else {
+        out.push(cur);
+        if (out.length >= maxLines) return out;
+        cur = words[i];
+      }
+    }
+    out.push(cur);
+    if (out.length >= maxLines) return out;
+  }
+  return out;
+}
+
 /**
- * Draw a balance summary as a PNG.
+ * Draw a group summary or trip settlement recap as an Ink & Lime PNG.
  * lines: [{ text, amount, tone: 'pos' | 'neg' | '' }]
+ * opts: { stats?: [{ label, value }], categories?: [{ label, amount, ratio }], payInfo?: string }
  */
-export async function summaryImage(title, subtitle, lines) {
+export async function summaryImage(title, subtitle, lines, opts = {}) {
   try { await document.fonts.load('700 40px "Space Grotesk"'); } catch { /* fall back to system font */ }
   const F = '"Space Grotesk", system-ui, sans-serif';
-  const W = 1080, pad = 72, rowH = 92;
-  const H = pad + 120 + 60 + Math.max(1, lines.length) * rowH + 140;
+  const W = 1080, pad = 72, innerW = W - pad * 2, rowH = 92;
+  const stats = Array.isArray(opts.stats) ? opts.stats.slice(0, 3) : [];
+  const categories = Array.isArray(opts.categories) ? opts.categories.slice(0, 3) : [];
+  const payText = typeof opts.payInfo === 'string' ? opts.payInfo.trim() : '';
+  const hasRecap = stats.length > 0 || categories.length > 0;
+
+  // Measure wrapped payment detail lines before locking final canvas height.
+  const probe = document.createElement('canvas').getContext('2d');
+  probe.font = `400 32px ${F}`;
+  const payLines = payText ? wrapLines(probe, payText, innerW - 140, 5) : [];
+
+  const statsH = stats.length ? 148 + 36 : 0;
+  const catsH = categories.length ? 48 + categories.length * 92 + 28 : 0;
+  const debtsHeadH = hasRecap ? 48 : 0;
+  const debtsH = Math.max(1, lines.length) * rowH;
+  const payH = payLines.length ? 36 + payLines.length * 42 + 24 : 0;
+  const H = pad + 186 + statsH + catsH + debtsHeadH + debtsH + payH + 110;
+
   const c = document.createElement('canvas');
   c.width = W; c.height = H;
   const g = c.getContext('2d');
   g.fillStyle = '#0E0F11'; g.fillRect(0, 0, W, H);
-  g.fillStyle = '#C8F135'; g.fillRect(pad, pad, 72, 10);
+  g.fillStyle = '#C8F135'; g.fillRect(pad, pad, 76, 10);
   g.fillStyle = '#F4F5F2'; g.font = `700 64px ${F}`; g.textBaseline = 'top';
-  g.fillText(title, pad, pad + 40, W - pad * 2);
-  g.fillStyle = '#8B9096'; g.font = `400 34px ${F}`;
-  g.fillText(subtitle, pad, pad + 124, W - pad * 2);
-  let y = pad + 200;
-  if (!lines.length) { g.fillStyle = '#C8F135'; g.font = `700 44px ${F}`; g.fillText('Everyone is settled up', pad, y + 20); }
-  for (const l of lines) {
-    g.fillStyle = '#272A30'; g.fillRect(pad, y, W - pad * 2, 2);
-    g.fillStyle = '#F4F5F2'; g.font = `500 38px ${F}`; g.textBaseline = 'middle';
-    g.fillText(l.text, pad, y + rowH / 2, W - pad * 2 - 330);
-    g.fillStyle = l.tone === 'pos' ? '#C8F135' : l.tone === 'neg' ? '#FF8A5B' : '#F4F5F2';
-    g.font = `700 40px ${F}`; g.textAlign = 'right';
-    g.fillText(l.amount, W - pad, y + rowH / 2);
-    g.textAlign = 'left';
-    y += rowH;
+  g.fillText(title, pad, pad + 38, innerW);
+  g.fillStyle = '#8B9096'; g.font = `400 32px ${F}`;
+  g.fillText(subtitle, pad, pad + 122, innerW);
+
+  let y = pad + 186;
+  if (stats.length) {
+    const gap = 18;
+    const weights = stats.length === 3 ? [1.45, 0.85, 0.8] : stats.map(() => 1);
+    const totalW = weights.reduce((a, b) => a + b, 0);
+    const availW = innerW - gap * (stats.length - 1);
+    let sx = pad;
+    stats.forEach((st, idx) => {
+      const cw = Math.round((availW * weights[idx]) / totalW);
+      roundRectPath(g, sx, y, cw, 148, 20);
+      g.fillStyle = '#1A1C20'; g.fill();
+      g.strokeStyle = '#272A30'; g.lineWidth = 2; g.stroke();
+      g.fillStyle = '#8B9096'; g.font = `500 28px ${F}`; g.textBaseline = 'top';
+      g.fillText(st.label, sx + 26, y + 26, cw - 52);
+      g.fillStyle = '#F4F5F2'; g.font = `700 40px ${F}`;
+      g.fillText(st.value, sx + 26, y + 72, cw - 52);
+      sx += cw + gap;
+    });
+    y += statsH;
   }
+
+  if (categories.length) {
+    g.fillStyle = '#8B9096'; g.font = `600 26px ${F}`; g.textBaseline = 'top';
+    g.fillText('TOP CATEGORIES', pad, y);
+    y += 48;
+    for (const cat of categories) {
+      g.fillStyle = '#F4F5F2'; g.font = `500 34px ${F}`; g.textBaseline = 'top';
+      g.fillText(cat.label, pad, y, innerW - 310);
+      g.textAlign = 'right'; g.font = `700 34px ${F}`;
+      g.fillText(cat.amount, W - pad, y, 290);
+      g.textAlign = 'left';
+      const trackY = y + 52;
+      roundRectPath(g, pad, trackY, innerW, 14, 7);
+      g.fillStyle = '#272A30'; g.fill();
+      const ratio = Math.max(0.04, Math.min(1, Number(cat.ratio) || 0));
+      roundRectPath(g, pad, trackY, Math.max(14, Math.round(innerW * ratio)), 14, 7);
+      g.fillStyle = '#C8F135'; g.fill();
+      y += 92;
+    }
+    y += 28;
+  }
+
+  if (hasRecap) {
+    g.fillStyle = '#8B9096'; g.font = `600 26px ${F}`; g.textBaseline = 'top';
+    g.fillText('WHO PAYS WHOM', pad, y);
+    y += 48;
+  }
+
+  if (!lines.length) {
+    g.fillStyle = '#C8F135'; g.font = `700 44px ${F}`; g.textBaseline = 'middle';
+    g.fillText('Everyone is settled up', pad, y + rowH / 2);
+    y += rowH;
+  } else {
+    for (const l of lines) {
+      g.fillStyle = '#272A30'; g.fillRect(pad, y, innerW, 2);
+      g.fillStyle = '#F4F5F2'; g.font = `500 38px ${F}`; g.textBaseline = 'middle';
+      g.fillText(l.text, pad, y + rowH / 2, innerW - 330);
+      g.fillStyle = l.tone === 'pos' ? '#C8F135' : l.tone === 'neg' ? '#FF8A5B' : '#F4F5F2';
+      g.font = `700 40px ${F}`; g.textAlign = 'right';
+      g.fillText(l.amount, W - pad, y + rowH / 2);
+      g.textAlign = 'left';
+      y += rowH;
+    }
+  }
+
+  if (payLines.length) {
+    y += 16;
+    g.fillStyle = '#272A30'; g.fillRect(pad, y, innerW, 2);
+    y += 20;
+    g.textBaseline = 'top';
+    g.fillStyle = '#F4F5F2'; g.font = `700 32px ${F}`;
+    g.fillText('Pay to:', pad, y);
+    g.fillStyle = '#8B9096'; g.font = `400 32px ${F}`;
+    payLines.forEach((line, idx) => {
+      g.fillText(line, pad + 130, y + idx * 42, innerW - 130);
+    });
+  }
+
   g.fillStyle = '#8B9096'; g.font = `400 30px ${F}`; g.textBaseline = 'alphabetic';
   g.fillText('Made with Split Pay', pad, H - pad + 10);
   return new Promise((res) => c.toBlob(res, 'image/png'));
