@@ -974,3 +974,46 @@ export function isInAppBrowser(ua) {
 export function suggestDisplayName(name) {
   return typeof name === 'string' ? name.replace(/\s+/g, ' ').trim().slice(0, 30) : '';
 }
+
+/** Inline offline/sync pill state for the main screens (hidden when online and synced). */
+export function syncBannerState({ online = true, pendingCount = 0, justSynced = false } = {}) {
+  const n = Number.isInteger(pendingCount) && pendingCount > 0 ? pendingCount : 0;
+  if (!online) {
+    return n === 0
+      ? { show: true, kind: 'offline', text: 'Offline. Changes will save when back online.' }
+      : { show: true, kind: 'offline', text: `Offline. ${n} ${n === 1 ? 'change' : 'changes'} waiting to sync.` };
+  }
+  if (n > 0) return { show: true, kind: 'syncing', text: `Syncing ${n} ${n === 1 ? 'change' : 'changes'}…` };
+  if (justSynced) return { show: true, kind: 'synced', text: 'All changes synced' };
+  return { show: false, kind: '', text: '' };
+}
+
+/** Parse a receipt charge as a custom % of base (e.g. 7.5% or 7,5%) or a flat money amount. */
+export function parseReceiptCharge(str, base, { parseMoney, allowNeg = false } = {}) {
+  const t = String(str ?? '').trim();
+  if (!t) return 0;
+  if (t.endsWith('%')) {
+    const raw = t.slice(0, -1).trim();
+    if (!/^\d+(?:[.,]\d+)?$/.test(raw)) return null;
+    const p = parseFloat(raw.replace(',', '.'));
+    if (!Number.isFinite(p) || p < 0 || p > 1000) return null;
+    return Math.round(((Number.isSafeInteger(base) ? base : 0) * p) / 100);
+  }
+  const neg = allowNeg && t.startsWith('-');
+  if (!allowNeg && t.startsWith('-')) return null;
+  if (typeof parseMoney !== 'function') return null;
+  const v = parseMoney(neg ? t.slice(1).trim() : t);
+  if (v === null || !Number.isSafeInteger(v) || v < 0) return null;
+  return neg ? -v : v;
+}
+
+/** Return trimmed local payment details for recap PNG only when opted in and someone owes `me`. */
+export function recapPayInfo({ bal = [], me = '', payInfo = null } = {}) {
+  const pi = cleanPayInfo(payInfo);
+  const info = pi.text.trim();
+  if (!pi.autoRemind || !info || !me || !Array.isArray(bal)) return '';
+  const owedToMe = bal.some((c) => isObj(c) && Array.isArray(c.debts)
+    && c.debts.some((d) => isObj(d) && d.to === me && Number.isSafeInteger(d.amount) && d.amount > 0));
+  return owedToMe ? info : '';
+}
+

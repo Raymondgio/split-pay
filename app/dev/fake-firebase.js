@@ -10,6 +10,15 @@ const tsOut = (v) => (v && typeof v === 'object' ? (v.__ts ? { toDate: () => new
 // ------------------------------------------------------------------ auth
 let authCb = null;
 // The logged-in user, read fresh each time. "Clicking" a verify link in a test: fakeVerify('a@b.co').
+function providersOf(m, rec) {
+  if (Array.isArray(m?.providerData) && m.providerData.length) {
+    return m.providerData;
+  }
+  const ids = Array.isArray(rec?.providers) && rec.providers.length
+    ? rec.providers
+    : [rec?.providerId || 'password'];
+  return ids.map((providerId) => ({ providerId }));
+}
 function userNow() {
   const m = JSON.parse(sessionStorage.getItem(ME) || 'null');
   if (!m) return null;
@@ -18,7 +27,7 @@ function userNow() {
     ...m,
     emailVerified: !!rec?.verified,
     displayName: m.displayName ?? rec?.displayName ?? '',
-    providerData: m.providerData || [{ providerId: rec?.providerId || 'password' }],
+    providerData: providersOf(m, rec),
     async reload() {},
   };
 }
@@ -38,9 +47,30 @@ const auth = {
     const users = load(USERS, {});
     const existing = users[email];
     const uid = existing?.uid || ('u' + Math.random().toString(36).slice(2, 12));
-    users[email] = { ...(existing || {}), uid, verified: true, displayName, providerId: 'google.com' };
+    const prevProviders = Array.isArray(existing?.providers) ? existing.providers : existing?.providerId ? [existing.providerId] : [];
+    const providers = [...new Set([...prevProviders, 'google.com'])];
+    users[email] = { ...(existing || {}), uid, verified: true, displayName: existing?.displayName || displayName, providerId: 'google.com', providers };
     save(USERS, users);
-    setUser({ uid, email, displayName, providerData: [{ providerId: 'google.com' }] });
+    setUser({ uid, email, displayName: users[email].displayName, providerData: providers.map((providerId) => ({ providerId })) });
+  },
+  async linkWithPopup(user) {
+    const fakeErr = window.fakeLinkError || window.fakeGoogleError;
+    if (fakeErr) throw err(fakeErr);
+    if (!user?.email) throw err('auth/no-current-user');
+    const src = window.fakeGoogleUser || { email: user.email, displayName: user.displayName || 'Google Tester' };
+    const targetEmail = String(src.email || user.email).trim().toLowerCase();
+    const users = load(USERS, {});
+    const owner = users[targetEmail];
+    if (owner && owner.uid !== user.uid) throw err('auth/credential-already-in-use');
+    const rec = users[user.email] || { uid: user.uid, providerId: 'password', providers: ['password'] };
+    const prevProviders = Array.isArray(rec.providers) ? rec.providers : [rec.providerId || 'password'];
+    if (prevProviders.includes('google.com')) throw err('auth/provider-already-linked');
+    const providers = [...prevProviders, 'google.com'];
+    const displayName = rec.displayName || (typeof src.displayName === 'string' ? src.displayName : '');
+    users[user.email] = { ...rec, verified: true, displayName, providers };
+    save(USERS, users);
+    setUser({ uid: user.uid, email: user.email, displayName, providerData: providers.map((providerId) => ({ providerId })) });
+    return { user: userNow() };
   },
   async sendEmailVerification(user) {
     const users = load(USERS, {});
@@ -49,13 +79,14 @@ const auth = {
   async createUserWithEmailAndPassword(_, email, pw) {
     const users = load(USERS, {});
     if (users[email]) throw err('auth/email-already-in-use');
-    users[email] = { uid: 'u' + Math.random().toString(36).slice(2, 12), pw, providerId: 'password' };
+    users[email] = { uid: 'u' + Math.random().toString(36).slice(2, 12), pw, providerId: 'password', providers: ['password'] };
     save(USERS, users); setUser({ uid: users[email].uid, email, displayName: '', providerData: [{ providerId: 'password' }] });
   },
   async signInWithEmailAndPassword(_, email, pw) {
     const u = load(USERS, {})[email];
     if (!u || u.pw !== pw) throw err('auth/invalid-credential');
-    setUser({ uid: u.uid, email, displayName: u.displayName || '', providerData: [{ providerId: u.providerId || 'password' }] });
+    const providers = Array.isArray(u.providers) && u.providers.length ? u.providers : [u.providerId || 'password'];
+    setUser({ uid: u.uid, email, displayName: u.displayName || '', providerData: providers.map((providerId) => ({ providerId })) });
   },
   async sendPasswordResetEmail() {},
   async signOut() { sessionStorage.removeItem(ME); authCb?.(null); },
@@ -63,6 +94,7 @@ const auth = {
 
 // ------------------------------------------------------------- firestore
 const SENT = Symbol('sentinel');
+let fakePendingPaths = new Set();
 const me = () => JSON.parse(sessionStorage.getItem(ME) || 'null')?.uid;
 const join = (parts) => parts.filter(Boolean).join('/');
 const fs = {
@@ -86,11 +118,23 @@ const fs = {
     delete db[ref.path]; save(DB, db);
     setTimeout(fireAll, 0);
   },
-  onSnapshot(target, cb, onErr) {
-    const l = { target, cb, onErr, prev: null };
+  onSnapshot(target, optsOrCb, cbOrErr, maybeErr) {
+    const hasOpts = typeof optsOrCb === 'object' && optsOrCb !== null;
+    const cb = hasOpts ? cbOrErr : optsOrCb;
+    const onErr = hasOpts ? maybeErr : cbOrErr;
+    const l = { target, cb, onErr, prev: null, includeMeta: !!(hasOpts && optsOrCb.includeMetadataChanges) };
     listeners.add(l); setTimeout(() => fire(l), 10);
     return () => listeners.delete(l);
   },
+};
+window.fakeSetPending = (countOrBool) => {
+  const db = load(DB, {});
+  const paths = Object.keys(db).filter((p) => p.startsWith('groups2/'));
+  const itemPaths = paths.filter((p) => p.includes('/items/'));
+  const ordered = [...itemPaths, ...paths.filter((p) => !p.includes('/items/'))];
+  const count = typeof countOrBool === 'number' ? Math.max(0, Math.floor(countOrBool)) : (countOrBool ? 1 : 0);
+  fakePendingPaths = new Set(ordered.slice(0, count));
+  fireAll(true);
 };
 
 function resolve(v, old) {
@@ -191,14 +235,14 @@ function write(path, make, kind) {
 }
 
 function docSnap(path, d) {
-  return { id: path.split('/').pop(), ref: { path }, exists: () => d !== undefined, data: () => (d === undefined ? undefined : tsOut(structuredClone(d))), metadata: { hasPendingWrites: false, fromCache: false } };
+  return { id: path.split('/').pop(), ref: { path }, exists: () => d !== undefined, data: () => (d === undefined ? undefined : tsOut(structuredClone(d))), metadata: { hasPendingWrites: fakePendingPaths.has(path), fromCache: false } };
 }
 const listeners = new Set();
-function fire(l) {
+function fire(l, forceMeta = false) {
   const db = load(DB, {}), t = l.target;
   if (!t.coll) {
     const s = JSON.stringify(db[t.path] ?? null);
-    if (s === l.prev) return;
+    if (s === l.prev && !(forceMeta && l.includeMeta)) return;
     l.prev = s; l.cb(docSnap(t.path, db[t.path])); return;
   }
   const depth = t.path.split('/').length + 1;
@@ -217,11 +261,11 @@ function fire(l) {
   const changes = [];
   for (const p of docs) if (before[p] !== now[p]) changes.push({ type: before[p] === undefined ? 'added' : 'modified', doc: docSnap(p, db[p]) });
   for (const p of Object.keys(before)) if (!(p in now)) changes.push({ type: 'removed', doc: docSnap(p, undefined) });
-  if (!changes.length && l.prevMap) return;
+  if (!changes.length && l.prevMap && !(forceMeta && l.includeMeta)) return;
   l.prevMap = now;
   l.cb({ docs: docs.map((p) => docSnap(p, db[p])), docChanges: () => changes });
 }
-function fireAll() { for (const l of listeners) fire(l); }
+function fireAll(forceMeta = false) { for (const l of listeners) fire(l, forceMeta); }
 window.addEventListener('storage', (e) => { if (e.key === DB) fireAll(); });
 
 export function modules() {

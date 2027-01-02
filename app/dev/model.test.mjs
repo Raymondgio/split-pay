@@ -1,7 +1,8 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo, isInAppBrowser, suggestDisplayName } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo, isInAppBrowser, suggestDisplayName, syncBannerState, parseReceiptCharge, recapPayInfo } from '../web/model.js';
+import { qrMatrix, qrSvg } from '../web/qr.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -952,6 +953,97 @@ test('Google Sign-In CSP, offline-safe signOut, semantic auth forms, and auth cl
   assert.equal(cssSrc.includes('.input { width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px; font-size: 16px; outline: 0; }'), true);
   assert.equal(cssSrc.includes('min-height: 44px'), true);
   assert.equal(cssSrc.includes('.btn-google'), true);
+});
+
+test('syncBannerState covers offline, pending, syncing, synced, and invalid counts', () => {
+  assert.deepEqual(syncBannerState({ online: true, pendingCount: 0, justSynced: false }), { show: false, kind: '', text: '' });
+  assert.deepEqual(syncBannerState({ online: true, pendingCount: -3, justSynced: false }), { show: false, kind: '', text: '' });
+  assert.deepEqual(syncBannerState({ online: true, pendingCount: 0, justSynced: true }), { show: true, kind: 'synced', text: 'All changes synced' });
+  assert.deepEqual(syncBannerState({ online: true, pendingCount: 1 }), { show: true, kind: 'syncing', text: 'Syncing 1 change…' });
+  assert.deepEqual(syncBannerState({ online: true, pendingCount: 3 }), { show: true, kind: 'syncing', text: 'Syncing 3 changes…' });
+  assert.deepEqual(syncBannerState({ online: false, pendingCount: 0 }), { show: true, kind: 'offline', text: 'Offline. Changes will save when back online.' });
+  assert.deepEqual(syncBannerState({ online: false, pendingCount: 1 }), { show: true, kind: 'offline', text: 'Offline. 1 change waiting to sync.' });
+  assert.deepEqual(syncBannerState({ online: false, pendingCount: 2 }), { show: true, kind: 'offline', text: 'Offline. 2 changes waiting to sync.' });
+});
+
+test('parseReceiptCharge parses custom percentages, flat amounts, rounding, and rejects invalid text', () => {
+  const parseMoney = (s) => (/^\d+$/.test(s.replace(/[.,]/g, '')) ? Number(s.replace(/[.,]/g, '')) : null);
+  assert.equal(parseReceiptCharge('', 180000, { parseMoney }), 0);
+  assert.equal(parseReceiptCharge('5%', 180000, { parseMoney }), 9000);
+  assert.equal(parseReceiptCharge('7.5%', 180000, { parseMoney }), 13500);
+  assert.equal(parseReceiptCharge('7,5%', 180000, { parseMoney }), 13500);
+  assert.equal(parseReceiptCharge('12.500', 180000, { parseMoney }), 12500);
+  assert.equal(parseReceiptCharge('-200', 0, { parseMoney, allowNeg: true }), -200);
+  assert.equal(parseReceiptCharge('-200', 180000, { parseMoney, allowNeg: false }), null);
+  assert.equal(parseReceiptCharge('10abc%', 180000, { parseMoney }), null);
+  assert.equal(parseReceiptCharge('-5%', 180000, { parseMoney }), null);
+  assert.equal(parseReceiptCharge('1001%', 180000, { parseMoney }), null);
+  assert.equal(parseReceiptCharge('1.2.3%', 180000, { parseMoney }), null);
+});
+
+test('recapPayInfo includes payment details only when opted in and someone owes me', () => {
+  const pi = { text: '  BCA 1234567890 a/n Ray  ', autoRemind: true };
+  assert.equal(recapPayInfo({ bal: [{ currency: 'IDR', debts: [{ from: B, to: A, amount: 50000 }] }], me: A, payInfo: pi }), 'BCA 1234567890 a/n Ray');
+  assert.equal(recapPayInfo({ bal: [{ currency: 'IDR', debts: [{ from: A, to: B, amount: 50000 }] }], me: A, payInfo: pi }), '');
+  assert.equal(recapPayInfo({ bal: [{ currency: 'IDR', debts: [{ from: B, to: C, amount: 50000 }] }], me: A, payInfo: pi }), '');
+  assert.equal(recapPayInfo({ bal: [{ currency: 'IDR', debts: [] }], me: A, payInfo: pi }), '');
+  assert.equal(recapPayInfo({ bal: [{ currency: 'IDR', debts: [{ from: B, to: A, amount: 50000 }] }], me: A, payInfo: { text: 'BCA 123', autoRemind: false } }), '');
+  assert.equal(recapPayInfo({ bal: [{ currency: 'IDR', debts: [{ from: B, to: A, amount: 50000 }] }], me: A, payInfo: { text: '   ', autoRemind: true } }), '');
+});
+
+test('qrMatrix and qrSvg cover versions 1-10, quiet zone, escaping, and bounds', () => {
+  const v1 = qrMatrix('https://a.co');
+  assert.equal(v1.version, 1);
+  assert.equal(v1.size, 21);
+  const invite = `https://raymondgio.github.io/split-pay/#/join/${'a1b2c3d4-e5f6-7890-abcd-ef1234567890'}/${'x'.repeat(20)}`;
+  const vm = qrMatrix(invite);
+  assert.equal(vm.version, 6);
+  assert.equal(vm.size, 41);
+  // Finder pattern corners and dark module invariants
+  assert.equal(vm.modules[0][0], true);
+  assert.equal(vm.modules[0][6], true);
+  assert.equal(vm.modules[1][1], false);
+  assert.equal(vm.modules[3][3], true);
+  assert.equal(vm.modules[4 * vm.version + 9][8], true);
+  // Timing pattern alternation
+  assert.equal(vm.modules[6][8], true);
+  assert.equal(vm.modules[6][9], false);
+  // Version 7 and version 10 checks
+  const v7 = qrMatrix('https://example.com/' + 'a'.repeat(95));
+  assert.equal(v7.version, 7);
+  assert.equal(v7.size, 45);
+  const v10 = qrMatrix('https://example.com/' + 'b'.repeat(180));
+  assert.equal(v10.version, 10);
+  assert.equal(v10.size, 57);
+
+  const svg = qrSvg(invite, { quiet: 4, label: 'Join "Bali" <Trip>' });
+  assert.equal(svg.includes('viewBox="0 0 49 49"'), true);
+  assert.equal(svg.includes('fill="#FFFFFF"'), true);
+  assert.equal(svg.includes('Join &quot;Bali&quot; &lt;Trip&gt;'), true);
+  assert.throws(() => qrMatrix(''), RangeError);
+  assert.throws(() => qrMatrix('a'.repeat(214)), RangeError);
+});
+
+test('v2.6.0 contracts across app.js, sync.js, media.js, sw.js, styles.css, and qr.js', () => {
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const syncSrc = readFileSync(new URL('../web/sync.js', import.meta.url), 'utf8');
+  const mediaSrc = readFileSync(new URL('../web/media.js', import.meta.url), 'utf8');
+  const swSrc = readFileSync(new URL('../web/sw.js', import.meta.url), 'utf8');
+  const cssSrc = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
+
+  for (const token of ['entry-grid', 'r-save-next', 'r-match-total', 'r-tax-inc', 'r-svc-preset', 'r-tax-preset', 'r-assign-rem', 'sync-pill', 'qr-sheet', 'qr-open', 'link-google', 'Share recap picture', 'inputmode="text"']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.equal(appSrc.includes("const APP_VERSION = '2.6.0';"), true);
+  assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
+  assert.equal(syncSrc.includes('export async function linkWithGoogle()'), true);
+  assert.equal(syncSrc.includes('includeMetadataChanges: true'), true);
+  assert.equal(syncSrc.includes('hasPendingWrites'), true);
+  assert.equal(mediaSrc.includes('TOP CATEGORIES'), true);
+  assert.equal(swSrc.includes("'split-pay-v26'"), true);
+  assert.equal(swSrc.includes("'qr.js'"), true);
+  assert.equal(cssSrc.includes('.qr-box {'), true);
+  assert.equal(cssSrc.includes('.sync-pill {'), true);
 });
 
 console.log(`\n${n} tests passed`);
