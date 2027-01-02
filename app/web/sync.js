@@ -2,7 +2,7 @@
 // This file listens to Firestore, builds the app's view with model.js, and writes changes back.
 // Firestore keeps its own offline cache, so the app works without signal and uploads later.
 import { firebaseConfig } from './firebase-config.js';
-import { derive, overlay, sigs, pending, itemDoc, itemDocValid, groupEdit, inviteCode, newSlotId, isSlot, itemKey, rowSig, photoList, photoCutoff, photoExpired, isSafePhotoId, isSafePhotoData, suggestDisplayName } from './model.js';
+import { derive, overlay, sigs, pending, itemDoc, itemDocValid, groupEdit, inviteCode, newSlotId, isSlot, groupKey, itemKey, rowSig, photoList, photoCutoff, photoExpired, isSafePhotoId, isSafePhotoData, suggestDisplayName } from './model.js';
 import { photoGet, photoPut, shrinkDataUrl } from './media.js';
 
 const CDN = 'https://www.gstatic.com/firebasejs/10.14.1';
@@ -12,9 +12,14 @@ const dict = () => Object.create(null);
 const hasOwn = (o, k) => !!o && Object.hasOwn(o, k);
 
 /** Live status, read by the screens. profile: undefined = still loading, null = this account has no name yet. */
-export const sync = { user: null, ready: false, error: '', busy: '', profile: undefined, groupsReady: false, groupState: dict() };
+export const sync = {
+  user: null, ready: false, error: '', busy: '', profile: undefined, groupsReady: false, groupState: dict(),
+  online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+  pendingCount: 0,
+  justSynced: false,
+};
 
-/** hooks: getS(), setView(view), onUser(uid), onRemoteSignOut(), saveQuiet(), rerender(soft), toast(msg), log(text), nm(id) */
+/** hooks: getS(), setView(view), onUser(uid), onRemoteSignOut(), onSyncStatus(), saveQuiet(), rerender(soft), toast(msg), log(text), nm(id) */
 export function initSync(hooks) { H = hooks; }
 
 // Local test double (never on the real site): http://localhost…/web/?fake loads ../dev/fake-firebase.js.
@@ -35,6 +40,22 @@ async function closeDb() {
   if (cur?.fs?.terminate && cur.db) { try { await cur.fs.terminate(cur.db); } catch {} }
 }
 
+const extractProviders = (u) => [...new Set((u?.providerData || []).map((p) => p?.providerId).filter(Boolean))];
+function applyUserProviders(u) {
+  if (!sync.user || !u) return false;
+  const providers = extractProviders(u);
+  const provider = providers[0] || '';
+  const verified = !!u.emailVerified || providers.includes('google.com');
+  const changed = verified !== sync.user.verified
+    || provider !== sync.user.provider
+    || providers.join(',') !== (sync.user.providers || []).join(',');
+  sync.user.providers = providers;
+  sync.user.provider = provider;
+  sync.user.verified = verified;
+  if (!sync.user.name && u.displayName) sync.user.name = suggestDisplayName(u.displayName);
+  return changed;
+}
+
 async function load() {
   if (fb) return fb;
   loading ||= (async () => {
@@ -47,12 +68,14 @@ async function load() {
     fb = { auth, fs, db, au };
     await new Promise((resolve) => {
       auth.onAuthStateChanged(au, (u) => {
+        const providers = extractProviders(u);
         sync.user = u ? {
           uid: u.uid,
           email: u.email || '',
-          verified: !!u.emailVerified,
+          verified: !!u.emailVerified || providers.includes('google.com'),
           name: suggestDisplayName(u.displayName),
-          provider: u.providerData?.[0]?.providerId || '',
+          provider: providers[0] || '',
+          providers,
         } : null;
         sync.ready = true;
         onUser();
@@ -74,6 +97,15 @@ export async function logInWithGoogle() {
   provider.setCustomParameters({ prompt: 'select_account' });
   await auth.signInWithPopup(au, provider);
 }
+export async function linkWithGoogle() {
+  const { auth, au } = await load();
+  if (!au.currentUser) throw Object.assign(new Error('Not logged in'), { code: 'auth/no-current-user' });
+  const provider = new auth.GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const res = await auth.linkWithPopup(au.currentUser, provider);
+  const u = res?.user || au.currentUser;
+  if (u && applyUserProviders(u)) H?.rerender?.(true);
+}
 export async function logIn(email, password) { const { auth, au } = await load(); await auth.signInWithEmailAndPassword(au, cleanEmail(email), password); }
 export async function createAccount(email, password) {
   const { auth, au } = await load();
@@ -87,9 +119,8 @@ export async function recheckVerified() {
   const { au } = await load();
   if (!au.currentUser || !sync.user) return false;
   try { await au.currentUser.reload(); } catch { /* offline: keep what we knew */ }
-  const v = !!au.currentUser?.emailVerified;
-  if (sync.user && v !== sync.user.verified) { sync.user.verified = v; H.rerender(true); }
-  return v;
+  if (applyUserProviders(au.currentUser)) H.rerender(true);
+  return !!sync.user?.verified;
 }
 export async function resetPassword(email) { const { auth, au } = await load(); await auth.sendPasswordResetEmail(au, cleanEmail(email)); }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -139,6 +170,63 @@ const deleteFailed = new Set();
 const subs = { groups: null, hints: null, items: new Map(), profiles: new Map() };
 let groupsPrimed = false;
 const itemsPrimed = new Set();
+const pendingGroupIds = new Set();
+const pendingItemKeys = new Map();
+let hadPending = false;
+let syncedTimer = null;
+
+function computePendingCount() {
+  const counted = new Set();
+  for (const gid of pendingGroupIds) counted.add(groupKey(gid));
+  for (const [gid, ids] of pendingItemKeys.entries()) {
+    for (const id of ids) counted.add(itemKey(gid, id));
+  }
+  const S = H?.getS?.();
+  if (S) {
+    const { groups, items } = pending(S, mirror, {}, new Set(Object.keys(raw.groups)));
+    for (const g of groups) counted.add(g.key);
+    for (const it of items) counted.add(it.key);
+  }
+  return counted.size;
+}
+
+function refreshSyncStatus() {
+  const prevOnline = sync.online;
+  const prevCount = sync.pendingCount;
+  const prevSynced = sync.justSynced;
+  const nextOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+  const nextCount = sync.user ? computePendingCount() : 0;
+
+  if (!sync.user) {
+    clearTimeout(syncedTimer); syncedTimer = null;
+    hadPending = false;
+    sync.justSynced = false;
+  } else if (!nextOnline || nextCount > 0) {
+    clearTimeout(syncedTimer); syncedTimer = null;
+    sync.justSynced = false;
+    if (nextCount > 0) hadPending = true;
+  } else if (hadPending) {
+    hadPending = false;
+    sync.justSynced = true;
+    clearTimeout(syncedTimer);
+    syncedTimer = setTimeout(() => {
+      syncedTimer = null;
+      sync.justSynced = false;
+      H?.onSyncStatus?.();
+    }, 3000);
+  }
+
+  sync.online = nextOnline;
+  sync.pendingCount = nextCount;
+  if (prevOnline !== sync.online || prevCount !== sync.pendingCount || prevSynced !== sync.justSynced) {
+    H?.onSyncStatus?.();
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', refreshSyncStatus);
+  window.addEventListener('offline', refreshSyncStatus);
+}
 
 function isSuppressed(key, sig) {
   const r = refusedSigs.get(key);
@@ -165,6 +253,9 @@ function stopAll() {
   for (const u of subs.profiles.values()) u();
   for (const t of cleanTimers.values()) clearTimeout(t);
   cleanTimers.clear();
+  clearTimeout(syncedTimer); syncedTimer = null;
+  pendingGroupIds.clear(); pendingItemKeys.clear();
+  hadPending = false; sync.pendingCount = 0; sync.justSynced = false;
   fetching.clear(); missingPhotos.clear(); deleteFailed.clear();
   sessionDeletes = 0;
   subs.items.clear(); subs.profiles.clear(); itemsPrimed.clear();
@@ -183,7 +274,7 @@ const data = (snap) => snap.data({ serverTimestamps: 'estimate' });
 function onUser() {
   stopAll();
   sync.error = '';
-  if (!sync.user) { H.rerender(); return; }
+  if (!sync.user) { refreshSyncStatus(); H.rerender(); return; }
   const me = sync.user.uid;
   const gen = sessionGen;
   H.onUser(me);
@@ -199,13 +290,23 @@ function onUser() {
     rebuild();
   }, () => {});
   const q = fs.query(fs.collection(db, G), fs.where('memberUids', 'array-contains', me));
-  subs.groups = fs.onSnapshot(q, (snap) => {
+  subs.groups = fs.onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
     if (gen !== sessionGen) return;
-    const hasPending = !!(snap.metadata?.hasPendingWrites || snap.docChanges().some((c) => c.doc.metadata?.hasPendingWrites));
-    for (const ch of snap.docChanges()) {
+    pendingGroupIds.clear();
+    for (const docSnap of snap.docs) {
+      if (docSnap.metadata?.hasPendingWrites) pendingGroupIds.add(docSnap.id);
+    }
+    const changes = snap.docChanges();
+    if (groupsPrimed && changes.length === 0) {
+      refreshSyncStatus();
+      return;
+    }
+    const hasPending = !!(snap.metadata?.hasPendingWrites || changes.some((c) => c.doc.metadata?.hasPendingWrites));
+    for (const ch of changes) {
       const id = ch.doc.id;
       if (ch.type === 'removed') {
         delete raw.groups[id]; delete raw.items[id]; delete sync.groupState[id];
+        pendingItemKeys.delete(id);
         clearCleanTimer(id);
         subs.items.get(id)?.(); subs.items.delete(id); itemsPrimed.delete(id);
         continue;
@@ -214,7 +315,7 @@ function onUser() {
       if (ch.type === 'added' && groupsPrimed && !ch.doc.metadata.hasPendingWrites && d.ownerUid !== me) H.log(`You are now in “${d.name}”.`);
       raw.groups[id] = d;
       if (d.deleted) {
-        clearCleanTimer(id); delete sync.groupState[id];
+        clearCleanTimer(id); delete sync.groupState[id]; pendingItemKeys.delete(id);
         subs.items.get(id)?.(); subs.items.delete(id); itemsPrimed.delete(id); delete raw.items[id];
         continue;
       }
@@ -224,6 +325,7 @@ function onUser() {
     groupsPrimed = true;
     sync.groupsReady = true;
     sync.error = '';
+    refreshSyncStatus();
     rebuild(hasPending);
   }, (err) => { if (gen === sessionGen) { sync.error = err.code || String(err); H.rerender(true); } });
   H.rerender(true);
@@ -249,12 +351,23 @@ function watchItems(gid) {
   const { fs, db } = fb;
   const gen = sessionGen;
   sync.groupState[gid] = 'loading';
-  subs.items.set(gid, fs.onSnapshot(fs.collection(db, G, gid, 'items'), (snap) => {
+  subs.items.set(gid, fs.onSnapshot(fs.collection(db, G, gid, 'items'), { includeMetadataChanges: true }, (snap) => {
     if (gen !== sessionGen) return;
+    const pend = new Set();
+    for (const docSnap of snap.docs) {
+      if (docSnap.metadata?.hasPendingWrites) pend.add(docSnap.id);
+    }
+    if (pend.size) pendingItemKeys.set(gid, pend);
+    else pendingItemKeys.delete(gid);
+    const changes = snap.docChanges();
+    if (itemsPrimed.has(gid) && changes.length === 0) {
+      refreshSyncStatus();
+      return;
+    }
     const items = (raw.items[gid] ||= dict());
     const cutoff = photoCutoff();
-    const hasPending = !!(snap.metadata?.hasPendingWrites || snap.docChanges().some((c) => c.doc.metadata?.hasPendingWrites));
-    for (const ch of snap.docChanges()) {
+    const hasPending = !!(snap.metadata?.hasPendingWrites || changes.some((c) => c.doc.metadata?.hasPendingWrites));
+    for (const ch of changes) {
       if (ch.type === 'removed') { delete items[ch.doc.id]; continue; }
       const d = data(ch.doc);
       items[ch.doc.id] = d;
@@ -268,6 +381,7 @@ function watchItems(gid) {
     }
     sync.groupState[gid] = 'ready';
     itemsPrimed.add(gid);
+    refreshSyncStatus();
     rebuild(hasPending);
   }, (err) => {
     if (gen !== sessionGen) return;
@@ -312,6 +426,7 @@ function rebuild(fromPending = false) {
     mirror = fresh;
     H.setView(next, { fromPendingEcho });
     push();
+    refreshSyncStatus();
   });
 }
 
@@ -348,6 +463,7 @@ export function push() {
     fs.setDoc(fs.doc(db, G, row.groupId, 'items', row.id), { ...docData, updatedAt: fs.serverTimestamp() }).catch((e) => refused(key, sig, e));
   }
   pushPhotos();
+  refreshSyncStatus();
 }
 function refused(key, sig, err) {
   delete sent[key];

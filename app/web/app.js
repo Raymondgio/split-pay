@@ -1,15 +1,17 @@
 import { loadCore, split, balances, convert, balancesConverted, receiptCheck, receiptSplit, parseAmount, parseReceiptText } from './core.js';
 import { kvGet, kvPut, kvDel, photoGet, photoPut, photoDel, photoClear, photoAll, compressImage, summaryImage, shareFile, dataUrlToBlob } from './media.js';
-import { sync, initSync, start, logInWithGoogle, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
+import { sync, initSync, start, logInWithGoogle, linkWithGoogle, logIn, createAccount, resetPassword, signOut, push, fetchPhoto, backupOnline, setProfile,
   createGroup, addFriend, revokeSlot, rotateSlotCode, resetGroupLink, linkSlot, leaveGroup, groupLink, slotLink, joinGroup, claimSlot, sendVerifyEmail, recheckVerified, deletePhotos,
   markLocalPhoto, clearLocalSyncStorage } from './sync.js';
 import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseImpact, paymentImpact, activityFeed,
   esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats, sumFor, csvCell, isSafePhotoData,
   friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults,
-  totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo, isInAppBrowser, suggestDisplayName } from './model.js';
+  totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo, isInAppBrowser, suggestDisplayName,
+  syncBannerState, parseReceiptCharge, recapPayInfo } from './model.js';
+import { qrSvg } from './qr.js';
 
 // Constants
-const APP_VERSION = '2.5.1';
+const APP_VERSION = '2.6.0';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -30,6 +32,8 @@ const I = {
   search: '<svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>',
   note: '<svg class="i" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>',
   share: '<svg class="i" viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg>',
+  image: '<svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/></svg>',
+  qr: '<svg class="i" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3h-2M14 20h3M20 20h1"/></svg>',
   download: '<svg class="i" viewBox="0 0 24 24"><path d="M12 4v12M8 12l4 4 4-4"/><path d="M5 20h14"/></svg>',
   groups: '<svg class="i" viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><circle cx="17" cy="10" r="2.3"/><path d="M3 19c0-3.5 2.7-5 6-5s6 2 6 5M15.5 14.2c3 0 5.5 1.6 5.5 4.3"/></svg>',
   friends: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c0-3.5 3-6 7-6s7 2.5 7 6"/></svg>',
@@ -45,7 +49,7 @@ let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so 
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, totAll: { period: 'month', cur: '', sel: 5, conv: false }, conv: {},
   auth: freshAuthState(), gateSet: false, gateInAppInit: false, obBusy: false, obName: '', obInitFor: '', obErr: '', authFailed: false, nameTimer: null,
   join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null,
-  gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false,
+  gf: {}, gSheet: null, qrSheet: null, linkBusy: false, af: { mode: 'all', gid: '' }, settledOpen: false,
   sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, payInfoTimer: null };
 const $app = document.getElementById('app');
 
@@ -134,6 +138,7 @@ function cleanReceipt(r) {
     discount: Number.isSafeInteger(r.discount) ? r.discount : 0,
     rounding: Number.isSafeInteger(r.rounding) ? r.rounding : 0,
     total: Number.isSafeInteger(r.total) ? r.total : 0,
+    autoTotal: false,
     unclear: [],
   };
 }
@@ -321,6 +326,22 @@ function verifyBanner() {
     <div class="acts" style="margin-left:0"><button type="button" class="chip" data-act="verify-send" ${ui.verify === 'busy' ? 'disabled' : ''}>${ui.verify === 'sent' ? 'Send again' : 'Send link'}</button>
     <button type="button" class="chip pri" data-act="verify-check">Done</button></div></div>`;
 }
+const userProviders = () => (Array.isArray(sync.user?.providers) && sync.user.providers.length
+  ? sync.user.providers
+  : sync.user?.provider ? [sync.user.provider] : []);
+function syncPillHtml() {
+  const st = syncBannerState({ online: sync.online, pendingCount: sync.pendingCount, justSynced: sync.justSynced });
+  return `<div id="sync-pill" class="sync-pill${st.kind ? ` ${st.kind}` : ''}" role="status" aria-live="polite"${st.show ? '' : ' hidden'}><span class="sync-dot" aria-hidden="true"></span><span id="sync-pill-text">${esc(st.text)}</span></div>`;
+}
+function refreshSyncPill() {
+  const el = document.getElementById('sync-pill');
+  if (!el) return;
+  const st = syncBannerState({ online: sync.online, pendingCount: sync.pendingCount, justSynced: sync.justSynced });
+  el.className = `sync-pill${st.kind ? ` ${st.kind}` : ''}`;
+  el.hidden = !st.show;
+  const txt = document.getElementById('sync-pill-text');
+  if (txt) txt.textContent = st.text;
+}
 
 const invitedHash = () => /^#\/(join|slot)\//.test(location.hash);
 /** Step 2 after log-in, once per account: your name. Friends see it in every group you share. */
@@ -331,7 +352,7 @@ function vOnboard() {
     ui.obName = sync.user.name || '';
     ui.obErr = '';
   }
-  const isGoogle = sync.user?.provider === 'google.com';
+  const isGoogle = userProviders().includes('google.com');
   return `<div class="page"><div style="height:12vh"></div>
     <h2 class="title">Welcome to<br><span class="pos">Split Pay</span></h2>
     <p class="mut" style="margin:10px 0 22px">${invited ? 'A friend invited you to a group. First, type your name.' : 'Split costs with friends. No ads.'} Friends see this name in every group you share, and only you can change it.</p>
@@ -434,7 +455,7 @@ function vGroups() {
   return `<div class="page"><div class="top"><h1>Split Pay</h1>
       <button type="button" class="icon-btn" data-act="go" data-to="#/search" aria-label="Search">${I.search}</button>
       <button type="button" class="icon-btn right" data-act="new-group" aria-label="New group">${I.plus}</button></div>
-    ${verifyBanner()}${hero}<div class="lbl">Groups</div>
+    ${syncPillHtml()}${verifyBanner()}${hero}<div class="lbl">Groups</div>
     ${activeCards || emptyHtml}
     ${settledDrawer}
     <button type="button" class="btn ghost" style="margin-top:18px" data-act="new-group">+ Create a group</button>
@@ -525,6 +546,11 @@ function vGroupMoreSheet(g) {
         <div class="n">Share summary<small>Copy or share balances to WhatsApp</small></div>
         <span class="row-chev" aria-hidden="true">›</span>
       </button>
+      <button type="button" class="person payer-opt" data-act="share-image" data-gid="${esc(g.id)}">
+        <span class="gmenu-ic" aria-hidden="true">${I.image}</span>
+        <div class="n">Share recap picture<small>Trip stats, categories, and who pays whom</small></div>
+        <span class="row-chev" aria-hidden="true">›</span>
+      </button>
       <button type="button" class="person payer-opt" data-act="export-csv" data-gid="${esc(g.id)}">
         <span class="gmenu-ic" aria-hidden="true">${I.download}</span>
         <div class="n">Export CSV<small>Download expenses as a spreadsheet</small></div>
@@ -579,10 +605,11 @@ function vGroup(g) {
       <button type="button" class="icon-btn" data-act="go" data-to="#/" aria-label="Back">${I.back}</button>
       <div class="gtop-head"><h2 class="title gtop-title">${esc(groupTitle(g))}</h2><div class="gtop-sub">${sub}</div></div>
       <button type="button" class="icon-btn right" data-act="go" data-to="#/g/${esc(g.id)}/set" aria-label="Group settings">${I.gear}</button></div>
-    ${verifyBanner()}
+    ${syncPillHtml()}${verifyBanner()}
     ${g.memberUids.length === 1 ? `<div class="card center" style="margin-top:12px"><b>You're the only one here!</b>
       <button class="btn" style="margin-top:12px" data-act="go" data-to="#/g/${esc(g.id)}/add">+ Add group members</button>
-      <button class="btn ghost" style="margin-top:10px" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button></div>` : ''}
+      <button class="btn ghost" style="margin-top:10px" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button>
+      <button type="button" class="btn ghost" style="margin-top:10px" data-act="qr-open" data-gid="${esc(g.id)}">Show QR code</button></div>` : ''}
     ${sum}
     <div class="gbar" role="toolbar" aria-label="Group actions">
       <button type="button" class="gbtn" data-act="go" data-to="#/g/${esc(g.id)}/bal">Balances</button>
@@ -678,6 +705,7 @@ function vGroupSettings(g) {
     <div class="lbl">Group link</div>
     <div class="card"><p class="hint" style="text-align:left;margin:0 0 10px">Anyone with this link can join. Resetting stops the old link from working.</p>
       <div class="acts" style="margin:0"><button type="button" class="chip pri" data-act="send-invite" data-gid="${esc(g.id)}">Share group link</button>
+      <button type="button" class="chip" data-act="qr-open" data-gid="${esc(g.id)}">Show QR</button>
       ${owner ? `<button type="button" class="chip" data-act="g-reset-link" data-gid="${esc(g.id)}">Reset link</button>` : ''}</div></div>
     <button type="button" role="switch" aria-checked="${!!g.simplify}" class="setrow" style="margin-top:14px" data-act="toggle-simplify" data-gid="${esc(g.id)}"><div><b>Simplify debts</b><small>Fewer payments between people</small></div><div class="switch ${g.simplify ? 'on' : ''}" aria-hidden="true"></div></button>
     ${owner ? `<button type="button" class="btn danger" style="margin-top:22px" data-act="g-delete" data-gid="${esc(g.id)}">Delete group</button>`
@@ -694,6 +722,7 @@ function vAddMembers(g) {
     <div id="am-mail">${mailRow(g)}</div>
     ${contacts ? `<button type="button" class="setrow" style="margin-top:10px" data-act="am-contacts" data-gid="${esc(g.id)}"><div><b>Pick from contacts</b><small>Choose people, then send the email</small></div><span class="mut">›</span></button>` : ''}
     <button type="button" class="setrow" style="margin-top:10px" data-act="send-invite" data-gid="${esc(g.id)}"><div><b>Share group link</b><small>WhatsApp, Telegram, or copy the link</small></div><span class="mut">›</span></button>
+    <button type="button" class="setrow" style="margin-top:10px" data-act="qr-open" data-gid="${esc(g.id)}"><div><b>Show QR code</b><small>Friends scan this with their camera to join</small></div><span class="mut">›</span></button>
     <div id="am-results">${addResults(g)}</div>
     <p class="hint" style="margin-top:16px">Anyone with the group link can join. Their name shows here once they join.</p></div>`;
 }
@@ -773,6 +802,9 @@ function syncErrorText(code) {
   if (e === 'auth/operation-not-allowed') return 'Google sign-in is not turned on yet for this project. Use email and password below for now.';
   if (e === 'auth/unauthorized-domain') return 'This address is not allowed for Google sign-in yet. Use email and password below for now.';
   if (e === 'auth/account-exists-with-different-credential') return 'This email already uses a different sign-in method. Log in with email and password below.';
+  if (e === 'auth/credential-already-in-use') return 'That Google account is already linked to another Split Pay account.';
+  if (e === 'auth/provider-already-linked') return 'Google is already linked to this account.';
+  if (e === 'auth/requires-recent-login') return 'Log out and log in again, then try linking Google.';
   if (e === 'auth/user-disabled') return 'This account has been disabled.';
   if (e === 'auth/invalid-credential' || e === 'auth/wrong-password' || e === 'auth/user-not-found') return 'Wrong email or password.';
   if (e === 'auth/invalid-email' || e === 'auth/missing-email') return 'That email address does not look right.';
@@ -1074,7 +1106,7 @@ function vExpense() {
   const cats = S.settings.categories.some((c) => c.e === d.category) ? S.settings.categories : [{ e: d.category, n: catName(d.category) }, ...S.settings.categories];
   const rcp = d.method === 'receipt' && d.receipt;
   const methodLabel = (METHODS.find((x) => x[0] === d.method) || METHODS[0])[2];
-  const scanCard = !d.id && !d.receipt ? `<button type="button" class="scan-card" data-act="scan-open"><span style="font-size:24px" aria-hidden="true">🧾</span><span class="mid"><b>Scan receipt</b><small>Photo of the bill. We list the items for you.</small></span><span aria-hidden="true">›</span></button>` : '';
+  const scanCard = !d.id && !d.receipt ? `<div class="entry-grid" role="group" aria-label="Split by items"><button type="button" class="entry-btn" data-act="scan-open"><b>Scan receipt</b><small>Photo read on phone</small></button><button type="button" class="entry-btn" data-act="r-type"><b>Type items</b><small>No camera needed</small></button></div>` : '';
   const tpls = !d.id && !d.receipt ? recentTemplates(S.expenses, d.groupId) : [];
   const tplStrip = tpls.length
     ? `<div class="lbl" style="margin-top:14px;margin-bottom:4px">Quick fill</div><div class="chips" style="margin-top:4px" role="group" aria-label="Quick fill from recent expenses">${tpls.map((e) => `<button type="button" class="chip tpl-chip" data-act="x-tpl" data-gid="${esc(d.groupId)}" data-id="${esc(e.id)}"><span class="tpl-name">${esc(e.category || '🧾')} ${esc(e.desc)}</span><span class="tpl-amt">${fmt(e.amount, e.currency)}</span></button>`).join('')}</div>`
@@ -1197,16 +1229,18 @@ function vSplit() {
   const multi = d.payerMode === 'multi'
     ? `<div class="lbl">Amounts paid</div>${list.map((id) => `<label class="person">${av(id)}<div class="n">${who(id)}${tag(id)}</div><input class="num" data-in="x-pay" data-id="${esc(id)}" value="${esc(d.payAmts[id] ?? '')}" placeholder="0" inputmode="decimal" autocomplete="off"></label>`).join('')}`
     : '';
-  const help = { equal: 'Tick who shares this cost.', exact: 'Type how much each person owes.', percent: 'Type each person’s percentage. Must total 100.', shares: 'Type shares, e.g. 2 nights = 2 shares.', adjust: 'Type who owes extra. The rest is split equally.' }[d.method];
+  const help = { equal: 'Tick who shares this cost.', exact: 'Type how much each person owes.', percent: 'Type each person’s percentage. Must total 100.', shares: 'Type shares, e.g. 2 nights = 2 shares.', adjust: 'Type who owes extra. The rest is split equally.', receipt: 'Split by each item on the receipt.' }[d.method];
   const presets = d.method === 'equal' ? `<div class="chips wrap">${S.settings.presets.map((p) => `<button type="button" class="chip" data-act="x-preset" data-id="${esc(p.id)}">${esc(p.name)}</button>`).join('')}
       <button type="button" class="chip" data-act="x-preset-save">+ Save as preset</button></div>` : '';
+  const body = d.method === 'receipt'
+    ? `<div class="card center" style="margin-top:12px"><b>Split by receipt items</b><p class="hint" style="margin:6px 0 12px">Enter items, service charge, and tax, then tap who had each item.</p><div style="display:grid;gap:8px"><button type="button" class="btn" data-act="go" data-to="#/expense/receipt">Edit items (${esc(d.receipt?.items?.length || 0)})</button>${d.receipt?.items?.length ? `<button type="button" class="btn ghost" data-act="go" data-to="#/expense/receipt/assign">Who had what</button>` : ''}</div></div>`
+    : `${presets}${master}${people}<div class="hint" id="split-hint" style="margin-top:14px"></div>`;
   return `<div class="page sheet"><div class="top center"><button type="button" class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Adjust split</h1><button type="button" class="act" data-act="back" ${equal && none ? 'disabled' : ''}>Done</button></div>
     <button type="button" class="boxrow payer-row" data-act="payer-open"><span class="mut">Paid by</span>${payerTrigger}</button>
     ${multi}<div class="hint err" id="pay-hint" style="margin-top:6px"></div>${mathTop ? splitMath : ''}
-    <div class="lbl">Split method</div><div class="seg" role="group" aria-label="Split method">${METHODS.filter(([k]) => k !== 'receipt' || d.receipt).map(([k, label]) => `<button type="button" class="${d.method === k ? 'on' : ''}" aria-pressed="${d.method === k}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
+    <div class="lbl">Split method</div><div class="seg" role="group" aria-label="Split method">${METHODS.map(([k, label]) => `<button type="button" class="${d.method === k ? 'on' : ''}" aria-pressed="${d.method === k}" data-act="x-method" data-m="${k}">${label}</button>`).join('')}</div>
     <div class="hint" style="margin:10px 0 2px">${help}</div>${showSplitMath && !mathTop ? splitMath : ''}
-    ${presets}
-    ${master}${people}<div class="hint" id="split-hint" style="margin-top:14px"></div>
+    ${body}
     ${ui.payerSheet ? vPayerSheet(d) : ''}</div>`;
 }
 function vPayerSheet(d) {
@@ -1264,7 +1298,12 @@ function refreshSplit() {
 // discount, rounding, total, unclear: [lines] }. The Rust core checks it adds up and works out each share
 // (service, tax and discount in proportion to what each person had). Saved on the expense as `receipt`.
 const money = (str, cur) => { const r = parseAmount(String(str ?? ''), CUR[cur] ?? 2); return r.ok ? r.data : null; };
-const emptyReceipt = () => ({ items: [], service: 0, tax: 0, tax_label: '', discount: 0, rounding: 0, total: 0, unclear: [] });
+const emptyReceipt = () => ({ items: [], service: 0, tax: 0, tax_label: '', discount: 0, rounding: 0, total: 0, autoTotal: true, unclear: [] });
+function syncReceiptAutoTotal(r) {
+  if (!r?.autoTotal) return;
+  const cr = receiptCheck(receiptDoc(r));
+  if (cr.ok) r.total = Math.max(0, cr.data.expected_total || 0);
+}
 const receiptDoc = (r) => {
   const clean = cleanReceipt(r);
   if (!clean) return { v: 1, items: [], service: 0, tax: 0, tax_label: '', discount: 0, rounding: 0, total: 0 };
@@ -1290,7 +1329,7 @@ function receiptErr(err, d) {
 function useReceipt(d, parsed) {
   const r = parsed.receipt;
   d.receipt = { ...emptyReceipt(), ...r, items: r.items.map((i) => ({ ...i, id: rItemId(), who: [] })), unclear: parsed.unclear || [],
-    guessed: !!parsed.total_guessed, printedSub: parsed.printed_subtotal ?? null, fixed: parsed.corrected || 0, derived: !!parsed.derived, totalQty: parsed.total_qty ?? null };
+    autoTotal: !!parsed.total_guessed, guessed: !!parsed.total_guessed, printedSub: parsed.printed_subtotal ?? null, fixed: parsed.corrected || 0, derived: !!parsed.derived, totalQty: parsed.total_qty ?? null };
 }
 function rBanner(d) {
   const r = d.receipt, cur = d.currency;
@@ -1314,6 +1353,9 @@ function vReceipt() {
   const res = receiptCheck(receiptDoc(r));
   const c = res.ok ? res.data : null;
   const ok = res.ok && r.items.length && c.diff === 0;
+  const matchBtn = c && r.items.length && c.diff !== 0 && c.expected_total >= 0
+    ? `<button type="button" class="chip" style="margin-top:8px" data-act="r-match-total">Match items total (${fmt(c.expected_total, cur)})</button>`
+    : '';
   const each = (i) => (i.qty > 1 && i.amount % i.qty === 0 ? `${i.qty} × ${fmt(i.amount / i.qty, cur)}` : i.qty > 1 ? `${i.qty} items` : '');
   const items = r.items.map((i, k) => `<button class="ritem" data-act="r-edit" data-i="${k}"><span class="mid"><b>${esc(i.name)}</b>${each(i) ? `<small>${esc(each(i))}</small>` : ''}</span><b>${fmt(i.amount, cur)}</b><span class="mut" aria-hidden="true">✎</span></button>`).join('');
   const unclear = r.unclear.length ? `<div class="unclear"><div class="lbl" style="margin:0 0 6px">Not clear (${r.unclear.length})</div>
@@ -1322,54 +1364,130 @@ function vReceipt() {
   const totals = `<button class="rtot" data-act="r-totals"><span class="edit">Edit</span>${line('Items', c ? c.subtotal : null)}${r.service ? line('Service', r.service) : ''}${r.tax ? line(r.tax_label || 'Tax', r.tax) : ''}
     ${r.discount ? line('Discount', -r.discount) : ''}${r.rounding ? line('Rounding', r.rounding) : ''}${line('Total on receipt', r.total, 'big')}</button>`;
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Check items</h1><span class="mut" style="font-size:13px">1 of 2</span></div>
-    ${rBanner(d)}
+    ${rBanner(d)}${matchBtn}
     <div class="lbl">Items</div>${items}
     <button class="chip" style="margin-top:10px" data-act="r-edit" data-i="-1">+ Add item</button>
     ${unclear}${totals}
     <div class="bottom">${ok ? '' : '<div class="hint">Next turns on when the receipt adds up.</div>'}<button class="btn" data-act="go" data-to="#/expense/receipt/assign" ${ok ? '' : 'disabled'}>Next: who had what</button></div>
     ${ui.rs ? vReceiptSheet() : ''}</div>`;
 }
+const SVC_PRESETS = ['0', '5', '7', '10'];
+const TAX_PRESETS = [['0', ''], ['10', 'PB1 10%'], ['11', 'PPN 11%'], ['12', 'PPN 12%']];
+const normPct = (s) => String(s ?? '').trim().replace(/\s+/g, '');
 function vReceiptSheet() {
-  const s = ui.rs, d = ui.draft;
+  const s = ui.rs, d = ui.draft, cur = d.currency;
   const f = (k, label, ph = '', mode = 'decimal', auto = false) => `<label class="rf"><span>${label}</span><input class="input" id="rs-${k}" data-in="rs" data-k="${k}" value="${esc(s[k] ?? '')}" placeholder="${ph}" inputmode="${mode}" autocomplete="off"${auto ? ' autofocus' : ''}></label>`;
-  let body, title, save;
+  let body, title, btns;
   if (s.k === 'item') {
-    title = s.i >= 0 ? 'Edit item' : 'Add item'; save = 'r-save-item';
+    title = s.i >= 0 ? 'Edit item' : 'Add item';
+    const addAnother = s.i < 0 && s.u < 0 ? '<button type="button" class="btn ghost" data-act="r-save-next">Save &amp; add another</button>' : '';
     body = `${s.raw ? `<div class="unclear" style="margin:0"><small class="mut">Read from receipt</small><code>${esc(s.raw)}</code></div>` : ''}
       <label class="rf"><span>Item name</span><input class="input" id="rs-name" data-in="rs" data-k="name" value="${esc(s.name)}" maxlength="60" autocomplete="off" autofocus></label>
       <div class="rgrid">${f('qty', 'Qty', '1', 'numeric')}${f('unit', 'Price each', '0')}</div>
       ${f('line', 'Line total', '0')}
       <div class="hint" style="text-align:left">Qty × price fills the line total. If the receipt shows a different line total, type it.</div>
       ${s.i >= 0 ? '<button type="button" class="btn danger" data-act="r-del-item">Delete item</button>' : ''}`;
+    btns = `<button type="button" class="btn" data-act="r-save-item">Save</button>${addAnother}`;
   } else {
-    title = 'Service, tax and total'; save = 'r-save-totals';
-    body = `<div class="hint" style="text-align:left">Type an amount, or a % for service and tax (e.g. 5%).</div>
-      <div class="rgrid">${f('service', 'Service', '0 or 5%', 'decimal', true)}${f('tax', esc(s.tax_label || 'Tax'), '0 or 10%')}${f('discount', 'Discount', '0')}${f('rounding', 'Rounding', '0', 'text')}</div>
-      ${f('total', 'Total on receipt', '0')}<div class="hint" id="rs-check" style="text-align:left">${esc(totalsCheck(s, d))}</div>`;
+    title = 'Service, tax and total';
+    const v = totalsValues(s, d);
+    const svcNorm = normPct(s.service), taxNorm = normPct(s.tax);
+    const svcChips = SVC_PRESETS.map((p) => {
+      const on = svcNorm === `${p}%` || (p === '0' && !svcNorm);
+      return `<button type="button" class="chip${on ? ' pri' : ''}" data-act="r-svc-preset" data-pct="${p}" aria-pressed="${on}">${p}%</button>`;
+    }).join('');
+    const taxChips = TAX_PRESETS.map(([p, lbl]) => {
+      const on = taxNorm === `${p}%` || (p === '0' && !taxNorm);
+      return `<button type="button" class="chip${on ? ' pri' : ''}" data-act="r-tax-preset" data-pct="${p}" data-lbl="${esc(lbl)}" aria-pressed="${on}">${lbl || '0%'}</button>`;
+    }).join('');
+    body = `<button type="button" role="switch" aria-checked="${!!s.taxInc}" id="rs-tax-inc" class="rs-switch-row" data-act="r-tax-inc">
+        <div><b>Prices already include tax &amp; service</b><small>Sets extra service and tax to ${fmt(0, cur)}</small></div>
+        <div class="switch${s.taxInc ? ' on' : ''}" aria-hidden="true"></div>
+      </button>
+      <div id="rs-tax-presets" class="rs-group"${s.taxInc ? ' hidden' : ''}>
+        <div class="rs-lbl-row"><label for="rs-service">Service charge (of items)</label><b id="rs-svc-amt">${v.service === null ? 'Check' : fmt(v.service, cur)}</b></div>
+        <div class="rs-chips" role="group" aria-label="Service charge presets">${svcChips}</div>
+        <input class="input" id="rs-service" data-in="rs" data-k="service" value="${esc(s.service ?? '')}" placeholder="e.g. 5%, 7.5%, or 12500" inputmode="text" autocomplete="off">
+        <div class="rs-lbl-row"><label for="rs-tax" id="rs-tax-lbl">${esc(s.tax_label || 'Tax (on items + service)')}</label><b id="rs-tax-amt">${v.tax === null ? 'Check' : fmt(v.tax, cur)}</b></div>
+        <div class="rs-chips" role="group" aria-label="Tax presets">${taxChips}</div>
+        <input class="input" id="rs-tax" data-in="rs" data-k="tax" value="${esc(s.tax ?? '')}" placeholder="e.g. 10% or 18900" inputmode="text" autocomplete="off">
+      </div>
+      <div class="rgrid">${f('discount', 'Discount', '0 or 10%', 'text')}${f('rounding', 'Rounding', '0 or -200', 'text')}</div>
+      ${f('total', 'Total on receipt', '0', 'decimal')}
+      <div class="hint" id="rs-check" role="status" aria-live="polite" style="text-align:left">${esc(totalsCheck(s, d, v))}</div>`;
+    btns = `<button type="button" class="btn" data-act="r-save-totals">Save</button>`;
   }
   return `<dialog id="receipt-sheet" class="psheet form-sheet" data-modal="receipt" closedby="any" aria-labelledby="receipt-sheet-title">
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="top"><h1 id="receipt-sheet-title">${title}</h1><button type="button" class="act" data-act="r-close" style="color:var(--muted)">Cancel</button></div>
-    ${body}<button type="button" class="btn" data-act="${save}">Save</button></dialog>`;
-}
-/** Amount or "n%" of a base; rounding may be negative. */
-function pctOr(str, base, cur, neg = false) {
-  const t = String(str ?? '').trim();
-  if (!t) return 0;
-  if (t.endsWith('%')) { const p = parseFloat(t.replace(',', '.')); return isFinite(p) && p >= 0 ? Math.round((base * p) / 100) : null; }
-  const minus = neg && t.startsWith('-'), v = money(t.replace(/^-/, ''), cur);
-  return v === null ? null : minus ? -v : v;
+    ${body}${btns}</dialog>`;
 }
 function totalsValues(s, d) {
   const cur = d.currency, sub = d.receipt.items.reduce((a, i) => a + i.amount, 0);
-  const service = pctOr(s.service, sub, cur), tax = pctOr(s.tax, sub + (service || 0), cur);
-  return { sub, service, tax, discount: pctOr(s.discount, sub, cur), rounding: pctOr(s.rounding, 0, cur, true), total: money(s.total, cur) };
+  const parseMoney = (x) => money(x, cur);
+  const service = s.taxInc ? 0 : parseReceiptCharge(s.service, sub, { parseMoney });
+  const tax = s.taxInc ? 0 : parseReceiptCharge(s.tax, sub + (service || 0), { parseMoney });
+  const discount = parseReceiptCharge(s.discount, sub, { parseMoney });
+  const rounding = parseReceiptCharge(s.rounding, 0, { parseMoney, allowNeg: true });
+  const rawTotal = String(s.total ?? '').trim();
+  const totalRawEmpty = !rawTotal;
+  return { sub, service, tax, discount, rounding, total: totalRawEmpty ? null : parseMoney(rawTotal), totalRawEmpty };
 }
-function totalsCheck(s, d) {
-  const v = totalsValues(s, d), cur = d.currency;
-  if ([v.service, v.tax, v.discount, v.rounding, v.total].some((x) => x === null)) return 'Check the numbers.';
-  const exp = v.sub + v.service + v.tax - v.discount + v.rounding, diff = v.total - exp;
+function totalsCheck(s, d, v = totalsValues(s, d)) {
+  const cur = d.currency;
+  if ([v.service, v.tax, v.discount, v.rounding].some((x) => x === null) || (!v.totalRawEmpty && v.total === null)) {
+    return 'Check the numbers. Use a % (e.g. 7.5%) or a flat amount.';
+  }
+  const exp = Math.max(0, v.sub + v.service + v.tax - v.discount + v.rounding);
+  const tot = v.totalRawEmpty ? exp : v.total;
+  const diff = tot - exp;
+  if (s.taxInc && diff === 0) {
+    return `Service and tax included in item prices.${v.discount || v.rounding ? ' Discount/rounding applied.' : ''} Total ${fmt(exp, cur)}.`;
+  }
   return diff === 0 ? `Items ${fmt(v.sub, cur)} + service + tax = ${fmt(exp, cur)}. Adds up.` : `Items and charges make ${fmt(exp, cur)}: ${fmt(Math.abs(diff), cur)} ${diff > 0 ? 'missing' : 'too much'}.`;
+}
+function refreshReceiptTotalsSheet() {
+  const s = ui.rs, d = ui.draft;
+  if (!s || s.k !== 'totals' || !d?.receipt) return;
+  const cur = d.currency;
+  const v = totalsValues(s, d);
+  const swBtn = document.getElementById('rs-tax-inc');
+  if (swBtn) {
+    swBtn.setAttribute('aria-checked', String(!!s.taxInc));
+    swBtn.querySelector('.switch')?.classList.toggle('on', !!s.taxInc);
+  }
+  const grp = document.getElementById('rs-tax-presets');
+  if (grp) grp.hidden = !!s.taxInc;
+
+  const svcNorm = normPct(s.service), taxNorm = normPct(s.tax);
+  for (const b of document.querySelectorAll('[data-act="r-svc-preset"]')) {
+    const on = svcNorm === `${b.dataset.pct}%` || (b.dataset.pct === '0' && !svcNorm);
+    b.classList.toggle('pri', on);
+    b.setAttribute('aria-pressed', String(on));
+  }
+  for (const b of document.querySelectorAll('[data-act="r-tax-preset"]')) {
+    const on = taxNorm === `${b.dataset.pct}%` || (b.dataset.pct === '0' && !taxNorm);
+    b.classList.toggle('pri', on);
+    b.setAttribute('aria-pressed', String(on));
+  }
+  const svcAmt = document.getElementById('rs-svc-amt');
+  if (svcAmt) svcAmt.textContent = v.service === null ? 'Check' : fmt(v.service, cur);
+  const taxAmt = document.getElementById('rs-tax-amt');
+  if (taxAmt) taxAmt.textContent = v.tax === null ? 'Check' : fmt(v.tax, cur);
+  const taxLbl = document.getElementById('rs-tax-lbl');
+  if (taxLbl) taxLbl.textContent = s.tax_label || 'Tax (on items + service)';
+
+  const badCharges = [v.service, v.tax, v.discount, v.rounding].some((x) => x === null);
+  if (!s.totalEdited && !badCharges) {
+    const exp = Math.max(0, v.sub + v.service + v.tax - v.discount + v.rounding);
+    s.total = exp ? toInput(exp, cur) : '';
+    const totEl = document.getElementById('rs-total');
+    if (totEl) totEl.value = s.total;
+    v.total = exp;
+    v.totalRawEmpty = !s.total;
+  }
+  const chk = document.getElementById('rs-check');
+  if (chk) chk.textContent = totalsCheck(s, d, v);
 }
 function vReceiptAssign() {
   const d = ui.draft, r = d.receipt, cur = d.currency, m = draftMembers(d);
@@ -1386,12 +1504,15 @@ function vReceiptAssign() {
   }).join('');
   const s = receiptSplit(receiptDoc(r));
   const missing = items.filter((i) => !Array.isArray(i.who) || !i.who.length).length;
+  const assignBar = items.length
+    ? `<div class="rassign-bar"><span class="mut" style="font-size:12.5px">${missing ? `${missing} ${missing === 1 ? 'item' : 'items'} unassigned` : 'All items assigned'}</span><button type="button" class="chip pri" data-act="r-assign-rem"${missing ? '' : ' disabled'}>Split remaining equally</button></div>`
+    : '';
   const sums = s.ok ? `<div class="rsums">${s.data.map((a) => `<span>${short(a.id)}<b>${fmt(a.amount, cur)}</b></span>`).join('')}</div>
       <div class="hint" style="text-align:left">Service and tax are shared in proportion to what each person had.</div>`
     : `<div class="hint err">${missing ? `${missing} item${missing === 1 ? ' has' : 's have'} nobody yet.` : esc(receiptErr(s.error, d))}</div>`;
   return `<div class="page sheet"><div class="top center"><button class="icon-btn" data-act="back" aria-label="Back">${I.back}</button><h1>Who had what</h1><span class="mut" style="font-size:13px">2 of 2</span></div>
     <div class="hint" style="text-align:left;margin-top:4px">Tap names on each item. Tick more than one to share it equally.</div>
-    ${rows}<div style="height:150px"></div>
+    ${assignBar}${rows}<div style="height:150px"></div>
     <div class="bottom rbottom">${sums}<button class="btn" data-act="r-use" ${s.ok ? '' : 'disabled'}>Use this split</button></div></div>`;
 }
 function vScanSheet() {
@@ -1721,6 +1842,7 @@ function vFriends() {
     ? `<details class="settled-box" id="settled-friends"${settledOpen ? ' open' : ''}><summary class="settled-sum">Settled friends (${settled.length})</summary><div>${settledRows}</div></details>` : '';
   const hasAny = fs.length > 0;
   return `<div class="page"><div class="top"><h1>Friends</h1></div>
+    ${syncPillHtml()}
     ${anyErr ? '<div class="banner warn">Some group balances could not be calculated.</div>' : ''}
     ${hasAny ? `${activeRows}${settledDrawer}` : `<div class="empty"><b>No friends yet</b>Friends appear here, with their own name, once they join one of your groups.</div>`}
     ${hasAny ? '<p class="hint" style="margin-top:14px">Everyone who joined a group with you. Pending invites show only inside their group.</p>' : ''}
@@ -1838,7 +1960,7 @@ function vActivity() {
   }).join('');
   const body = !feed.length ? `<div class="empty"><b>Nothing yet</b>Changes you make will show up here.</div>`
     : rows || `<div class="empty"><b>No activity matches this filter</b>Try switching back to All or clearing the group filter.<div style="margin-top:14px"><button type="button" class="chip" data-act="af-clear">Clear filter</button></div></div>`;
-  return `<div class="page"><div class="top"><h1>Recent activity</h1>${filterBtn}</div>${activeBar}${body}${sheet}</div>${tabs('activity')}`;
+  return `<div class="page"><div class="top"><h1>Recent activity</h1>${filterBtn}</div>${syncPillHtml()}${activeBar}${body}${sheet}</div>${tabs('activity')}`;
 }
 function vAccount() {
   const light = S.settings.theme === 'light';
@@ -1846,8 +1968,15 @@ function vAccount() {
   const catCount = S.settings.categories.length;
   const pi = cleanPayInfo(S.settings.payInfo);
   const piSub = pi.text.trim() ? (pi.autoRemind ? 'Included in Remind messages' : 'Saved on this phone') : 'Not set yet';
+  const provs = userProviders();
+  const hasGoogle = provs.includes('google.com');
+  const hasPw = provs.includes('password');
+  const provLabel = hasGoogle && hasPw ? ' · Google · Password' : hasGoogle ? ' · Google' : hasPw ? ' · Email & password' : '';
+  const linkRow = hasGoogle
+    ? `<div class="setrow"><div><b>Google account</b><small>Linked. You can sign in with 1 tap${hasPw ? ' or password' : ''}.</small></div><span class="pos" style="font-size:13px;font-weight:700">Linked</span></div>`
+    : `<div class="setrow"><div><b>Link Google account</b><small>Sign in with 1 tap next time, keep all groups</small></div><button type="button" class="chip pri" data-act="link-google" ${ui.linkBusy ? 'disabled' : ''}>${ui.linkBusy ? 'Linking…' : 'Link'}</button></div>`;
   return `<div class="page"><div class="top"><h1>Account</h1></div>
-    ${verifyBanner()}
+    ${syncPillHtml()}${verifyBanner()}
     <div class="card"><div class="head">${av(S.me, 'lg')}<div style="flex:1"><label class="mut" for="me-name-input" style="font-size:12px">Your name</label><input id="me-name-input" class="input" data-in="me-name" value="${esc(person(S.me).name)}" maxlength="30"></div></div></div>
     <div class="lbl">Preferences</div>
     <button type="button" role="switch" aria-checked="${light}" class="setrow" data-act="toggle-theme"><div><b>Light theme</b><small>Switch between dark and light</small></div><div class="switch ${light ? 'on' : ''}" aria-hidden="true"></div></button>
@@ -1857,7 +1986,8 @@ function vAccount() {
     <button type="button" class="setrow" data-act="go" data-to="#/account/presets"><div><b>People presets</b><small>${S.settings.presets.length ? `${S.settings.presets.length} saved` : 'Save one from “Adjust split”'}</small></div><span class="mut">›</span></button>
     <button type="button" class="setrow" data-act="go" data-to="#/account/payinfo"><div><b>Payment details</b><small>${esc(piSub)}</small></div><span class="mut">›</span></button>
     <div class="lbl">Account</div>
-    <div class="setrow"><div><b>Logged in</b><small>${esc(sync.user?.email || '')}${sync.user?.provider === 'google.com' ? ' · Google' : ''}${sync.error ? ` · <span class="neg">${esc(syncErrorText(sync.error))}</span>` : ''}</small></div><button type="button" class="chip" data-act="sign-out">Log out</button></div>
+    <div class="setrow"><div><b>Logged in</b><small>${esc(sync.user?.email || '')}${provLabel}${sync.error ? ` · <span class="neg">${esc(syncErrorText(sync.error))}</span>` : ''}</small></div><button type="button" class="chip" data-act="sign-out">Log out</button></div>
+    ${linkRow}
     <div class="lbl">Security</div>
     <button type="button" class="setrow" data-act="go" data-to="#/account/lock"><div><b>App lock</b><small>${S.settings.lock ? `On${S.settings.lock.bio ? ', with fingerprint' : ''}` : 'Off'}</small></div><span class="mut">›</span></button>
     <div class="lbl">Your data</div>
@@ -1888,7 +2018,7 @@ function vPayInfo() {
     <label class="lbl" for="payinfo-text">Your bank or e-wallet details</label>
     <textarea id="payinfo-text" class="input payinfo-ta" data-in="payinfo-text" maxlength="240" rows="3" placeholder="Bank name, account number, or e-wallet">${esc(pi.text)}</textarea>
     <div class="wb-meta${len >= 220 ? ' warn' : ''}" id="payinfo-meta"><span>Saved automatically on this phone.</span><span id="payinfo-count">${len} / 240</span></div>
-    <button type="button" role="switch" aria-checked="${pi.autoRemind}" class="setrow" style="margin-top:8px" data-act="payinfo-toggle"><div><b>Include in Remind messages</b><small>Only added when someone owes you</small></div><div class="switch ${pi.autoRemind ? 'on' : ''}" aria-hidden="true"></div></button>
+    <button type="button" role="switch" aria-checked="${pi.autoRemind}" class="setrow" style="margin-top:8px" data-act="payinfo-toggle"><div><b>Include in Remind messages</b><small>Only added when someone owes you (Remind &amp; recap picture)</small></div><div class="switch ${pi.autoRemind ? 'on' : ''}" aria-hidden="true"></div></button>
     <div class="lbl">WhatsApp preview</div>
     <div id="payinfo-preview" class="card payinfo-preview">${esc(payInfoPreviewText(pi))}</div>
     <button type="button" class="btn ghost" style="margin-top:14px" data-act="payinfo-copy">Copy details</button>
@@ -1997,6 +2127,24 @@ function dismissModal() {
   if (!ui.modal) return;
   settleModal(ui.modal.kind === 'prompt' ? null : false);
 }
+function vQrSheet() {
+  const g = group(ui.qrSheet);
+  if (!g) return '';
+  const link = groupLink(g);
+  let qrHtml;
+  try {
+    qrHtml = `<div class="qr-box">${qrSvg(link, { quiet: 4, dark: '#0E0F11', light: '#FFFFFF', label: `QR code to join ${groupTitle(g)}` })}</div>
+      <div class="hint" style="margin:0">Scan with phone camera to join</div>`;
+  } catch {
+    qrHtml = `<div class="banner warn" style="margin:0">This link is too long for a QR code. Use Share link instead.</div>`;
+  }
+  return `<dialog id="qr-sheet" class="psheet form-sheet" data-modal="qr" closedby="any" aria-labelledby="qr-sheet-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="top"><h1 id="qr-sheet-title">${esc(groupTitle(g))}</h1><button type="button" class="act" data-act="qr-close" style="color:var(--muted)">Close</button></div>
+    ${qrHtml}
+    <div class="qr-acts"><button type="button" class="btn ghost" data-act="qr-copy" data-gid="${esc(g.id)}">Copy link</button><button type="button" class="btn" data-act="send-invite" data-gid="${esc(g.id)}" autofocus>Share link</button></div>
+  </dialog>`;
+}
 function mountModal() {
   const dlg = $app.querySelector('dialog[data-modal]');
   if (!dlg || dlg.open) return;
@@ -2007,6 +2155,7 @@ function mountModal() {
       || (kind === 'gmore' && ui.gSheet === 'more') || (kind === 'gfilter' && ui.gSheet === 'filter')
       || (kind === 'afilter' && ui.gSheet === 'afilter') || (kind === 'sfilter' && ui.gSheet === 'sfilter')
       || (kind === 'scan' && ui.scanSheet) || (kind === 'receipt' && ui.rs) || (kind === 'pin-off' && ui.pinOff)
+      || (kind === 'qr' && ui.qrSheet)
       || (kind === 'confirm' && ui.modal?.kind === 'confirm') || (kind === 'prompt' && ui.modal?.kind === 'prompt')
       || (kind === 'viewer' && ui.viewer);
     if (!open) return;
@@ -2019,6 +2168,7 @@ function mountModal() {
     else if (kind === 'scan') ui.scanSheet = false;
     else if (kind === 'receipt') ui.rs = null;
     else if (kind === 'pin-off') ui.pinOff = null;
+    else if (kind === 'qr') ui.qrSheet = null;
     else if (kind === 'viewer') ui.viewer = null;
     else if (kind === 'confirm' || kind === 'prompt') { dismissModal(); return; }
     render();
@@ -2108,6 +2258,7 @@ function render() {
         <button type="button" data-act="viewer-share">Share</button></div>
       <span>${n > 1 ? 'Use ← / → keys, swipe, or press Esc to close' : 'Press Esc or tap × to close'}</span></dialog>`;
   }
+  if (ui.qrSheet && group(ui.qrSheet)) html += vQrSheet();
   html += vModal();
   $app.innerHTML = html;
   mountModal();
@@ -2143,7 +2294,7 @@ window.addEventListener('hashchange', (ev) => {
     const staleModal = ui.modal;
     ui.modal = null;
     if (staleModal) staleModal.resolve(staleModal.kind === 'prompt' ? null : false);
-    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null; ui.gSheet = null; ui.mathTarget = null;
+    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null; ui.gSheet = null; ui.qrSheet = null; ui.mathTarget = null;
     if (!/\/add$/.test(location.hash)) ui.amQ = '';
     if (!invitedHash()) ui.join = null;
     if (ui.draft?.id && /^#\/(expense|payment)\/view$/.test(location.hash)) {
@@ -2301,7 +2452,33 @@ function resetUiTransient() {
   const stale = ui.modal;
   ui.modal = null;
   if (stale) stale.resolve(stale.kind === 'prompt' ? null : false);
-  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, totAll: { period: 'month', cur: '', sel: 5, conv: false }, conv: {}, gf: {}, gSheet: null, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, payInfoTimer: null, payInfoCopyTimer: null, nameTimer: null, lastCopyMsg: '', locked: false, pinBusy: false, auth: freshAuthState(), gateSet: false, gateInAppInit: false, verify: '', obBusy: false, obName: '', obInitFor: '', obErr: '', expectGroup: null, authFailed: false });
+  Object.assign(ui, { draft: null, viewer: null, rs: null, scanSheet: false, payerSheet: false, personSheet: null, pinOff: null, scan: null, join: null, q: '', amQ: '', tot: {}, totAll: { period: 'month', cur: '', sel: 5, conv: false }, conv: {}, gf: {}, gSheet: null, qrSheet: null, linkBusy: false, af: { mode: 'all', gid: '' }, settledOpen: false, sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, payInfoTimer: null, payInfoCopyTimer: null, nameTimer: null, lastCopyMsg: '', locked: false, pinBusy: false, auth: freshAuthState(), gateSet: false, gateInAppInit: false, verify: '', obBusy: false, obName: '', obInitFor: '', obErr: '', expectGroup: null, authFailed: false });
+}
+function saveReceiptItem(keepOpen) {
+  const d = ui.draft, s = ui.rs;
+  if (!d?.receipt || !s) return;
+  const cur = d.currency, name = s.name.trim().slice(0, 60);
+  if (!name) return toast('Type the item name.');
+  const qty = Math.max(1, Math.min(999, parseInt(s.qty, 10) || 1));
+  const amount = s.lineTyped ? money(s.line, cur) : (money(s.unit, cur) ?? null) !== null ? qty * money(s.unit, cur) : money(s.line, cur);
+  if (amount === null) return toast('Type the price.');
+  const items = d.receipt.items;
+  if (s.i >= 0) Object.assign(items[s.i], { name, qty, amount });
+  else {
+    if (items.length >= 200) return toast('A receipt can have at most 200 items.');
+    items.push({ id: rItemId(), name, qty, amount, who: [] });
+  }
+  if (s.u >= 0) d.receipt.unclear.splice(s.u, 1);
+  syncReceiptAutoTotal(d.receipt);
+  if (keepOpen) {
+    ui.rs = { k: 'item', i: -1, u: -1, raw: '', name: '', qty: '1', unit: '', line: '', lineTyped: false };
+    render();
+    toast('Item added');
+    document.getElementById('rs-name')?.focus();
+  } else {
+    ui.rs = null;
+    render();
+  }
 }
 /** Someone logged in: their own (empty or saved) view on this phone. */
 function onAccount(uid) {
@@ -2479,36 +2656,64 @@ const actions = {
   },
   'r-close': () => { ui.rs = null; render(); },
   'r-drop': (ds) => { ui.draft.receipt.unclear.splice(+ds.u, 1); render(); },
-  'r-save-item': () => {
-    const d = ui.draft, s = ui.rs, cur = d.currency, name = s.name.trim().slice(0, 60);
-    if (!name) return toast('Type the item name.');
-    const qty = Math.max(1, Math.min(999, parseInt(s.qty, 10) || 1));
-    const amount = s.lineTyped ? money(s.line, cur) : (money(s.unit, cur) ?? null) !== null ? qty * money(s.unit, cur) : money(s.line, cur);
-    if (amount === null) return toast('Type the price.');
-    const items = d.receipt.items;
-    if (s.i >= 0) Object.assign(items[s.i], { name, qty, amount });
-    else {
-      if (items.length >= 200) return toast('A receipt can have at most 200 items.');
-      items.push({ id: rItemId(), name, qty, amount, who: [] });
-    }
-    if (s.u >= 0) d.receipt.unclear.splice(s.u, 1);
-    if (!d.receipt.total) {
-      const cr = receiptCheck(receiptDoc(d.receipt));
-      if (cr.ok) d.receipt.total = Math.max(0, cr.data.expected_total || 0);
-    }
-    ui.rs = null; render();
+  'r-save-item': () => saveReceiptItem(false),
+  'r-save-next': () => saveReceiptItem(true),
+  'r-match-total': () => {
+    const r = ui.draft?.receipt;
+    if (!r) return;
+    const cr = receiptCheck(receiptDoc(r));
+    if (!cr.ok) return toast(cr.error || 'Could not match total.');
+    r.total = Math.max(0, cr.data.expected_total || 0);
+    r.guessed = false; r.printedSub = null; r.autoTotal = false;
+    render();
+    toast('Total updated');
   },
-  'r-del-item': () => { const d = ui.draft; d.receipt.items.splice(ui.rs.i, 1); ui.rs = null; render(); },
+  'r-del-item': () => { const d = ui.draft; d.receipt.items.splice(ui.rs.i, 1); syncReceiptAutoTotal(d.receipt); ui.rs = null; render(); },
   'r-totals': () => {
     const r = ui.draft.receipt, cur = ui.draft.currency, v = (x) => (x ? toInput(x, cur) : '');
-    ui.rs = { k: 'totals', service: v(r.service), tax: v(r.tax), tax_label: r.tax_label, discount: v(r.discount), rounding: r.rounding ? `${r.rounding < 0 ? '-' : ''}${toInput(Math.abs(r.rounding), cur)}` : '', total: v(r.total) };
+    const cr = receiptCheck(receiptDoc(r));
+    ui.rs = {
+      k: 'totals', taxInc: false,
+      totalEdited: Boolean(r.total && cr.ok && r.total !== cr.data.expected_total),
+      service: v(r.service), tax: v(r.tax), tax_label: r.tax_label || '', discount: v(r.discount),
+      rounding: r.rounding ? `${r.rounding < 0 ? '-' : ''}${toInput(Math.abs(r.rounding), cur)}` : '',
+      total: v(r.total),
+    };
     render();
   },
+  'r-tax-inc': () => {
+    if (!ui.rs || ui.rs.k !== 'totals') return;
+    ui.rs.taxInc = !ui.rs.taxInc;
+    refreshReceiptTotalsSheet();
+  },
+  'r-svc-preset': (ds) => {
+    if (!ui.rs || ui.rs.k !== 'totals') return;
+    ui.rs.service = `${ds.pct}%`;
+    const inp = document.getElementById('rs-service');
+    if (inp) inp.value = ui.rs.service;
+    refreshReceiptTotalsSheet();
+  },
+  'r-tax-preset': (ds) => {
+    if (!ui.rs || ui.rs.k !== 'totals') return;
+    ui.rs.tax = `${ds.pct}%`;
+    ui.rs.tax_label = ds.lbl || '';
+    const inp = document.getElementById('rs-tax');
+    if (inp) inp.value = ui.rs.tax;
+    refreshReceiptTotalsSheet();
+  },
   'r-save-totals': () => {
-    const d = ui.draft, v = totalsValues(ui.rs, d);
-    if ([v.service, v.tax, v.discount, v.rounding].some((x) => x === null)) return toast('Check the numbers.');
+    const d = ui.draft, s = ui.rs, v = totalsValues(s, d);
+    if ([v.service, v.tax, v.discount, v.rounding].some((x) => x === null) || (!v.totalRawEmpty && v.total === null)) {
+      return toast('Check the numbers.');
+    }
     const exp = v.sub + v.service + v.tax - v.discount + v.rounding;
-    Object.assign(d.receipt, { service: v.service, tax: v.tax, discount: v.discount, rounding: v.rounding, total: v.total ?? Math.max(0, exp), guessed: false, printedSub: null, derived: false });
+    Object.assign(d.receipt, {
+      service: v.service, tax: v.tax, tax_label: s.taxInc ? '' : String(s.tax_label || '').trim().slice(0, 40),
+      discount: v.discount, rounding: v.rounding,
+      total: v.totalRawEmpty ? Math.max(0, exp) : v.total,
+      autoTotal: !s.totalEdited && !d.receipt.printedSub,
+      guessed: false, printedSub: null, derived: false,
+    });
     ui.rs = null; render();
   },
   'r-who': (ds) => {
@@ -2520,6 +2725,16 @@ const actions = {
     const d = ui.draft, it = d.receipt.items[+ds.i], m = draftMembers(d);
     it.who = m.every((id) => it.who.includes(id)) ? [] : [...m];
     render();
+  },
+  'r-assign-rem': () => {
+    const d = ui.draft, m = draftMembers(d);
+    let filled = 0;
+    for (const it of d.receipt?.items || []) {
+      if (!Array.isArray(it.who) || !it.who.length) { it.who = [...m]; filled++; }
+    }
+    if (!filled) return;
+    render();
+    toast('Remaining items split equally');
   },
   'r-use': () => {
     const d = ui.draft;
@@ -2562,7 +2777,13 @@ const actions = {
     ui.personSheet = null;
     render();
   },
-  'x-method': (d) => { const x = ui.draft; x.method = d.m; x.vals = {}; if (d.m === 'shares') draftMembers(x).forEach((id) => { x.vals[id] = '1'; }); render(); },
+  'x-method': (d) => {
+    const x = ui.draft;
+    x.method = d.m; x.vals = {};
+    if (d.m === 'shares') draftMembers(x).forEach((id) => { x.vals[id] = '1'; });
+    if (d.m === 'receipt') { x.receipt ||= emptyReceipt(); history.replaceState(null, '', '#/expense/receipt'); render(); return; }
+    render();
+  },
   'x-inc': (d) => { const x = ui.draft; x.inc[d.id] = x.inc[d.id] === false; render(); },
   // Select all / Deselect all: when everyone is ticked it clears the list, otherwise it ticks everyone.
   'x-all': () => {
@@ -2723,11 +2944,46 @@ const actions = {
     shareText(summaryText(g, res.data));
   },
   'share-image': async (d) => {
+    if (ui.gSheet) { ui.gSheet = null; render(); }
     const g = group(d.gid);
+    if (!g) return;
     const res = groupBalResult(g);
     if (!res.ok) return toast('Balances could not be calculated: ' + res.error);
     const lines = summaryLines(res.data).map(({ d: x, cur }) => ({ text: `${person(x.from).name} owes ${person(x.to).name}`, amount: fmt(x.amount, cur), tone: x.to === S.me ? 'pos' : x.from === S.me ? 'neg' : '' }));
-    const blob = await summaryImage(groupTitle(g), `Who owes whom · ${new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}`, lines);
+    const exps = S.expenses.filter((e) => e.groupId === g.id && !e.deleted);
+    const curs = [...new Set(exps.map((e) => e.currency))];
+    let stats = [], categories = [], curNote = '';
+    if (exps.length) {
+      let finalCur = curs[0], convFn = null;
+      if (curs.length > 1) {
+        const fxState = totalsFx(curs, true);
+        if (fxState.showConv) { finalCur = fxState.target; convFn = fxState.convFn; }
+        else {
+          const counts = Object.create(null);
+          for (const e of exps) counts[e.currency] = (counts[e.currency] || 0) + 1;
+          finalCur = curs.includes(S.settings.currency) ? S.settings.currency : curs.sort((a, b) => counts[b] - counts[a])[0];
+          curNote = ` · ${safeCur(finalCur)} totals`;
+        }
+      }
+      const scope = convFn ? exps : exps.filter((e) => e.currency === finalCur);
+      const summary = totalsBreakdown(scope, { me: S.me, currency: finalCur, convFn });
+      if (summary.ok) {
+        stats = [
+          { label: 'Total spent', value: fmt(summary.spent, finalCur) },
+          { label: 'Items', value: String(summary.count) },
+          { label: 'People', value: String(g.memberIds.length) },
+        ];
+        const catMax = Math.max(1, summary.byCat[0]?.[1] || 1);
+        categories = summary.byCat.slice(0, 3).map(([c, v]) => ({
+          label: `${c} ${catName(c)}`,
+          amount: fmt(v, finalCur),
+          ratio: Math.max(0.04, Math.max(0, v) / catMax),
+        }));
+      }
+    }
+    const payInfo = recapPayInfo({ bal: res.data, me: S.me, payInfo: S.settings.payInfo });
+    const subtitle = `Trip recap · ${new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}${curNote}`;
+    const blob = await summaryImage(groupTitle(g), subtitle, lines, { stats, categories, payInfo });
     const r = await shareFile(blob, `split-pay-${fileSafe(groupTitle(g))}.png`, 'image/png');
     if (r === 'downloaded') toast('Picture saved to Downloads');
   },
@@ -3042,7 +3298,44 @@ const actions = {
   },
   'send-invite': (d) => {
     const g = group(d.gid);
+    if (!g) return;
     shareText(`Join “${g.name}” on Split Pay, so we can all add expenses: ${groupLink(g)}`);
+  },
+  'qr-open': (d) => {
+    if (!d.gid || !group(d.gid)) return;
+    ui.gSheet = null;
+    ui.qrSheet = d.gid;
+    render();
+  },
+  'qr-close': () => { ui.qrSheet = null; render(); },
+  'qr-copy': async (d) => {
+    const g = group(d.gid);
+    if (!g) return;
+    try {
+      await navigator.clipboard.writeText(groupLink(g));
+      toast('Invite link copied.');
+    } catch {
+      toast('Could not copy on this device.');
+    }
+  },
+  'link-google': async () => {
+    if (ui.linkBusy || !sync.user) return;
+    if (navigator.onLine === false) return toast('No internet connection.');
+    ui.linkBusy = true;
+    render();
+    try {
+      await linkWithGoogle();
+      toast('Google account linked');
+    } catch (e) {
+      const code = e?.code || String(e);
+      if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        sync.error = '';
+        toast(syncErrorText(code));
+      }
+    } finally {
+      ui.linkBusy = false;
+      render();
+    }
   },
   'join-go': async () => {
     const j = ui.join;
@@ -3305,7 +3598,16 @@ const inputs = {
         s.line = toInput(Math.max(1, parseInt(s.qty, 10) || 1) * money(s.unit, cur), cur);
         const el = document.getElementById('rs-line'); if (el) el.value = s.line;
       }
-    } else { const el = document.getElementById('rs-check'); if (el) el.textContent = totalsCheck(s, ui.draft); }
+    } else {
+      if (ds.k === 'tax') {
+        const norm = normPct(v);
+        const hit = TAX_PRESETS.find(([p]) => norm === `${p}%`);
+        s.tax_label = hit ? hit[1] : '';
+      } else if (ds.k === 'total') {
+        s.totalEdited = true;
+      }
+      refreshReceiptTotalsSheet();
+    }
   },
 };
 document.addEventListener('submit', (e) => {
@@ -3368,6 +3670,7 @@ document.addEventListener('keydown', (e) => {
     initSync({
       getS: () => S, setView, onUser: onAccount,
       onRemoteSignOut: () => { resetUiTransient(); S = null; legacy = null; location.reload(); },
+      onSyncStatus: refreshSyncPill,
       saveQuiet, rerender: (soft) => (soft ? softRender() : render()), toast, log, nm,
     });
     render(); // this phone's copy, or "Split Pay" while the log-in check runs
