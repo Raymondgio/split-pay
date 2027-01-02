@@ -7,11 +7,11 @@ import { groupPeople, photoList, photoCutoff, photoExpired, MAX_PHOTOS, expenseI
   esc, photoSrc, safeCur, viewState, REPEAT_KINDS, parseIsoDate, expandRepeats, sumFor, csvCell, isSafePhotoData,
   friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults,
   totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo, isInAppBrowser, suggestDisplayName,
-  syncBannerState, parseReceiptCharge, recapPayInfo } from './model.js';
+  syncBannerState, parseReceiptCharge, recapPayInfo, fullReceiptQuad, clampQuadCorner, rotateQuadCW } from './model.js';
 import { qrSvg } from './qr.js';
 
 // Constants
-const APP_VERSION = '2.6.0';
+const APP_VERSION = '2.6.1';
 const CUR = { IDR: 0, SGD: 2, MYR: 2, THB: 2, CNY: 2, JPY: 0 };
 const BASE = 'IDR'; // exchange rates are typed as "1 X = ? IDR"
 const TYPES = { Trip: '🏝️', Home: '🏠', Couple: '💞', Other: '👥' };
@@ -48,7 +48,7 @@ let S = null;
 let legacy = null; // 1.x data found on this phone (fresh start in 2.0; kept so it can be downloaded)
 const ui = { draft: null, locked: false, hiddenAt: 0, viewer: null, q: '', tot: {}, totAll: { period: 'month', cur: '', sel: 5, conv: false }, conv: {},
   auth: freshAuthState(), gateSet: false, gateInAppInit: false, obBusy: false, obName: '', obInitFor: '', obErr: '', authFailed: false, nameTimer: null,
-  join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null,
+  join: null, amQ: '', verify: '', pinBusy: false, payerSheet: false, personSheet: null, pinOff: null, modal: null, crop: null,
   gf: {}, gSheet: null, qrSheet: null, linkBusy: false, af: { mode: 'all', gid: '' }, settledOpen: false,
   sf: { kind: 'all', gid: '', cat: '' }, settledFriendsOpen: false, actVisit: false, actPrevSeen: '', searchSkipFocus: false, searchForceFocus: false, mathTarget: null, payInfoTimer: null };
 const $app = document.getElementById('app');
@@ -1128,7 +1128,7 @@ function vExpense() {
     ${photoStrip(d)}
     ${d.id ? `<button type="button" class="btn danger" style="margin-top:26px" data-act="delete-expense">Delete expense</button>` : ''}
     <div class="bottom"><button type="button" class="btn" data-act="save-expense">Save expense</button></div>
-    ${ui.scan ? vScanning() : ui.scanSheet ? vScanSheet() : ui.payerSheet ? vPayerSheet(d) : ''}</div>`;
+    ${ui.scan ? vScanning() : ui.crop ? vCropSheet() : ui.scanSheet ? vScanSheet() : ui.payerSheet ? vPayerSheet(d) : ''}</div>`;
 }
 /** The editable draft for an existing expense (shared by Edit and the receipt screens). */
 function expenseDraft(e) {
@@ -1524,22 +1524,200 @@ function vScanSheet() {
     <button type="button" class="srow" data-act="r-type">⌨️ Type the items instead</button>
     <div class="hint" style="text-align:left">Read on this phone: the photo is not sent anywhere. The first scan downloads the reader once (about 5 MB, Wi-Fi recommended). Works offline after that.</div></dialog>`;
 }
+const CROP_CORNERS = ['Top left', 'Top right', 'Bottom right', 'Bottom left'];
+function closeCrop() {
+  if (ui.crop?.url) { try { URL.revokeObjectURL(ui.crop.url); } catch {} }
+  ui.crop = null;
+}
+function announceCrop(msg) {
+  const el = document.getElementById('crop-live');
+  if (!el) return;
+  el.textContent = '';
+  setTimeout(() => { if (el.isConnected) el.textContent = msg; }, 10);
+}
+function vCropSheet() {
+  const c = ui.crop;
+  if (!c) return '';
+  const stage = c.loading
+    ? `<div class="hint" style="margin:auto">Loading photo…</div>`
+    : `<div id="crop-stage" class="crop-stage">
+        <canvas id="crop-canvas"></canvas>
+        <svg class="crop-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">
+          <path id="crop-mask" fill="rgba(0,0,0,0.52)" fill-rule="evenodd" d=""></path>
+          <polygon id="crop-poly" fill="none" stroke="var(--accent)" stroke-width="6" vector-effect="non-scaling-stroke"></polygon>
+          <line id="crop-g1" stroke="var(--accent)" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 6" vector-effect="non-scaling-stroke"></line>
+          <line id="crop-g2" stroke="var(--accent)" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 6" vector-effect="non-scaling-stroke"></line>
+        </svg>
+        ${CROP_CORNERS.map((lbl, i) => `<button type="button" class="crop-handle" data-corner="${i}" aria-label="${lbl} corner. Drag or use arrow keys to adjust."><span class="crop-ring" aria-hidden="true"></span></button>`).join('')}
+      </div>`;
+  return `<dialog id="crop-sheet" class="crop-sheet" data-modal="crop" closedby="any" aria-labelledby="crop-sheet-title">
+    <div class="top"><button type="button" class="act" data-act="crop-cancel" style="color:var(--muted)">Cancel</button><h1 id="crop-sheet-title">Adjust receipt</h1><button type="button" class="act" data-act="crop-reset"${c.loading ? ' disabled' : ''}>Reset</button></div>
+    <div id="crop-stage-wrap" class="crop-stage-wrap">${stage}</div>
+    <div class="crop-meta"><span id="crop-hint">${esc(c.hint)}</span><span id="crop-rot">${c.rotation}°</span></div>
+    <div class="crop-tools" role="group" aria-label="Receipt framing tools">
+      <button type="button" class="chip" data-act="crop-rotate"${c.loading ? ' disabled' : ''}>Rotate 90°</button>
+      <button type="button" class="chip" data-act="crop-auto"${c.loading ? ' disabled' : ''}>Auto</button>
+      <button type="button" class="chip" data-act="crop-full"${c.loading ? ' disabled' : ''}>Full</button>
+    </div>
+    <button type="button" class="btn" data-act="crop-scan"${c.loading ? ' disabled' : ''} autofocus>Scan receipt</button>
+    <div id="crop-live" class="visually-hidden" aria-live="polite"></div>
+  </dialog>`;
+}
+function drawCropCanvas() {
+  const c = ui.crop;
+  const wrap = document.getElementById('crop-stage-wrap');
+  const stage = document.getElementById('crop-stage');
+  const canvas = document.getElementById('crop-canvas');
+  if (!c?.img || !wrap || !stage || !canvas) return;
+  const rot = ((c.rotation % 360) + 360) % 360;
+  const swapped = rot === 90 || rot === 270;
+  const rawW = swapped ? c.img.height : c.img.width;
+  const rawH = swapped ? c.img.width : c.img.height;
+  const prevScale = Math.min(1, 960 / Math.max(1, rawW, rawH));
+  canvas.width = Math.max(1, Math.round(rawW * prevScale));
+  canvas.height = Math.max(1, Math.round(rawH * prevScale));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((rot * Math.PI) / 180);
+  const dw = c.img.width * prevScale, dh = c.img.height * prevScale;
+  ctx.drawImage(c.img, -dw / 2, -dh / 2, dw, dh);
+  ctx.restore();
+  const availW = Math.max(120, wrap.clientWidth - 44);
+  const availH = Math.max(120, wrap.clientHeight - 44);
+  const fit = Math.min(availW / canvas.width, availH / canvas.height);
+  stage.style.width = `${Math.max(80, Math.floor(canvas.width * fit))}px`;
+  stage.style.height = `${Math.max(80, Math.floor(canvas.height * fit))}px`;
+}
+function syncCropOverlay() {
+  const c = ui.crop;
+  const stage = document.getElementById('crop-stage');
+  if (!c || !stage) return;
+  const q = c.corners;
+  const poly = document.getElementById('crop-poly');
+  const mask = document.getElementById('crop-mask');
+  const g1 = document.getElementById('crop-g1');
+  const g2 = document.getElementById('crop-g2');
+  const fmtPt = (p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`;
+  if (poly) poly.setAttribute('points', q.map(fmtPt).join(' '));
+  if (mask) mask.setAttribute('d', `M0,0 H1000 V1000 H0 Z M${fmtPt(q[0])} L${fmtPt(q[1])} L${fmtPt(q[2])} L${fmtPt(q[3])} Z`);
+  const lerp = (a, b, t) => ({ x: (a.x + (b.x - a.x) * t) * 1000, y: (a.y + (b.y - a.y) * t) * 1000 });
+  if (g1) {
+    const l = lerp(q[0], q[3], 1 / 3), r = lerp(q[1], q[2], 1 / 3);
+    g1.setAttribute('x1', l.x); g1.setAttribute('y1', l.y); g1.setAttribute('x2', r.x); g1.setAttribute('y2', r.y);
+  }
+  if (g2) {
+    const l = lerp(q[0], q[3], 2 / 3), r = lerp(q[1], q[2], 2 / 3);
+    g2.setAttribute('x1', l.x); g2.setAttribute('y1', l.y); g2.setAttribute('x2', r.x); g2.setAttribute('y2', r.y);
+  }
+  stage.querySelectorAll('.crop-handle').forEach((h) => {
+    const i = Number(h.dataset.corner);
+    h.style.left = `${(q[i].x * 100).toFixed(2)}%`;
+    h.style.top = `${(q[i].y * 100).toFixed(2)}%`;
+  });
+  const hint = document.getElementById('crop-hint'); if (hint) hint.textContent = c.hint;
+  const rot = document.getElementById('crop-rot'); if (rot) rot.textContent = `${c.rotation}°`;
+}
+function mountCropStage() {
+  const stage = document.getElementById('crop-stage');
+  if (!ui.crop?.img || !stage) return;
+  drawCropCanvas();
+  syncCropOverlay();
+  stage.querySelectorAll('.crop-handle').forEach((h) => {
+    const idx = Number(h.dataset.corner);
+    h.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !ui.crop) return;
+      e.preventDefault();
+      h.setPointerCapture(e.pointerId);
+      h.classList.add('dragging');
+    });
+    h.addEventListener('pointermove', (e) => {
+      if (!h.hasPointerCapture(e.pointerId) || !ui.crop) return;
+      const r = stage.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const next = clampQuadCorner(ui.crop.corners, idx, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+      if (next !== ui.crop.corners) {
+        ui.crop.corners = next;
+        ui.crop.hint = 'Custom crop active.';
+        syncCropOverlay();
+      }
+    });
+    const endDrag = () => {
+      if (!h.classList.contains('dragging')) return;
+      h.classList.remove('dragging');
+      announceCrop(`${CROP_CORNERS[idx]} corner adjusted.`);
+    };
+    h.addEventListener('lostpointercapture', endDrag);
+    h.addEventListener('pointercancel', endDrag);
+    h.addEventListener('keydown', (e) => {
+      if (!ui.crop) return;
+      const step = e.shiftKey ? 0.05 : 0.015;
+      let dx = 0, dy = 0;
+      if (e.key === 'ArrowLeft') dx = -step;
+      else if (e.key === 'ArrowRight') dx = step;
+      else if (e.key === 'ArrowUp') dy = -step;
+      else if (e.key === 'ArrowDown') dy = step;
+      else return;
+      e.preventDefault();
+      const cur = ui.crop.corners[idx];
+      const next = clampQuadCorner(ui.crop.corners, idx, cur.x + dx, cur.y + dy);
+      if (next !== ui.crop.corners) {
+        ui.crop.corners = next;
+        ui.crop.hint = 'Custom crop active.';
+        syncCropOverlay();
+        announceCrop(`${CROP_CORNERS[idx]} corner moved.`);
+      }
+    });
+  });
+}
+async function openCropPreview(file) {
+  if (!file || !ui.draft) return;
+  closeCrop();
+  ui.scanSheet = false;
+  const url = URL.createObjectURL(file);
+  const full = fullReceiptQuad();
+  ui.crop = { file, url, img: null, rotation: 0, corners: full, autoCorners: full.map((p) => ({ ...p })), autoFound: false, loading: true, hint: 'Loading photo…' };
+  render();
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+    const { detectReceiptQuad } = await import('./ocr.js');
+    if (!ui.crop || ui.crop.url !== url) { try { URL.revokeObjectURL(url); } catch {} return; }
+    const det = detectReceiptQuad(img);
+    ui.crop.img = img;
+    ui.crop.loading = false;
+    ui.crop.corners = det.corners.map((p) => ({ ...p }));
+    ui.crop.autoCorners = det.corners.map((p) => ({ ...p }));
+    ui.crop.autoFound = det.found;
+    ui.crop.hint = det.found ? 'Receipt edges found. Drag corners if needed.' : 'Drag corners to trim background, or tap Scan receipt.';
+    render();
+  } catch (e) {
+    console.warn('crop open failed', e);
+    if (ui.crop?.url === url) { closeCrop(); render(); }
+    toast('Could not open that photo. Try another image or type the items.');
+  }
+}
 const vScanning = () => `<div class="backdrop solid"></div><div class="rsheet" role="status" aria-live="polite"><h1 style="font-size:18px">Scan receipt</h1>
   <div class="hint" id="scan-l" style="text-align:left">${esc(ui.scan.label)}</div><div class="track"><span id="scan-p" style="width:${Math.round(ui.scan.p * 100)}%"></span></div></div>`;
-async function scanFile(file) {
+async function scanFile(file, cropOpts = null) {
   const d = ui.draft;
-  ui.scanSheet = false; ui.scan = { p: 0, label: 'Getting the reader ready…' }; render();
+  if (!d) return;
+  ui.scanSheet = false; ui.scan = { p: 0.05, label: 'Straightening photo…' }; render();
   const show = (p, label) => {
     ui.scan = { p, label };
     const bar = document.getElementById('scan-p'), l = document.getElementById('scan-l');
     if (bar) { bar.style.width = `${Math.round(p * 100)}%`; l.textContent = label; } else render();
   };
   try {
-    const { readOnPhone } = await import('./ocr.js');
-    const parsed = await readOnPhone(file, CUR[d.currency] ?? 2, show);
+    const { readOnPhone, renderCroppedReceipt } = await import('./ocr.js');
+    const cropped = cropOpts?.img ? renderCroppedReceipt(cropOpts.img, { rotation: cropOpts.rotation || 0, quad: cropOpts.quad || null }) : null;
+    const parsed = await readOnPhone(cropped || file, CUR[d.currency] ?? 2, show);
     if (ui.draft !== d) return;
     useReceipt(d, parsed);
-    if (d.photos.length < MAX_PHOTOS) { try { d.photos.push({ id: null, at: nowIso(), data: await compressImage(file), loaded: true, isNew: true }); } catch { /* the receipt still works without the photo */ } }
+    if (d.photos.length < MAX_PHOTOS) {
+      try { d.photos.push({ id: null, at: nowIso(), data: await compressImage(cropped || file), loaded: true, isNew: true }); }
+      catch { try { d.photos.push({ id: null, at: nowIso(), data: await compressImage(file), loaded: true, isNew: true }); } catch { /* the receipt still works without the photo */ } }
+    }
     ui.scan = null;
     go('#/expense/receipt');
   } catch (e) {
@@ -2150,11 +2328,12 @@ function mountModal() {
   if (!dlg || dlg.open) return;
   if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
   const kind = dlg.dataset.modal;
+  if (kind === 'crop') mountCropStage();
   dlg.addEventListener('close', () => {
     const open = (kind === 'payer' && ui.payerSheet) || (kind === 'person' && ui.personSheet)
       || (kind === 'gmore' && ui.gSheet === 'more') || (kind === 'gfilter' && ui.gSheet === 'filter')
       || (kind === 'afilter' && ui.gSheet === 'afilter') || (kind === 'sfilter' && ui.gSheet === 'sfilter')
-      || (kind === 'scan' && ui.scanSheet) || (kind === 'receipt' && ui.rs) || (kind === 'pin-off' && ui.pinOff)
+      || (kind === 'scan' && ui.scanSheet) || (kind === 'crop' && ui.crop) || (kind === 'receipt' && ui.rs) || (kind === 'pin-off' && ui.pinOff)
       || (kind === 'qr' && ui.qrSheet)
       || (kind === 'confirm' && ui.modal?.kind === 'confirm') || (kind === 'prompt' && ui.modal?.kind === 'prompt')
       || (kind === 'viewer' && ui.viewer);
@@ -2166,6 +2345,7 @@ function mountModal() {
       ui.gSheet = null;
     }
     else if (kind === 'scan') ui.scanSheet = false;
+    else if (kind === 'crop') closeCrop();
     else if (kind === 'receipt') ui.rs = null;
     else if (kind === 'pin-off') ui.pinOff = null;
     else if (kind === 'qr') ui.qrSheet = null;
@@ -2294,7 +2474,7 @@ window.addEventListener('hashchange', (ev) => {
     const staleModal = ui.modal;
     ui.modal = null;
     if (staleModal) staleModal.resolve(staleModal.kind === 'prompt' ? null : false);
-    ui.viewer = null; ui.rs = null; ui.scanSheet = false; ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null; ui.gSheet = null; ui.qrSheet = null; ui.mathTarget = null;
+    ui.viewer = null; ui.rs = null; ui.scanSheet = false; closeCrop(); ui.payerSheet = false; ui.personSheet = null; ui.pinOff = null; ui.gSheet = null; ui.qrSheet = null; ui.mathTarget = null;
     if (!/\/add$/.test(location.hash)) ui.amQ = '';
     if (!invitedHash()) ui.join = null;
     if (ui.draft?.id && /^#\/(expense|payment)\/view$/.test(location.hash)) {
@@ -2449,6 +2629,7 @@ function resetUiTransient() {
   clearTimeout(ui.nameTimer);
   clearTimeout(wbTimer);
   wbTimer = null;
+  closeCrop();
   const stale = ui.modal;
   ui.modal = null;
   if (stale) stale.resolve(stale.kind === 'prompt' ? null : false);
@@ -2641,6 +2822,46 @@ const actions = {
   },
   'scan-open': () => { ui.scanSheet = true; render(); },
   'scan-close': () => { ui.scanSheet = false; render(); },
+  'crop-cancel': () => { closeCrop(); render(); },
+  'crop-rotate': () => {
+    if (!ui.crop?.img) return;
+    ui.crop.rotation = (ui.crop.rotation + 90) % 360;
+    ui.crop.corners = rotateQuadCW(ui.crop.corners);
+    ui.crop.hint = `Rotated to ${ui.crop.rotation}°. Drag corners if needed.`;
+    drawCropCanvas(); syncCropOverlay();
+    announceCrop(`Rotated receipt to ${ui.crop.rotation} degrees.`);
+  },
+  'crop-auto': () => {
+    if (!ui.crop?.img) return;
+    let q = ui.crop.autoCorners.map((p) => ({ ...p }));
+    for (let i = 0; i < ((ui.crop.rotation % 360) + 360) % 360 / 90; i++) q = rotateQuadCW(q);
+    ui.crop.corners = q;
+    ui.crop.hint = ui.crop.autoFound ? 'Receipt edges found. Drag corners if needed.' : 'Drag corners to trim background, or tap Scan receipt.';
+    syncCropOverlay();
+    announceCrop(ui.crop.autoFound ? 'Auto-detected receipt corners restored.' : 'Full photo selected.');
+  },
+  'crop-full': () => {
+    if (!ui.crop?.img) return;
+    ui.crop.corners = fullReceiptQuad();
+    ui.crop.hint = 'Full photo selected.';
+    syncCropOverlay();
+    announceCrop('Full photo selected.');
+  },
+  'crop-reset': () => {
+    if (!ui.crop?.img) return;
+    ui.crop.rotation = 0;
+    ui.crop.corners = ui.crop.autoCorners.map((p) => ({ ...p }));
+    ui.crop.hint = ui.crop.autoFound ? 'Receipt edges found. Drag corners if needed.' : 'Drag corners to trim background, or tap Scan receipt.';
+    drawCropCanvas(); syncCropOverlay();
+    announceCrop('Reset rotation and crop.');
+  },
+  'crop-scan': () => {
+    if (!ui.crop?.img) return;
+    const { file, img, corners, rotation } = ui.crop;
+    const quad = corners.map((p) => ({ ...p }));
+    closeCrop();
+    scanFile(file, { img, quad, rotation });
+  },
   'r-type': () => { const d = ui.draft; ui.scanSheet = false; d.receipt ||= emptyReceipt(); go('#/expense/receipt'); },
   'r-edit': (ds) => {
     const d = ui.draft, cur = d.currency;
@@ -3621,7 +3842,7 @@ document.addEventListener('input', (e) => {
   if (inputs[el.dataset.in]) inputs[el.dataset.in](el.value, el.dataset, el);
 });
 document.addEventListener('change', async (e) => {
-  if (e.target.dataset?.receipt && e.target.files[0] && ui.draft) { scanFile(e.target.files[0]); return; }
+  if (e.target.dataset?.receipt && e.target.files[0] && ui.draft) { const f = e.target.files[0]; e.target.value = ''; openCropPreview(f); return; }
   if (e.target.id === 'x-photo-file' && e.target.files[0]) {
     const d = ui.draft;
     try {
@@ -3653,6 +3874,7 @@ document.addEventListener('keydown', (e) => {
     actions['math-eq']({ target });
   }
 });
+window.addEventListener('resize', () => { if (ui.crop?.img) { drawCropCanvas(); syncCropOverlay(); } });
 
 // Boot
 (async () => {

@@ -1017,3 +1017,159 @@ export function recapPayInfo({ bal = [], me = '', payInfo = null } = {}) {
   return owedToMe ? info : '';
 }
 
+/** Normalized full-frame receipt quad ordered TL, TR, BR, BL. */
+export const fullReceiptQuad = () => [
+  { x: 0, y: 0 },
+  { x: 1, y: 0 },
+  { x: 1, y: 1 },
+  { x: 0, y: 1 },
+];
+
+const quadCross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+
+/** True when pts is 4 normalized [0..1] corners forming a strictly convex clockwise quad >= 4% area. */
+export function isValidQuad(pts) {
+  if (!Array.isArray(pts) || pts.length !== 4) return false;
+  for (const p of pts) {
+    if (!isObj(p) || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+    if (p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1) return false;
+  }
+  let area2 = 0;
+  for (let i = 0; i < 4; i++) {
+    const o = pts[i], a = pts[(i + 1) % 4], b = pts[(i + 2) % 4];
+    if (quadCross(o, a, b) <= 0.005) return false;
+    area2 += o.x * a.y - a.x * o.y;
+  }
+  return area2 * 0.5 >= 0.04;
+}
+
+/** True when all 4 corners sit within 0.025 of the full image frame corners. */
+export function isNearFullQuad(pts, tol = 0.025) {
+  if (!isValidQuad(pts)) return false;
+  const full = fullReceiptQuad();
+  return pts.every((p, i) => Math.abs(p.x - full[i].x) <= tol && Math.abs(p.y - full[i].y) <= tol);
+}
+
+/** Shared clamp helper for pointer drag and keyboard arrow nudging; keeps quad convex. */
+export function clampQuadCorner(pts, idx, x, y) {
+  if (!isValidQuad(pts) || !Number.isInteger(idx) || idx < 0 || idx > 3) return pts;
+  const nx = Math.max(0, Math.min(1, Number(x)));
+  const ny = Math.max(0, Math.min(1, Number(y)));
+  if (!Number.isFinite(nx) || !Number.isFinite(ny)) return pts;
+  const next = pts.map((p, i) => (i === idx ? { x: nx, y: ny } : { x: p.x, y: p.y }));
+  return isValidQuad(next) ? next : pts;
+}
+
+/** Rotate a normalized TL,TR,BR,BL quad 90 degrees clockwise to match a CW-rotated image. */
+export function rotateQuadCW(pts) {
+  if (!Array.isArray(pts) || pts.length !== 4) return fullReceiptQuad();
+  const r = pts.map((p) => ({ x: 1 - p.y, y: p.x }));
+  return [r[3], r[0], r[1], r[2]];
+}
+
+/** Solve 3x3 homography mapping 4 source points to 4 destination points, or null if degenerate. */
+export function solveHomography(src, dst) {
+  if (!Array.isArray(src) || !Array.isArray(dst) || src.length !== 4 || dst.length !== 4) return null;
+  const A = [];
+  for (let i = 0; i < 4; i++) {
+    const sx = src[i]?.x, sy = src[i]?.y, dx = dst[i]?.x, dy = dst[i]?.y;
+    if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(dx) || !Number.isFinite(dy)) return null;
+    A.push([sx, sy, 1, 0, 0, 0, -dx * sx, -dx * sy, dx]);
+    A.push([0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy, dy]);
+  }
+  const n = 8;
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(A[r][col]) > Math.abs(A[pivot][col])) pivot = r;
+    }
+    if (Math.abs(A[pivot][col]) < 1e-9) return null;
+    [A[col], A[pivot]] = [A[pivot], A[col]];
+    const div = A[col][col];
+    for (let c = col; c <= n; c++) A[col][c] /= div;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = A[r][col];
+      for (let c = col; c <= n; c++) A[r][c] -= f * A[col][c];
+    }
+  }
+  const h = [A[0][8], A[1][8], A[2][8], A[3][8], A[4][8], A[5][8], A[6][8], A[7][8], 1];
+  return h.every(Number.isFinite) ? h : null;
+}
+
+/** Parse Tesseract TSV output into word bounding boxes, dropping empty lines and low-conf specks. */
+export function parseTsvWords(tsv) {
+  if (typeof tsv !== 'string' || !tsv) return [];
+  const out = [];
+  for (const line of tsv.split(/\r?\n/)) {
+    if (!line) continue;
+    const cols = line.split('\t');
+    if (cols.length < 12) continue;
+    if (parseInt(cols[0], 10) !== 5) continue;
+    const left = Number(cols[6]);
+    const top = Number(cols[7]);
+    const width = Number(cols[8]);
+    const height = Number(cols[9]);
+    const conf = Number(cols[10]);
+    const text = cols.slice(11).join('\t').trim();
+    if (!text) continue;
+    if (!Number.isFinite(left) || !Number.isFinite(top) || !Number.isFinite(width) || !Number.isFinite(height)) continue;
+    if (left < 0 || top < 0 || width <= 0 || height <= 0) continue;
+    if (Number.isFinite(conf) && conf >= 0 && conf < 15 && text.length === 1 && !/[A-Za-z0-9]/.test(text)) continue;
+    out.push({ text, x0: left, y0: top, x1: left + width, y1: top + height, conf: Number.isFinite(conf) ? conf : -1 });
+  }
+  return out;
+}
+
+/** Rebuild left-to-right receipt lines from word boxes using vertical center and overlap clustering. */
+export function rebuildReceiptLines(words) {
+  if (!Array.isArray(words) || !words.length) return '';
+  const valid = words.filter((w) => isObj(w)
+    && typeof w.text === 'string' && w.text.trim()
+    && Number.isFinite(w.x0) && Number.isFinite(w.y0)
+    && Number.isFinite(w.x1) && Number.isFinite(w.y1)
+    && w.x1 > w.x0 && w.y1 > w.y0);
+  if (!valid.length) return '';
+  const heights = valid.map((w) => w.y1 - w.y0).sort((a, b) => a - b);
+  const mid = heights.length >> 1;
+  const medH = Math.max(8, heights.length % 2 ? heights[mid] : (heights[mid - 1] + heights[mid]) / 2);
+  const sorted = [...valid].sort((a, b) => ((a.y0 + a.y1) - (b.y0 + b.y1)) / 2 || (a.x0 - b.x0));
+  const rows = [];
+  for (const w of sorted) {
+    const cy = (w.y0 + w.y1) / 2;
+    const h = w.y1 - w.y0;
+    let best = null;
+    let bestDist = Infinity;
+    for (const row of rows) {
+      const dist = Math.abs(cy - row.meanCy);
+      const overlap = Math.max(0, Math.min(w.y1, row.y1) - Math.max(w.y0, row.y0));
+      const ovRatio = overlap / Math.max(1, Math.min(h, row.y1 - row.y0));
+      if (dist <= Math.max(medH * 0.55, 6) || ovRatio >= 0.45) {
+        if (dist < bestDist) { best = row; bestDist = dist; }
+      }
+    }
+    if (best) {
+      const n = best.words.length;
+      best.meanCy = (best.meanCy * n + cy) / (n + 1);
+      best.sumY0 += w.y0;
+      best.y0 = Math.min(best.y0, w.y0);
+      best.y1 = Math.max(best.y1, w.y1);
+      best.words.push(w);
+    } else {
+      rows.push({ words: [w], meanCy: cy, sumY0: w.y0, y0: w.y0, y1: w.y1 });
+    }
+  }
+  rows.sort((a, b) => (a.sumY0 / a.words.length) - (b.sumY0 / b.words.length));
+  const gapMin = medH * 1.35;
+  return rows.map((row) => {
+    row.words.sort((a, b) => a.x0 - b.x0);
+    let line = row.words[0].text.trim();
+    let prevX1 = row.words[0].x1;
+    for (let i = 1; i < row.words.length; i++) {
+      const w = row.words[i];
+      line += (w.x0 - prevX1 >= gapMin ? '  ' : ' ') + w.text.trim();
+      prevX1 = Math.max(prevX1, w.x1);
+    }
+    return line;
+  }).join('\n');
+}

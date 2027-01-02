@@ -56,8 +56,9 @@ function encode(img, side, q) {
 }
 const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
 
-/** Shrink a camera photo or screenshot for saving: 900 px, WebP (JPEG on phones without WebP). */
+/** Shrink a camera photo, screenshot, or cropped canvas for saving: 900 px, WebP (JPEG on phones without WebP). */
 export async function compressImage(file) {
+  if (typeof HTMLCanvasElement !== 'undefined' && file instanceof HTMLCanvasElement) return encode(file, PHOTO_SIDE, PHOTO_Q);
   const url = URL.createObjectURL(file);
   try { return encode(await loadImg(url), PHOTO_SIDE, PHOTO_Q); } finally { URL.revokeObjectURL(url); }
 }

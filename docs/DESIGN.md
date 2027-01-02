@@ -1,6 +1,6 @@
 # Split Pay design guide
 
-Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.6.0.
+Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.6.1.
 
 **If this page and the code disagree, the code is right.** Please fix this page in the same pull request.
 
@@ -45,10 +45,11 @@ flowchart LR
 | Part | Job | Keep in mind |
 |---|---|---|
 | `app/web/app.js` | Draws every screen, handles every tap | The biggest file. No unit tests, CI only checks its syntax |
-| `app/web/model.js` | Turns Firestore documents into the app's view, finds unsent changes | No Firebase and no DOM, so it is unit tested |
+| `app/web/model.js` | Turns Firestore documents into the app's view, finds unsent changes, pure quad/homography/TSV helpers | No Firebase and no DOM, so it is unit tested |
 | `app/web/sync.js` | Log-in, listeners, writes, invite links, photos | The only file that talks to Firebase |
+| `app/web/ocr.js` | Pre-scan receipt edge detection, rotate, perspective warp, deskew, flat-field copy, Tesseract TSV + PSM 6 fallback | Saves upright cropped color photo separately; OCR cache survives app releases |
 | `app/web/qr.js` | Pure-JS ISO 18004 QR SVG generator (Byte mode, EC M, V1-10) | Runs offline on-device so invite URLs never leave the phone |
-| `app/web/media.js` | On-device storage, photo shrinking, trip recap PNG | |
+| `app/web/media.js` | On-device storage, photo shrinking (File or Canvas), trip recap PNG | |
 | `app/core/src/` | Splits, balances, simplify debts, currency conversion, receipts | Rebuild `core.wasm` after a change |
 | `firestore.rules` | The only real security boundary | CI does not publish it. It is pasted into the Firebase console by hand |
 
@@ -250,7 +251,7 @@ Font: Space Grotesk. Page width: 520 px at most, designed for a phone first.
 | `.btn` (`.ghost`, `.danger`, `.danger-solid`), `.bottom` | Main buttons, fixed at the bottom of forms |
 | `nav.tabs`, `.tab-dot`, `.fab` | Four tabs (Groups, Friends, Activity with unread dot, Account) and the Add button |
 | `.field`, `.input`, `.search-wrap`, `.math-bar`, `.math-btn`, `.math-readout`, `.seg`, `.check`, `.switch`, `.hbar-btn`, `.mbar`, `.mbar-btn`, `details.settled-box` | Form controls, search box with clear, Quick Math 5-column operator bar and live readout, tappable category and member breakdown bars, and settled disclosure |
-| `dialog.psheet`, `dialog.viewer`, `.rsheet`, `.backdrop` | Bottom sheets (including unified Group, Activity, and Search filter sheets plus `Search in group` in Group `More ▾`), `#confirm-sheet` / `#prompt-sheet` dialogs (replacing browser popups), and photo viewer |
+| `dialog.psheet`, `dialog.crop-sheet`, `dialog.viewer`, `.rsheet`, `.backdrop` | Bottom sheets (including unified Group, Activity, and Search filter sheets plus `Search in group` in Group `More ▾`), `#crop-sheet` pre-scan receipt adjuster, `#confirm-sheet` / `#prompt-sheet` dialogs (replacing browser popups), and photo viewer |
 | `.empty`, `.hint`, `.banner`, `.pay-preview`, `.toast` | Empty state, help or error text, messages, and live settle-up balance preview |
 
 ### 4.3 Screen map

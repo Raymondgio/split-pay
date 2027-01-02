@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo, isInAppBrowser, suggestDisplayName, syncBannerState, parseReceiptCharge, recapPayInfo } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo, isInAppBrowser, suggestDisplayName, syncBannerState, parseReceiptCharge, recapPayInfo, fullReceiptQuad, isNearFullQuad, isValidQuad, clampQuadCorner, rotateQuadCW, solveHomography, parseTsvWords, rebuildReceiptLines } from '../web/model.js';
 import { qrMatrix, qrSvg } from '../web/qr.js';
 
 let n = 0;
@@ -1034,16 +1034,104 @@ test('v2.6.0 contracts across app.js, sync.js, media.js, sw.js, styles.css, and 
   for (const token of ['entry-grid', 'r-save-next', 'r-match-total', 'r-tax-inc', 'r-svc-preset', 'r-tax-preset', 'r-assign-rem', 'sync-pill', 'qr-sheet', 'qr-open', 'link-google', 'Share recap picture', 'inputmode="text"']) {
     assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
   }
-  assert.equal(appSrc.includes("const APP_VERSION = '2.6.0';"), true);
+  assert.equal(appSrc.includes("const APP_VERSION = '2.6.1';"), true);
   assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
   assert.equal(syncSrc.includes('export async function linkWithGoogle()'), true);
   assert.equal(syncSrc.includes('includeMetadataChanges: true'), true);
   assert.equal(syncSrc.includes('hasPendingWrites'), true);
   assert.equal(mediaSrc.includes('TOP CATEGORIES'), true);
-  assert.equal(swSrc.includes("'split-pay-v26'"), true);
+  assert.equal(swSrc.includes("'split-pay-v27'"), true);
   assert.equal(swSrc.includes("'qr.js'"), true);
   assert.equal(cssSrc.includes('.qr-box {'), true);
   assert.equal(cssSrc.includes('.sync-pill {'), true);
 });
 
+test('quad helpers validate convexity, clamp corners, detect near-full frames, and rotate CW', () => {
+  const full = fullReceiptQuad();
+  assert.equal(isValidQuad(full), true);
+  assert.equal(isNearFullQuad(full), true);
+  assert.equal(isNearFullQuad([{ x: 0.02, y: 0.02 }, { x: 0.98, y: 0.02 }, { x: 0.98, y: 0.98 }, { x: 0.02, y: 0.98 }]), true);
+
+  const trap = [{ x: 0.18, y: 0.12 }, { x: 0.78, y: 0.09 }, { x: 0.86, y: 0.85 }, { x: 0.14, y: 0.88 }];
+  assert.equal(isValidQuad(trap), true);
+  assert.equal(isNearFullQuad(trap), false);
+  // Concave / crossed / tiny quads rejected
+  assert.equal(isValidQuad([{ x: 0.1, y: 0.1 }, { x: 0.9, y: 0.1 }, { x: 0.2, y: 0.2 }, { x: 0.1, y: 0.9 }]), false);
+  assert.equal(isValidQuad([{ x: 0.4, y: 0.4 }, { x: 0.5, y: 0.4 }, { x: 0.5, y: 0.5 }, { x: 0.4, y: 0.5 }]), false);
+
+  // clampQuadCorner clamps bounds and rejects inversions
+  const clamped = clampQuadCorner(trap, 0, -0.5, 0.2);
+  assert.equal(clamped[0].x, 0);
+  assert.equal(clamped[0].y, 0.2);
+  assert.equal(clampQuadCorner(trap, 0, 0.95, 0.95), trap);
+
+  // 4 CW rotations return to original quad
+  let rot = trap;
+  for (let i = 0; i < 4; i++) rot = rotateQuadCW(rot);
+  for (let i = 0; i < 4; i++) {
+    assert.ok(Math.abs(rot[i].x - trap[i].x) < 1e-9);
+    assert.ok(Math.abs(rot[i].y - trap[i].y) < 1e-9);
+  }
+});
+
+test('solveHomography maps rectangles and trapezoids accurately and rejects collinear points', () => {
+  const apply = (H, p) => {
+    const w = H[6] * p.x + H[7] * p.y + H[8];
+    return { x: (H[0] * p.x + H[1] * p.y + H[2]) / w, y: (H[3] * p.x + H[4] * p.y + H[5]) / w };
+  };
+  const src = [{ x: 100, y: 80 }, { x: 420, y: 50 }, { x: 460, y: 520 }, { x: 80, y: 540 }];
+  const dst = [{ x: 0, y: 0 }, { x: 300, y: 0 }, { x: 300, y: 450 }, { x: 0, y: 450 }];
+  const H = solveHomography(dst, src);
+  assert.ok(Array.isArray(H) && H.length === 9);
+  for (let i = 0; i < 4; i++) {
+    const out = apply(H, dst[i]);
+    assert.ok(Math.abs(out.x - src[i].x) < 1e-5);
+    assert.ok(Math.abs(out.y - src[i].y) < 1e-5);
+  }
+  const bad = [{ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 20 }, { x: 30, y: 30 }];
+  assert.equal(solveHomography(bad, dst), null);
+});
+
+test('parseTsvWords and rebuildReceiptLines align tilted Indonesian receipt rows', () => {
+  const hdr = 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext';
+  const tsv = [
+    hdr,
+    '4\t1\t1\t1\t1\t0\t10\t10\t400\t22\t-1\t',
+    '5\t1\t1\t1\t1\t1\t20\t40\t44\t20\t95\tNasi',
+    '5\t1\t1\t1\t1\t2\t72\t41\t70\t20\t94\tGoreng',
+    '5\t1\t1\t1\t1\t3\t200\t42\t5\t14\t8\t|',
+    '5\t1\t1\t1\t2\t1\t310\t46\t70\t20\t93\t60.000',
+    '5\t1\t1\t1\t3\t1\t20\t90\t52\t20\t96\tAyam',
+    '5\t1\t1\t1\t3\t2\t80\t91\t58\t20\t95\tBakar',
+    '5\t1\t1\t1\t4\t1\t310\t95\t70\t20\t92\t80.000',
+  ].join('\n');
+  const words = parseTsvWords(tsv);
+  assert.equal(words.length, 6); // skipped header, level 4, and low-conf '|' speck
+  const text = rebuildReceiptLines(words);
+  assert.equal(text, 'Nasi Goreng  60.000\nAyam Bakar  80.000');
+  assert.equal(rebuildReceiptLines([]), '');
+});
+
+test('v2.6.1 OCR crop, deskew, and TSV contracts stay intact', () => {
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const ocrSrc = readFileSync(new URL('../web/ocr.js', import.meta.url), 'utf8');
+  const mediaSrc = readFileSync(new URL('../web/media.js', import.meta.url), 'utf8');
+  const swSrc = readFileSync(new URL('../web/sw.js', import.meta.url), 'utf8');
+  const cssSrc = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
+
+  assert.equal(swSrc.includes("const OCR_CACHE = 'split-pay-ocr-tess7.0.0';"), true);
+  assert.equal(ocrSrc.includes('{ text: true, tsv: true }'), true);
+  assert.equal(ocrSrc.includes("recognizePsm('6')"), true);
+  assert.equal(ocrSrc.includes('export function detectReceiptQuad('), true);
+  assert.equal(ocrSrc.includes('export function renderCroppedReceipt('), true);
+  assert.equal(mediaSrc.includes('instanceof HTMLCanvasElement'), true);
+  for (const token of ['id="crop-sheet"', 'closedby="any"', 'data-act="crop-rotate"', 'data-act="crop-auto"', 'data-act="crop-full"', 'data-act="crop-scan"', 'openCropPreview(', 'closeCrop()']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.equal(cssSrc.includes('.crop-sheet:modal { overscroll-behavior: contain; }'), true);
+  assert.equal(cssSrc.includes('.crop-sheet::backdrop { background: rgba(0, 0, 0, .72); overflow: hidden; overscroll-behavior: contain; }'), true);
+  assert.equal(cssSrc.includes('touch-action: none; -webkit-user-select: none; user-select: none;'), true);
+});
+
 console.log(`\n${n} tests passed`);
+
