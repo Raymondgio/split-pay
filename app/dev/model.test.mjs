@@ -1,7 +1,7 @@
 // Tests for web/model.js (no Firebase). Run: node app/dev/model.test.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo } from '../web/model.js';
+import { derive, sigs, overlay, pending, itemDoc, itemDocValid, groupKey, itemKey, rowSig, groupSig, stable, inviteCode, newSlotId, groupPeople, photoList, photoCutoff, photoExpired, expensePayerIds, expenseImpact, paymentImpact, itemAction, activityFeed, esc, photoSrc, safeCur, viewState, repeatCopy, addInterval, expandRepeats, MAX_REPEAT_COPIES, sumFor, csvCell, isSafePhotoData, renameInRow, friendItems, filterGroupItems, activeGroupFilterCount, activeActivityFilterCount, activeSearchFilterCount, evalMoneyExpr, filterActivity, splitSettledGroups, applyGroupDefault, cleanGroupDefaults, totalsBreakdown, splitSettledFriends, filterSearchItems, unreadActivityCount, recentTemplates, pairDebt, buildRemindText, cleanPayInfo, isInAppBrowser, suggestDisplayName } from '../web/model.js';
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log('ok', name); };
@@ -900,6 +900,58 @@ test('UX contracts for Phase B Totals drill-downs, Overall Totals, Payment detai
   }
   assert.equal(cssSrc.includes('clamp(14px, 4.2vw, 17px)'), true, 'Missing responsive .stat b clamp in styles.css');
   assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
+});
+
+test('isInAppBrowser and suggestDisplayName handle common UAs and display names safely', () => {
+  assert.equal(isInAppBrowser('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) AppleWebKit/605.1.15 Safari/604.1'), false);
+  assert.equal(isInAppBrowser('Mozilla/5.0 (Linux; Android 14) Chrome/120.0.0.0 Mobile Safari/537.36'), false);
+  assert.equal(isInAppBrowser('Mozilla/5.0 (iPhone) Instagram 310.0.0'), true);
+  assert.equal(isInAppBrowser('Mozilla/5.0 (iPhone) [FBAN/FBIOS;FBAV/440.0]'), true);
+  assert.equal(isInAppBrowser('Mozilla/5.0 Line/13.20.0'), true);
+  assert.equal(isInAppBrowser('Mozilla/5.0 (Linux; Android 13; wv) AppleWebKit/537.36'), true);
+  assert.equal(isInAppBrowser('Mozilla/5.0 MicroMessenger/8.0'), true);
+  assert.equal(isInAppBrowser('Mozilla/5.0 TikTok 32.0'), true);
+  assert.equal(isInAppBrowser('Mozilla/5.0 Snapchat/12.60'), true);
+  assert.equal(isInAppBrowser('WhatsApp/2.23.25'), true);
+  assert.equal(isInAppBrowser(null), false);
+  assert.equal(isInAppBrowser(123), false);
+
+  assert.equal(suggestDisplayName('  Raymond   Test  '), 'Raymond Test');
+  assert.equal(suggestDisplayName('A'.repeat(40)), 'A'.repeat(30));
+  assert.equal(suggestDisplayName('   '), '');
+  assert.equal(suggestDisplayName(null), '');
+  assert.equal(suggestDisplayName(42), '');
+});
+
+test('Google Sign-In CSP, offline-safe signOut, semantic auth forms, and auth cleanup contracts', () => {
+  const htmlSrc = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+  const syncSrc = readFileSync(new URL('../web/sync.js', import.meta.url), 'utf8');
+  const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const cssSrc = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
+
+  assert.equal(htmlSrc.includes('https://apis.google.com'), true, 'CSP must allow apis.google.com in script-src');
+  assert.equal(htmlSrc.includes("frame-src 'self' https://split-pay-5cf1a.firebaseapp.com https://accounts.google.com"), true, 'CSP must allow Firebase and Google Auth frames');
+  assert.equal(htmlSrc.includes("object-src 'none'"), true);
+  assert.equal(htmlSrc.includes("base-uri 'self'"), true);
+  assert.equal(htmlSrc.includes("form-action 'self'"), true);
+  assert.equal(/script-src[^;]*unsafe-inline/.test(htmlSrc), false, 'script-src must not allow unsafe-inline');
+
+  assert.equal(syncSrc.includes('export async function logInWithGoogle()'), true);
+  assert.equal(syncSrc.includes('export function warm('), false, 'Unused warm() should be removed');
+  assert.equal(syncSrc.includes('await load().catch(() => null)'), true, 'signOut must tolerate offline load failure');
+
+  for (const token of ['id="auth-form"', 'id="ob-form"', 'role="alert"', 'data-act="auth-google"', 'data-act="auth-email-toggle"', 'data-act="auth-pw-toggle"', 'isInAppBrowser', 'suggestDisplayName']) {
+    assert.equal(appSrc.includes(token), true, `Missing ${token} in app.js`);
+  }
+  assert.equal(appSrc.includes('afterLogin'), false, 'Dead afterLogin state should be removed');
+  assert.equal(appSrc.includes('email and password afterwards'), false, 'Stale forgot-pin prompt should be updated');
+  assert.equal(appSrc.includes('email and password to see them'), false, 'Stale sign-out prompt should be updated');
+  assert.equal(appSrc.includes('with your email and password.'), false, 'Stale lock/PIN prompt should be updated');
+  assert.equal(/\b(confirm|prompt|alert)\(/.test(appSrc), false, 'app.js must not call native browser dialogs');
+
+  assert.equal(cssSrc.includes('.input { width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px; font-size: 16px; outline: 0; }'), true);
+  assert.equal(cssSrc.includes('min-height: 44px'), true);
+  assert.equal(cssSrc.includes('.btn-google'), true);
 });
 
 console.log(`\n${n} tests passed`);

@@ -1,6 +1,6 @@
 # Split Pay design guide
 
-Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.5.0.
+Read this before you change the app. It shows how the parts fit, where the data lives, who can see it, and how the screens are built. Written for version 2.5.1.
 
 **If this page and the code disagree, the code is right.** Please fix this page in the same pull request.
 
@@ -28,7 +28,7 @@ flowchart LR
         SW["sw.js<br>offline copy of the app"]
     end
     PAGES["GitHub Pages<br>publishes app/web"]
-    AUTH["Firebase Auth<br>email and password"]
+    AUTH["Firebase Auth<br>Google or email/password"]
     DB[("Cloud Firestore")]
 
     PAGES --> SW --> UI

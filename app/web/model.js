@@ -964,3 +964,13 @@ export function buildRemindText({ fromName = 'Someone', toName = 'Someone', isMe
   const info = typeof payInfoText === 'string' ? payInfoText.trim().slice(0, 240) : '';
   return isMeTo && includePayInfo && info ? `${base}\n\nPayment details:\n${info}` : base;
 }
+
+/** Detect embedded in-app browsers where Google OAuth popups are commonly blocked. */
+export function isInAppBrowser(ua) {
+  return typeof ua === 'string' && /\b(FBAN|FBAV|Instagram|Line|MicroMessenger|TikTok|BytedanceWebview|Snapchat|WhatsApp)\b|; wv\)/i.test(ua);
+}
+
+/** Clean a provider display name for the 30-character Split Pay profile field. */
+export function suggestDisplayName(name) {
+  return typeof name === 'string' ? name.replace(/\s+/g, ' ').trim().slice(0, 30) : '';
+}
