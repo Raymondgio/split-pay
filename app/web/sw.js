@@ -1,11 +1,11 @@
 // Offline support: try the network first, fall back to the saved copy.
 // Cached: the app's own files, Google Fonts, and the Firebase code from gstatic.
 // Never cached: Firebase's live traffic (sign-in, database), which handles offline itself.
-const CACHE = 'split-pay-v25';
+const CACHE = 'split-pay-v26';
 // The receipt reader (about 5 MB) gets its own cache that survives app releases, so phones download it once.
 // Rename it only when the files in vendor/tesseract change.
 const OCR_CACHE = 'split-pay-ocr-tess7.0.0';
-const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'core.js', 'ocr.js', 'media.js', 'sync.js', 'model.js', 'firebase-config.js', 'core.wasm', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
+const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'core.js', 'ocr.js', 'media.js', 'sync.js', 'model.js', 'qr.js', 'firebase-config.js', 'core.wasm', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 const CACHE_HOSTS = [self.location.host, 'fonts.googleapis.com', 'fonts.gstatic.com', 'www.gstatic.com'];
 
 self.addEventListener('install', (e) => {
